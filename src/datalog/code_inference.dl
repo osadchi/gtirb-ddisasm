@@ -676,6 +676,51 @@ data_block_candidate(EA,Size):-
     repeated_byte(EA,_,Size), Size > 8,
     !is_padding(EA).
 
+// PE/x86 binaries without relocations often contain structured data in executable
+// sections.  If the same data pointer appears as a field in several consecutive,
+// fixed-stride records, treat the records as data even when their bytes happen
+// to decode as plausible instructions.
+.decl pe_x86_code_section_pointer_record_field(EA:address,Stride:unsigned,InitialEA:address)
+
+pe_x86_code_section_pointer_record_field(EA,Stride,EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(Pt_size),
+    Pt_size = 4,
+    code_section(Name),
+    loaded_section(BegSect,EndSect,Name),
+    BegSect <= EA, EA+Pt_size <= EndSect,
+    (Stride = 8; Stride = 12; Stride = 16; Stride = 20; Stride = 24; Stride = 32),
+    aligned_address_in_data(EA,Dest),
+    aligned_address_in_data(EA+Stride,Dest),
+    aligned_address_in_data(EA+(2*Stride),Dest),
+    loaded_section(BegDest,EndDest,DestSection),
+    BegDest <= Dest, Dest < EndDest,
+    !code_section(DestSection),
+    (
+        pe_data_directory("RESOURCE_TABLE",ResourceBegin,ResourceSize),
+        ResourceSize > 0,
+        (Dest < ResourceBegin; Dest >= ResourceBegin + ResourceSize)
+        ;
+        pe_data_directory("RESOURCE_TABLE",_,0)
+    ).
+
+pe_x86_code_section_pointer_record_field(EA+Stride,Stride,InitialEA):-
+    pe_x86_code_section_pointer_record_field(EA,Stride,InitialEA),
+    aligned_address_in_data(EA,Dest),
+    aligned_address_in_data(EA+Stride,Dest).
+
+data_block_candidate(EA,4),
+known_block(EA,"data",4,"pe-x86 repeated pointer field"):- 
+    pe_x86_code_section_pointer_record_field(EA,_,EA).
+
+data_block_candidate(Block,Stride),
+known_block(Block,"data",Stride,"pe-x86 repeated pointer record"):- 
+    pe_x86_code_section_pointer_record_field(EA,Stride,InitialEA),
+    EA > InitialEA,
+    arch.pointer_size(Pt_size),
+    Block = EA - (Stride - Pt_size).
+
 data_block_candidate(Block,Size),
 known_block(Block,"data",Size,"object symbol"):-
     defined_symbol(Block,Size,"OBJECT",_,_,_,_,_,_),
@@ -717,7 +762,6 @@ data_block_candidate(RefAddr,Size):-
         Size > 8
     ).
 
-// Pointer to a string
 data_block_candidate(Addr,Pt_size):-
     code_section(Name),
     loaded_section(BegSect,EndSect,Name),

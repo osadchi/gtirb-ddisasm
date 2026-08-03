@@ -20,17 +20,25 @@
 //  endorsement should be inferred.
 //
 //===----------------------------------------------------------------------===//
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 #include "Interpreter.h"
 
 #include <souffle/CompiledSouffle.h>
 
 #include <boost/dll.hpp>
 #include <boost/filesystem.hpp>
-#include <boost/process/args.hpp>
-#include <boost/process/env.hpp>
-#include <boost/process/environment.hpp>
-#include <boost/process/search_path.hpp>
-#include <boost/process/system.hpp>
+#include <boost/process/v1/env.hpp>
+#include <boost/process/v1/environment.hpp>
+#include <boost/process/v1/search_path.hpp>
+#include <boost/process/v1/system.hpp>
 
 std::string getInterpreterArch(const gtirb::Module &Module)
 {
@@ -63,12 +71,12 @@ void runInterpreter(const gtirb::IR &IR, const gtirb::Module &Module,
     out.close();
 
     // Put the debug directory in an env variable for Functors.
-    boost::process::environment Env = boost::this_process::environment();
+    boost::process::v1::environment Env = boost::this_process::environment();
     Env["DDISASM_DEBUG_DIR"] = Directory;
     Env["DDISASM_GTIRB_MODULE_NAME"] = Module.getName();
 
     // Search PATH for `souffle' binary.
-    boost::filesystem::path SouffleBinary = boost::process::search_path("souffle");
+    boost::filesystem::path SouffleBinary = boost::process::v1::search_path("souffle");
     if(SouffleBinary.empty())
     {
         std::cerr << "Error: could not find `souffle' on the PATH.\n";
@@ -131,7 +139,7 @@ void runInterpreter(const gtirb::IR &IR, const gtirb::Module &Module,
     }
 
     // Execute the `souffle' interpreter.
-    int Code = boost::process::system(SouffleBinary, Args, Env);
+    int Code = boost::process::v1::system(SouffleBinary, Args, Env);
     if(Code)
     {
         std::cerr << "Error: `souffle' return non-zero exit code: " << Code << "\n";

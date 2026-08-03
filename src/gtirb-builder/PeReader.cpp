@@ -25,10 +25,271 @@
 #include <boost/filesystem.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <set>
+#include <unordered_map>
+
 namespace fs = boost::filesystem;
 #include "PeReader.h"
 
 using GTIRB = GtirbBuilder::GTIRB;
+
+namespace
+{
+std::string toLower(std::string S)
+{
+    std::transform(S.begin(), S.end(), S.begin(), [](unsigned char C) {
+        return static_cast<char>(std::tolower(C));
+    });
+    return S;
+}
+
+bool endsWithStdcallSuffix(const std::string &S)
+{
+    size_t At = S.rfind('@');
+    if(At == std::string::npos || At + 1 == S.size())
+    {
+        return false;
+    }
+    return std::all_of(S.begin() + At + 1, S.end(), [](unsigned char C) {
+        return std::isdigit(C) != 0;
+    });
+}
+
+uint32_t readBE32(const std::vector<uint8_t> &Data, size_t Off)
+{
+    return (static_cast<uint32_t>(Data[Off]) << 24) | (static_cast<uint32_t>(Data[Off + 1]) << 16)
+           | (static_cast<uint32_t>(Data[Off + 2]) << 8) | static_cast<uint32_t>(Data[Off + 3]);
+}
+
+std::string archiveIdent(const char *Ident)
+{
+    std::string S(Ident, 16);
+    size_t End = S.find_last_not_of(' ');
+    if(End == std::string::npos)
+    {
+        return "";
+    }
+    S.resize(End + 1);
+    if(!S.empty() && S.back() == '/')
+    {
+        S.pop_back();
+    }
+    return S;
+}
+
+std::vector<std::string> readCoffArchiveSymbols(const fs::path &Path)
+{
+    std::ifstream Stream(Path.string(), std::ios::in | std::ios::binary);
+    if(!Stream)
+    {
+        return {};
+    }
+
+    char Magic[8];
+    Stream.read(Magic, sizeof(Magic));
+    if(!Stream || std::string(Magic, sizeof(Magic)) != "!<arch>\n")
+    {
+        return {};
+    }
+
+    char Header[60];
+    Stream.read(Header, sizeof(Header));
+    if(!Stream || std::string(Header + 58, 2) != "`\n" || archiveIdent(Header) != "")
+    {
+        return {};
+    }
+
+    std::string SizeText(Header + 48, 10);
+    size_t Size = std::strtoull(SizeText.c_str(), nullptr, 10);
+    std::vector<uint8_t> Data(Size);
+    Stream.read(reinterpret_cast<char *>(Data.data()), Data.size());
+    if(!Stream || Data.size() < 4)
+    {
+        return {};
+    }
+
+    uint32_t Count = readBE32(Data, 0);
+    size_t Strings = 4 + static_cast<size_t>(Count) * 4;
+    if(Strings > Data.size())
+    {
+        return {};
+    }
+
+    std::vector<std::string> Symbols;
+    for(size_t Pos = Strings; Pos < Data.size();)
+    {
+        size_t End = Pos;
+        while(End < Data.size() && Data[End] != 0)
+        {
+            ++End;
+        }
+        if(End > Pos)
+        {
+            Symbols.emplace_back(reinterpret_cast<const char *>(Data.data() + Pos), End - Pos);
+        }
+        Pos = End + 1;
+    }
+    return Symbols;
+}
+
+bool stdcallImportCandidate(const std::string &ArchiveSymbol, std::string &RawName,
+                            std::string &DecoratedName)
+{
+    std::string S = ArchiveSymbol;
+    static const std::string ImpPrefix = "__imp__";
+    if(S.compare(0, ImpPrefix.size(), ImpPrefix) == 0)
+    {
+        S.erase(0, ImpPrefix.size());
+    }
+
+    if(!endsWithStdcallSuffix(S))
+    {
+        return false;
+    }
+
+    size_t At = S.rfind('@');
+    std::string Base = S.substr(0, At);
+    if(Base.empty() || Base[0] == '?' || Base[0] == '@')
+    {
+        return false;
+    }
+
+    if(Base[0] == '_')
+    {
+        Base.erase(0, 1);
+    }
+    if(Base.empty())
+    {
+        return false;
+    }
+
+    RawName = Base;
+    DecoratedName = Base + S.substr(At);
+    return true;
+}
+
+void addIfDirectory(std::vector<fs::path> &Dirs, const fs::path &Dir)
+{
+    if(Dir.empty() || !fs::is_directory(Dir))
+    {
+        return;
+    }
+    fs::path Canonical = fs::absolute(Dir);
+    if(std::find(Dirs.begin(), Dirs.end(), Canonical) == Dirs.end())
+    {
+        Dirs.push_back(Canonical);
+    }
+}
+
+void addEnvDirs(std::vector<fs::path> &Dirs, const char *Name)
+{
+    const char *Value = std::getenv(Name);
+    if(!Value)
+    {
+        return;
+    }
+    std::string All(Value);
+    size_t Pos = 0;
+    while(Pos <= All.size())
+    {
+        size_t Next = All.find(';', Pos);
+        std::string Part = All.substr(Pos, Next == std::string::npos ? std::string::npos : Next - Pos);
+        if(!Part.empty())
+        {
+            addIfDirectory(Dirs, fs::path(Part));
+        }
+        if(Next == std::string::npos)
+        {
+            break;
+        }
+        Pos = Next + 1;
+    }
+}
+
+void addWindowsSdkLibDirs(std::vector<fs::path> &Dirs, const std::string &Arch)
+{
+    std::vector<fs::path> Roots;
+    if(const char *SdkDir = std::getenv("WindowsSdkDir"))
+    {
+        Roots.emplace_back(SdkDir);
+    }
+    Roots.emplace_back("C:/Program Files (x86)/Windows Kits/10");
+
+    for(const fs::path &Root : Roots)
+    {
+        fs::path LibRoot = Root / "Lib";
+        if(!fs::is_directory(LibRoot))
+        {
+            continue;
+        }
+        std::vector<fs::path> Versions;
+        for(fs::directory_iterator It(LibRoot), End; It != End; ++It)
+        {
+            if(fs::is_directory(It->path()))
+            {
+                Versions.push_back(It->path());
+            }
+        }
+        std::sort(Versions.begin(), Versions.end());
+        for(auto It = Versions.rbegin(); It != Versions.rend(); ++It)
+        {
+            addIfDirectory(Dirs, *It / "um" / Arch);
+        }
+    }
+}
+
+std::vector<fs::path> importLibrarySearchDirs(const std::string &BinaryPath, const std::string &Arch)
+{
+    std::vector<fs::path> Dirs;
+    fs::path Input(BinaryPath);
+    addIfDirectory(Dirs, fs::current_path() / "lib");
+    addIfDirectory(Dirs, Input.parent_path() / "lib");
+    addWindowsSdkLibDirs(Dirs, Arch);
+    addEnvDirs(Dirs, "LIB");
+    return Dirs;
+}
+
+std::unordered_map<std::string, std::string> loadImportDecorations(
+    const std::string &BinaryPath, const std::vector<std::string> &Libraries, const std::string &Arch)
+{
+    std::unordered_map<std::string, std::string> Result;
+    std::vector<fs::path> Dirs = importLibrarySearchDirs(BinaryPath, Arch);
+
+    for(const std::string &Library : Libraries)
+    {
+        std::string LibBase = fs::path(Library).replace_extension("").string();
+        std::string LibFile = LibBase + ".lib";
+        for(const fs::path &Dir : Dirs)
+        {
+            fs::path Candidate = Dir / LibFile;
+            if(!fs::exists(Candidate))
+            {
+                continue;
+            }
+            size_t Before = Result.size();
+            for(const std::string &Symbol : readCoffArchiveSymbols(Candidate))
+            {
+                std::string RawName;
+                std::string DecoratedName;
+                if(stdcallImportCandidate(Symbol, RawName, DecoratedName))
+                {
+                    Result.emplace(toLower(LibBase) + "!" + RawName, DecoratedName);
+                }
+            }
+            if(Result.size() != Before)
+            {
+                break;
+            }
+        }
+    }
+    return Result;
+}
+} // namespace
 
 PeReader::PeReader(std::string Path, std::string Name, std::shared_ptr<gtirb::Context> Context,
                    gtirb::IR *IR, std::shared_ptr<LIEF::Binary> Binary)
@@ -84,7 +345,13 @@ void PeReader::buildSections()
             continue;
         }
 
-        gtirb::Section *S = Module->addSection(*Context, Section.name());
+        std::string SectionName = Section.name();
+        if(SectionName == ".rdata" && Initialized && Readable && !Writable && !Executable)
+        {
+            SectionName = "CONST";
+        }
+
+        gtirb::Section *S = Module->addSection(*Context, SectionName);
 
         // Add section flags to GTIRB Section.
         if(Allocated)
@@ -133,14 +400,26 @@ void PeReader::buildSymbols()
     // Some binaries can have duplicated import entries
     // but we want to avoid creating duplicated symbols.
     std::set<std::string> ImportedNames;
+    auto AddProxySymbol = [&](const std::string &Name, bool MarkImported) {
+        if(!ImportedNames.count(Name))
+        {
+            gtirb::Symbol *Symbol = Module->addSymbol(*Context, Name);
+            Symbol->setReferent(Module->addProxyBlock(*Context));
+            if(MarkImported)
+            {
+                ImportedSymbols.push_back(Symbol->getUUID());
+            }
+            ImportedNames.insert(Name);
+        }
+    };
+
     for(auto &Entry : importEntries())
     {
         std::string &Function = std::get<2>(Entry);
-        if(!ImportedNames.count(Function))
+        AddProxySymbol(Function, true);
+        if(Function.find('@') != std::string::npos)
         {
-            gtirb::Symbol *Symbol = Module->addSymbol(*Context, Function);
-            ImportedSymbols.push_back(Symbol->getUUID());
-            ImportedNames.insert(Function);
+            AddProxySymbol("__imp__" + Function, false);
         }
     }
     for(auto &Entry : exportEntries())
@@ -202,8 +481,9 @@ void PeReader::addAuxData()
     // Add `peExportEntries' aux data table.
     Module->addAuxData<gtirb::schema::ExportEntries>(exportEntries());
 
-    // Add `peResources' aux data table
-    Module->addAuxData<gtirb::schema::PeResources>(resources());
+    // Do not embed PE resources into GTIRB. This pipeline keeps resources
+    // outside the ASM/GTIRB path and links them separately.
+    Module->addAuxData<gtirb::schema::PeResources>(std::vector<auxdata::PeResource>{});
 
     // Add `peDataDirectories` aux data table.
     Module->addAuxData<gtirb::schema::PeDataDirectories>(dataDirectories());
@@ -216,13 +496,14 @@ void PeReader::addAuxData()
     {
         std::map<std::string, uint64_t> PeLoadConfig;
 
-        LIEF::PE::LoadConfiguration::VERSION Version = Pe->load_configuration()->version();
-        if(Version != LIEF::PE::LoadConfiguration::VERSION::UNKNOWN)
+        auto *LoadConfiguration = Pe->load_configuration();
+        if(auto SEHandlerTable = LoadConfiguration->se_handler_table())
         {
-            auto *LoadConfiguration =
-                reinterpret_cast<LIEF::PE::LoadConfigurationV0 *>(Pe->load_configuration());
-            PeLoadConfig.insert({"SEHandlerTable", LoadConfiguration->se_handler_table()});
-            PeLoadConfig.insert({"SEHandlerCount", LoadConfiguration->se_handler_count()});
+            PeLoadConfig.insert({"SEHandlerTable", *SEHandlerTable});
+        }
+        if(auto SEHandlerCount = LoadConfiguration->se_handler_count())
+        {
+            PeLoadConfig.insert({"SEHandlerCount", *SEHandlerCount});
         }
 
         Module->addAuxData<gtirb::schema::PeLoadConfig>(std::move(PeLoadConfig));
@@ -393,16 +674,63 @@ std::vector<auxdata::PeResource> PeReader::resources()
 std::vector<auxdata::PeImportEntry> PeReader::importEntries()
 {
     std::vector<auxdata::PeImportEntry> ImportEntries;
+    std::vector<std::string> Libraries;
+    for(auto &Import : Pe->imports())
+    {
+        Libraries.push_back(Import.name());
+    }
+    std::unordered_map<std::string, std::string> ImportDecorations;
+    if(isa() == gtirb::ISA::IA32)
+    {
+        ImportDecorations = loadImportDecorations(Path, Libraries, "x86");
+    }
+    if(std::getenv("DDISASM_DEBUG_IMPORT_DECORATIONS"))
+    {
+        std::cerr << "PE import decorations loaded: " << ImportDecorations.size() << "\n";
+        for(const std::string &Name : {"kernel32!GetTickCount", "opengl32!glClear",
+                                       "user32!SetWindowTextA"})
+        {
+            auto It = ImportDecorations.find(Name);
+            if(It != ImportDecorations.end())
+            {
+                std::cerr << "  " << Name << " -> " << It->second << "\n";
+            }
+        }
+        int Printed = 0;
+        for(const auto &[Key, Value] : ImportDecorations)
+        {
+            std::string LowerKey = toLower(Key);
+            if(LowerKey.find("gettick") != std::string::npos
+               || LowerKey.find("glclear") != std::string::npos
+               || LowerKey.find("setwindowtext") != std::string::npos)
+            {
+                std::cerr << "  candidate " << Key << " -> " << Value << "\n";
+                if(++Printed >= 12)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
     for(auto &Import : Pe->imports())
     {
         uint64_t ImageBase = Pe->optional_header().imagebase();
         for(auto &Entry : Import.entries())
         {
-            std::string ImportName = fs::change_extension(Import.name(), "").string();
+            std::string ImportName = fs::path(Import.name()).replace_extension("").string();
             int64_t Ordinal = Entry.is_ordinal() ? Entry.ordinal() : -1;
             std::string Function = Entry.is_ordinal()
                                        ? ImportName + '@' + std::to_string(Entry.ordinal())
                                        : Entry.name();
+            if(!Entry.is_ordinal() && Function.find('@') == std::string::npos)
+            {
+                auto It = ImportDecorations.find(toLower(ImportName) + "!" + Function);
+                if(It != ImportDecorations.end())
+                {
+                    Function = It->second;
+                }
+            }
             ImportEntries.push_back(
                 {ImageBase + Entry.iat_address(), Ordinal, Function, Import.name()});
         }

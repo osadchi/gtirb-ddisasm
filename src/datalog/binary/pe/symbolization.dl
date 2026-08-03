@@ -34,6 +34,28 @@ moved_displacement_candidate(EA,Op_index,Dest,0x7FFE0000,Dest-0x7FFE0000):-
 got_reference(Address,Function):-
     pe_import_entry(Address,_,Function,_).
 
+.decl iat_proxy_symbolic_operand(EA:address,Index:operand_index)
+
+iat_proxy_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    code(EA),
+    symbolic_operand(EA,Index,Dest,_),
+    pe_import_entry(Dest,_,Function,_),
+    match(".*@[0-9]+$",Function).
+
+symbolic_expr(EA+InstrOffset,Size,ImpSymbol,0):-
+    iat_proxy_symbolic_operand(EA,Index),
+    symbolic_operand(EA,Index,Dest,_),
+    pe_import_entry(Dest,_,Function,_),
+    ImpSymbol = cat("__imp__",Function),
+    (
+        instruction_immediate_offset(EA,Index,InstrOffset,Size);
+        instruction_displacement_offset(EA,Index,InstrOffset,Size)
+    ),
+    !symbolic_expr_from_relocation(EA+InstrOffset,_,_,_,_),
+    !symbol_minus_symbol_from_relocation(EA+InstrOffset,_,_,_,_,_),
+    !symbol_minus_symbol(EA+InstrOffset,_,_,_,_,_).
+
 //PE binaries have plt-like entries
 // These are no delimited to their own section
 plt_block(EA,Function):-
@@ -45,6 +67,16 @@ plt_block(EA,Function):-
 
 .decl reg_has_base_image(EA:address,Reg:register)
 
+.decl pe_image_base_symbol(Symbol:symbol)
+
+pe_image_base_symbol("___ImageBase"):-
+    binary_format("PE"),
+    binary_isa("X86").
+
+pe_image_base_symbol("__ImageBase"):-
+    binary_format("PE"),
+    !binary_isa("X86").
+
 reg_has_base_image(EA,Reg):-
     base_address(ImageBase),
     pc_relative_operand(EA,_,ImageBase),
@@ -52,9 +84,10 @@ reg_has_base_image(EA,Reg):-
     reg_def_use.def(EA,Reg),
     instruction_get_operation(EA,"LEA").
 
-symbolic_expr_from_relocation(EA_data,Size,"__ImageBase",0,ImageBase),
+symbolic_expr_from_relocation(EA_data,Size,ImageBaseSymbol,0,ImageBase),
 reg_has_base_image(EA_code,Reg):-
     binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase),
     arch.pointer_size(Size),
     code(EA_code),
@@ -146,8 +179,9 @@ base_relative_symbolic_operand(EA,Op_index,Value):-
     op_indirect(Op,_,_,_,_,_,Size),
     base_address(ImageBase).
 
-inferred_special_symbol(ImageBase,"__ImageBase","LOCAL","DEFAULT","NONE","Beg"):-
+inferred_special_symbol(ImageBase,ImageBaseSymbol,"LOCAL","DEFAULT","NONE","Beg"):-
     binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase).
 
 inferred_special_symbol(Start,"__EntryPoint","GLOBAL","DEFAULT","FUNC","Beg"):-
@@ -185,9 +219,10 @@ labeled_data_candidate(ImageBase+Dest):-
 
 .decl dos_header_symbolic_operand(EA:address,Dest:unsigned)
 
-symbolic_expr_from_relocation(EA+Disp_offset,Size,"__ImageBase",as(Dest-ImageBase,number),Dest),
+symbolic_expr_from_relocation(EA+Disp_offset,Size,ImageBaseSymbol,as(Dest-ImageBase,number),Dest),
 dos_header_symbolic_operand(EA,Dest):-
     binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase),
     pc_relative_operand(EA,_,Dest),
     instruction_displacement_offset(EA,Op_index,Disp_offset,_),
@@ -196,9 +231,10 @@ dos_header_symbolic_operand(EA,Dest):-
     Dest > ImageBase,
     Dest < ImageBase + 64.
 
-symbolic_expr_from_relocation(EA+Disp_offset,Size,"__ImageBase",as(Dest-ImageBase,number),Dest),
+symbolic_expr_from_relocation(EA+Disp_offset,Size,ImageBaseSymbol,as(Dest-ImageBase,number),Dest),
 dos_header_symbolic_operand(EA+Disp_offset,Dest):-
     binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase),
     op_indirect(Op,_,_,_,1,Offset,Size),
     instruction_get_op(EA,Op_index,Op),
@@ -207,9 +243,10 @@ dos_header_symbolic_operand(EA+Disp_offset,Dest):-
     Dest >= ImageBase,
     Dest <= ImageBase+64.
 
-symbolic_expr_from_relocation(EA+Disp_offset,Size/8,"__ImageBase",as(Dest-ImageBase,number),Dest),
+symbolic_expr_from_relocation(EA+Disp_offset,Size/8,ImageBaseSymbol,as(Dest-ImageBase,number),Dest),
 dos_header_symbolic_operand(EA+Disp_offset,Dest):-
     binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase),
     op_immediate(Op,Offset,_),
     instruction_get_op(EA,Op_index,Op),

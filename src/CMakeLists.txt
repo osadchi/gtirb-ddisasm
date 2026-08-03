@@ -142,6 +142,7 @@ set(DATALOG_BASE_SOURCES
     datalog/binary/pe/pe_binaries.dl
     datalog/binary/pe/exceptions.dl
     datalog/binary/pe/relocations.dl
+    datalog/binary/pe/symbolization.dl
     datalog/basic_def_used.dl
     datalog/bitmasks.dl
     datalog/boundary_value_analysis.dl

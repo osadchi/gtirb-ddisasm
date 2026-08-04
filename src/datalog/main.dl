@@ -222,6 +222,9 @@ binary_isa(ArchName):-
 .decl analyzer_consensus_instruction(EA:address,Size:unsigned)
 .input analyzer_consensus_instruction
 
+.decl analyzer_exact_instruction(EA:address,Size:unsigned)
+.input analyzer_exact_instruction
+
 .decl analyzer_data_block(EA:address,Size:unsigned,Kind:symbol,Section:symbol)
 .input analyzer_data_block
 
@@ -239,6 +242,12 @@ binary_isa(ArchName):-
 
 .decl analyzer_strong_flow_target(EA:address)
 .input analyzer_strong_flow_target
+
+.decl analyzer_data_xref(From:address,To:address)
+.input analyzer_data_xref
+
+.decl analyzer_computed_jump_target(From:address,To:address)
+.input analyzer_computed_jump_target
 
 .decl dynamic_entry(tag:symbol, value:unsigned)
 .input dynamic_entry

@@ -723,6 +723,30 @@ known_block(Block,"data",Stride,"pe-x86 repeated pointer record"):-
     arch.pointer_size(Pt_size),
     Block = EA - (Stride - Pt_size).
 
+// A code-side indirect jump, a DATA xref to a table, and computed-jump xrefs
+// to the values stored in contiguous pointer slots independently identify a
+// jump table embedded in an executable section.  Requiring all three facts
+// avoids turning arbitrary code-looking pointer values into data.
+.decl analyzer_jump_table_entry(Jump:address,EA:address,Size:unsigned)
+
+analyzer_jump_table_entry(Jump,Table,Size):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    indirect_jump(Jump),
+    analyzer_data_xref(Jump,Table),
+    analyzer_pointer_slot(Table,Dest,Size),
+    arch.pointer_size(Size),
+    analyzer_computed_jump_target(Jump,Dest).
+
+analyzer_jump_table_entry(Jump,EA+Size,Size):-
+    analyzer_jump_table_entry(Jump,EA,Size),
+    analyzer_pointer_slot(EA+Size,Dest,Size),
+    analyzer_computed_jump_target(Jump,Dest).
+
+data_block_candidate(EA,Size),
+known_block(EA,"data",Size,"analyzer jump table"):-
+    analyzer_jump_table_entry(_,EA,Size).
+
 data_block_candidate(Block,Size),
 known_block(Block,"data",Size,"object symbol"):-
     defined_symbol(Block,Size,"OBJECT",_,_,_,_,_,_),
@@ -939,6 +963,17 @@ known_block(Block,"code",Size,"function symbol"):-
 // score so a mistaken no-return inference cannot turn the continuation into data.
 known_block(Block,"code",Size,"analyzer call fallthrough"):-
     analyzer_call_fallthrough_target(Block),
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg.
+
+// A destination independently reported as a computed-jump target and decoded
+// to the same instruction by Ghidra and IDA is executable code.  Making only
+// this intersection structural prevents a symbolic displacement embedded in
+// the instruction from winning as data and shifting decoding into its
+// immediate byte.
+known_block(Block,"code",Size,"analyzer computed jump target"):-
+    analyzer_computed_jump_target(_,Block),
+    analyzer_exact_instruction(Block,_),
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg.
 

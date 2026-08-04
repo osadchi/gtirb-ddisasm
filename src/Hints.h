@@ -62,6 +62,7 @@ private:
                        std::unordered_map<std::string, std::list<std::pair<uint32_t, std::string>>>>
         HintsTable;
     std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> AnalyzerFunctionInstructions;
+    std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> AnalyzerInstructions;
 };
 
 #endif /* _HINTS_H_ */

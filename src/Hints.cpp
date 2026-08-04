@@ -283,11 +283,16 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
             continue;
         }
 
-        if(!FunctionEntry.empty() && parseUnsigned(VaText, Va) && parseUnsigned(SizeText, Size)
-           && Size != 0 && !Mnemonic.empty())
+        if(parseUnsigned(VaText, Va) && parseUnsigned(SizeText, Size) && Size != 0
+           && !Mnemonic.empty())
         {
-            AnalyzerFunctionInstructions[Va] = {Size, upperCopy(Mnemonic)};
-            ++FunctionInstructionCount;
+            auto Instruction = std::make_pair(Size, upperCopy(Mnemonic));
+            AnalyzerInstructions[Va] = Instruction;
+            if(!FunctionEntry.empty())
+            {
+                AnalyzerFunctionInstructions[Va] = Instruction;
+                ++FunctionInstructionCount;
+            }
         }
 
         if(containsCaseInsensitive(FlowType, "CALL") && !FallthroughText.empty()
@@ -314,6 +319,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::string Line;
     uint32_t LineNumber = 0;
     uint64_t Count = 0;
+    uint64_t ExactCount = 0;
     std::set<uint64_t> Emitted;
     while(std::getline(Stream, Line))
     {
@@ -341,8 +347,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             continue;
         }
 
-        auto It = AnalyzerFunctionInstructions.find(Va);
-        if(It == AnalyzerFunctionInstructions.end() || Emitted.count(Va) != 0)
+        auto It = AnalyzerInstructions.find(Va);
+        if(It == AnalyzerInstructions.end() || Emitted.count(Va) != 0)
         {
             continue;
         }
@@ -360,12 +366,19 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             continue;
         }
 
-        addTuple(AnalyzerNamespace, "analyzer_consensus_instruction", LineNumber,
+        addTuple(AnalyzerNamespace, "analyzer_exact_instruction", LineNumber,
                  std::to_string(Va) + "\t" + std::to_string(It->second.first));
+        ++ExactCount;
+        if(AnalyzerFunctionInstructions.count(Va) != 0)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_consensus_instruction", LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(It->second.first));
+            ++Count;
+        }
         Emitted.insert(Va);
-        ++Count;
     }
     std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
+    std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
 }
 
 void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
@@ -579,6 +592,8 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t StrongCount = 0;
+    uint64_t DataXrefCount = 0;
+    uint64_t ComputedJumpCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -587,18 +602,34 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
             continue;
         }
         auto Row = splitTab(Line);
+        std::string FromText;
         std::string TargetText;
         std::string RefType;
         std::string FromKind;
         std::string ToSection;
+        uint64_t From = 0;
         uint64_t Target = 0;
-        if(!getField(Header, Row, "to_va", TargetText)
+        if(!getField(Header, Row, "from_va", FromText)
+           || !getField(Header, Row, "to_va", TargetText)
            || !getField(Header, Row, "ref_type", RefType)
            || !getField(Header, Row, "from_kind", FromKind)
            || !getField(Header, Row, "to_section", ToSection)
-           || !parseUnsigned(TargetText, Target))
+           || !parseUnsigned(FromText, From) || !parseUnsigned(TargetText, Target))
         {
             continue;
+        }
+
+        if(FromKind == "code" && ToSection == ".text" && RefType == "DATA")
+        {
+            addTuple(AnalyzerNamespace, "analyzer_data_xref", LineNumber,
+                     std::to_string(From) + "\t" + std::to_string(Target));
+            ++DataXrefCount;
+        }
+        if(FromKind == "code" && ToSection == ".text" && RefType == "COMPUTED_JUMP")
+        {
+            addTuple(AnalyzerNamespace, "analyzer_computed_jump_target", LineNumber,
+                     std::to_string(From) + "\t" + std::to_string(Target));
+            ++ComputedJumpCount;
         }
 
         if(FromKind != "code" || ToSection != ".text" || !isCodeFlowRefType(RefType))
@@ -617,6 +648,8 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer flow targets: " << Count << "\n";
     std::cerr << "Loaded analyzer strong flow targets: " << StrongCount << "\n";
+    std::cerr << "Loaded analyzer data xrefs: " << DataXrefCount << "\n";
+    std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";
 }
 
 void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace)

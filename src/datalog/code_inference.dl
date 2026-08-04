@@ -747,6 +747,17 @@ data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"analyzer jump table"):-
     analyzer_jump_table_entry(_,EA,Size).
 
+// A pointer value whose bytes exactly encode its analyzer-reported target is
+// data even when it is embedded in an executable section.  This covers
+// compiler-emitted pointer tables that otherwise happen to decode as code.
+data_block_candidate(EA,Size),
+known_block(EA,"data",Size,"analyzer pointer slot in code"):-
+    analyzer_pointer_slot(EA,_,Size),
+    loaded_section(Begin,End,Section),
+    code_section(Section),
+    Begin <= EA,
+    EA + Size <= End.
+
 data_block_candidate(Block,Size),
 known_block(Block,"data",Size,"object symbol"):-
     defined_symbol(Block,Size,"OBJECT",_,_,_,_,_,_),

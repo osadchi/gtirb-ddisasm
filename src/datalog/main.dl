@@ -255,6 +255,9 @@ binary_isa(ArchName):-
 .decl analyzer_function_entry(EA:address)
 .input analyzer_function_entry
 
+.decl analyzer_ida_scalar(EA:address,Size:unsigned)
+.input analyzer_ida_scalar
+
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 

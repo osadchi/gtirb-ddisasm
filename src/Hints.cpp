@@ -361,10 +361,57 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint32_t LineNumber = 0;
     uint64_t Count = 0;
     uint64_t ExactCount = 0;
+    uint64_t ScalarCount = 0;
     std::set<uint64_t> Emitted;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
+        // IDA distinguishes a numeric dword from a symbolic pointer in its
+        // listing (`dd 400000h` versus `dd offset name`).  Preserve this exact
+        // scalar evidence before restricting the rest of this reader to code.
+        auto Colon = Line.find(':');
+        if(Colon != std::string::npos && Line.size() >= Colon + 1 + 8)
+        {
+            uint64_t DataVa = 0;
+            try
+            {
+                size_t Pos = 0;
+                DataVa = std::stoull(Line.substr(Colon + 1, 8), &Pos, 16);
+                if(Pos == 8)
+                {
+                    std::string Rest = Line.substr(Colon + 1 + 8);
+                    auto Comment = Rest.find(';');
+                    if(Comment != std::string::npos)
+                    {
+                        Rest.erase(Comment);
+                    }
+                    std::stringstream Tokens(Rest);
+                    std::string Token;
+                    while(Tokens >> Token)
+                    {
+                        if(upperCopy(Token) != "DD")
+                        {
+                            continue;
+                        }
+                        std::string Operand;
+                        if(Tokens >> Operand && Operand.size() > 1 && Operand.back() != ','
+                           && (Operand.back() == 'h' || Operand.back() == 'H')
+                           && std::all_of(Operand.begin(), Operand.end() - 1,
+                                          [](unsigned char C) { return std::isxdigit(C); }))
+                        {
+                            addTuple(AnalyzerNamespace, "analyzer_ida_scalar", LineNumber,
+                                     std::to_string(DataVa) + "\t4");
+                            ++ScalarCount;
+                        }
+                        break;
+                    }
+                }
+            }
+            catch(const std::exception &)
+            {
+            }
+        }
+
         constexpr size_t PrefixSize = 6;
         constexpr size_t AddressSize = 8;
         if(Line.size() <= PrefixSize + AddressSize
@@ -420,6 +467,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     }
     std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
+    std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
 }
 
 void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)

@@ -531,7 +531,8 @@ analyzer_addressed_ascii_string(EA):-
 address_in_data(EA,Val):-
     analyzer_pointer_slot(EA,Val,Size),
     arch.pointer_size(Size),
-    !analyzer_addressed_ascii_string(EA).
+    !analyzer_addressed_ascii_string(EA),
+    !analyzer_ida_scalar(EA,Size).
 
 // A pointer-sized integer beginning strictly inside an analyzer-confirmed
 // terminated string is character data, not an address.  Explicit pointer-slot
@@ -539,8 +540,9 @@ address_in_data(EA,Val):-
 .decl analyzer_confirmed_pointer(EA:address)
 
 analyzer_confirmed_pointer(EA):-
-    analyzer_pointer_slot(EA,_,_),
-    !analyzer_addressed_ascii_string(EA).
+    analyzer_pointer_slot(EA,_,Size),
+    !analyzer_addressed_ascii_string(EA),
+    !analyzer_ida_scalar(EA,Size).
 
 analyzer_confirmed_pointer(EA):-
     relocation(EA,_,_,_,_,_,_).
@@ -586,6 +588,7 @@ address_in_data_refined(EA,Val):-
     address_in_data(EA,Val),
     !analyzer_string_interior_nonpointer(EA),
     !analyzer_addressed_ascii_string(EA),
+    !analyzer_ida_scalar(EA,PtSize),
     data_segment(Beg,End),
     Val >= Beg,
     Val <= End,
@@ -609,6 +612,7 @@ address_in_data_refined(EA,Val):-
     address_in_data(EA,Val),
     !analyzer_string_interior_nonpointer(EA),
     !analyzer_addressed_ascii_string(EA),
+    !analyzer_ida_scalar(EA,PtSize),
     block(Val),
     data_segment(Beg0,End0),
     arch.pointer_size(PtSize),
@@ -874,7 +878,8 @@ data_object_point(EA,Pt_size,"symbol",3,"pointer array"):-
 data_object_point(EA,Pt_size,"symbol",100,"analyzer pointer slot"):-
     data_object_candidate(EA,Pt_size,"symbol"),
     analyzer_pointer_slot(EA,_,Pt_size),
-    !analyzer_addressed_ascii_string(EA).
+    !analyzer_addressed_ascii_string(EA),
+    !analyzer_ida_scalar(EA,Pt_size).
 
 data_object_point(EA,Pt_size,"symbol",-100,"analyzer scalar data"):-
     data_object_candidate(EA,Pt_size,"symbol"),

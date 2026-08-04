@@ -373,6 +373,13 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
             ParentType = Type;
             ParentSection = Section;
             HaveParent = true;
+            if(Type == "undefined4" && Size == 4 && Section == ".data")
+            {
+                addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Size)
+                             + "\tstructured-field\t" + Section);
+                ++Count;
+            }
         }
         else if(HaveParent && Depth == 1 && IsComponent == "True"
                 && ParentType == "FuncInfo" && ParentSection == Section

@@ -64,7 +64,7 @@ default_heuristic_weight("address in data array",SIMPLE_WEIGHT,1).
 default_heuristic_weight("aligned address in data",SIMPLE_WEIGHT,1).
 default_heuristic_weight("analyzer code",SIMPLE_WEIGHT,3).
 default_heuristic_weight("analyzer flow target",SIMPLE_WEIGHT,4).
-default_heuristic_weight("analyzer strong flow target",SIMPLE_WEIGHT,16).
+default_heuristic_weight("analyzer strong flow target",SIMPLE_WEIGHT,64).
 default_heuristic_weight("appears",SIMPLE_WEIGHT,3).
 default_heuristic_weight("basic point",SIMPLE_WEIGHT,0).
 default_heuristic_weight("code section start",SIMPLE_WEIGHT,1).

@@ -69,6 +69,7 @@ public:
     void loadHints(const std::string& Path);
     void loadAnalyzerCodeBlocks(const std::string& Path);
     void loadAnalyzerInstructions(const std::string& Path);
+    void loadAnalyzerIdaListing(const std::string& Path);
     void loadAnalyzerDataUnits(const std::string& Path);
     void loadAnalyzerStructuredData(const std::string& Path);
     void loadAnalyzerPtrSlots(const std::string& Path);

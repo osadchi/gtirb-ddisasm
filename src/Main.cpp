@@ -144,6 +144,8 @@ int main(int argc, char **argv)
         "Ghidra/export TSV with code block spans used as code evidence")(
         "analyzer-instructions", po::value<std::string>(),
         "Ghidra/export TSV with call fallthroughs used as code evidence")(
+        "analyzer-ida-listing", po::value<std::string>(),
+        "IDA listing used with Ghidra function instructions as consensus code evidence")(
         "analyzer-data-units", po::value<std::string>(),
         "Ghidra/export TSV with data units used as narrow data/scalar evidence")(
         "analyzer-structured-data", po::value<std::string>(),
@@ -329,6 +331,10 @@ int main(int argc, char **argv)
     if(vm.count("analyzer-instructions"))
     {
         Pipeline.loadAnalyzerInstructions(vm["analyzer-instructions"].as<std::string>());
+    }
+    if(vm.count("analyzer-ida-listing"))
+    {
+        Pipeline.loadAnalyzerIdaListing(vm["analyzer-ida-listing"].as<std::string>());
     }
     if(vm.count("analyzer-data-units"))
     {

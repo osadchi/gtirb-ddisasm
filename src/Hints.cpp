@@ -113,6 +113,13 @@ bool containsCaseInsensitive(std::string Text, std::string Needle)
     return Text.find(Needle) != std::string::npos;
 }
 
+std::string upperCopy(std::string Text)
+{
+    std::transform(Text.begin(), Text.end(), Text.begin(),
+                   [](unsigned char C) { return std::toupper(C); });
+    return Text;
+}
+
 bool isPointerLikeType(const std::string &Type)
 {
     return Type.find('*') != std::string::npos || containsCaseInsensitive(Type, "pointer");
@@ -247,6 +254,7 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
 
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
+    uint64_t FunctionInstructionCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -255,24 +263,103 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
             continue;
         }
         auto Row = splitTab(Line);
-        std::string FlowType;
-        std::string FallthroughText;
-        std::string Section;
+        std::string FlowType, FallthroughText, Section, VaText, SizeText, Mnemonic,
+            FunctionEntry;
         uint64_t Fallthrough = 0;
+        uint64_t Va = 0, Size = 0;
         if(!getField(Header, Row, "flow_type", FlowType)
            || !getField(Header, Row, "fallthrough", FallthroughText)
-           || !getField(Header, Row, "section", Section) || Section != ".text"
-           || !containsCaseInsensitive(FlowType, "CALL") || FallthroughText.empty()
-           || !parseUnsigned(FallthroughText, Fallthrough))
+           || !getField(Header, Row, "section", Section)
+           || !getField(Header, Row, "va", VaText) || !getField(Header, Row, "size", SizeText)
+           || !getField(Header, Row, "mnemonic", Mnemonic)
+           || !getField(Header, Row, "function_entry", FunctionEntry) || Section != ".text")
         {
             continue;
         }
 
-        addTuple(AnalyzerNamespace, "analyzer_call_fallthrough_target", LineNumber,
-                 std::to_string(Fallthrough));
-        ++Count;
+        if(!FunctionEntry.empty() && parseUnsigned(VaText, Va) && parseUnsigned(SizeText, Size)
+           && Size != 0 && !Mnemonic.empty())
+        {
+            AnalyzerFunctionInstructions[Va] = {Size, upperCopy(Mnemonic)};
+            ++FunctionInstructionCount;
+        }
+
+        if(containsCaseInsensitive(FlowType, "CALL") && !FallthroughText.empty()
+           && parseUnsigned(FallthroughText, Fallthrough))
+        {
+            addTuple(AnalyzerNamespace, "analyzer_call_fallthrough_target", LineNumber,
+                     std::to_string(Fallthrough));
+            ++Count;
+        }
     }
     std::cerr << "Loaded analyzer call fallthrough targets: " << Count << "\n";
+    std::cerr << "Loaded analyzer function instructions: " << FunctionInstructionCount << "\n";
+}
+
+void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find IDA listing file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    uint32_t LineNumber = 0;
+    uint64_t Count = 0;
+    std::set<uint64_t> Emitted;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        constexpr size_t PrefixSize = 6;
+        constexpr size_t AddressSize = 8;
+        if(Line.size() <= PrefixSize + AddressSize
+           || !containsCaseInsensitive(Line.substr(0, PrefixSize), ".text:"))
+        {
+            continue;
+        }
+
+        uint64_t Va = 0;
+        try
+        {
+            size_t Pos = 0;
+            Va = std::stoull(Line.substr(PrefixSize, AddressSize), &Pos, 16);
+            if(Pos != AddressSize)
+            {
+                continue;
+            }
+        }
+        catch(const std::exception &)
+        {
+            continue;
+        }
+
+        auto It = AnalyzerFunctionInstructions.find(Va);
+        if(It == AnalyzerFunctionInstructions.end() || Emitted.count(Va) != 0)
+        {
+            continue;
+        }
+
+        std::string Rest = Line.substr(PrefixSize + AddressSize);
+        auto Begin = Rest.find_first_not_of(" \t");
+        if(Begin == std::string::npos)
+        {
+            continue;
+        }
+        auto End = Rest.find_first_of(" \t", Begin);
+        std::string Mnemonic = upperCopy(Rest.substr(Begin, End - Begin));
+        if(Mnemonic != It->second.second)
+        {
+            continue;
+        }
+
+        addTuple(AnalyzerNamespace, "analyzer_consensus_instruction", LineNumber,
+                 std::to_string(Va) + "\t" + std::to_string(It->second.first));
+        Emitted.insert(Va);
+        ++Count;
+    }
+    std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
 }
 
 void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)

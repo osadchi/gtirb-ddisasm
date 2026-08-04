@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 #ifndef _HINTS_H_
 #define _HINTS_H_
+#include <cstdint>
 #include <list>
 #include <map>
 #include <set>
@@ -39,6 +40,7 @@ public:
     void read(const std::string& FileName, const std::set<std::string>& Namespaces);
     void readAnalyzerCodeBlocks(const std::string& FileName);
     void readAnalyzerInstructions(const std::string& FileName);
+    void readAnalyzerIdaListing(const std::string& FileName);
     void readAnalyzerDataUnits(const std::string& FileName);
     void readAnalyzerStructuredData(const std::string& FileName);
     void readAnalyzerPtrSlots(const std::string& FileName);
@@ -59,6 +61,7 @@ private:
     std::unordered_map<std::string,
                        std::unordered_map<std::string, std::list<std::pair<uint32_t, std::string>>>>
         HintsTable;
+    std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> AnalyzerFunctionInstructions;
 };
 
 #endif /* _HINTS_H_ */

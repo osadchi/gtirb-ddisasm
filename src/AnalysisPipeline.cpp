@@ -106,6 +106,11 @@ void AnalysisPipeline::loadAnalyzerInstructions(const std::string &Path)
     DatalogHints.readAnalyzerInstructions(Path);
 }
 
+void AnalysisPipeline::loadAnalyzerIdaListing(const std::string &Path)
+{
+    DatalogHints.readAnalyzerIdaListing(Path);
+}
+
 void AnalysisPipeline::loadAnalyzerDataUnits(const std::string &Path)
 {
     DatalogHints.readAnalyzerDataUnits(Path);

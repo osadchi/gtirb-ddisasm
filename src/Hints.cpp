@@ -104,6 +104,37 @@ bool parseUnsigned(const std::string &Text, uint64_t &Out)
     }
 }
 
+bool parseLittleEndianHexValue(const std::string &Text, uint64_t Width, uint64_t &Out)
+{
+    if(Width == 0 || Width > sizeof(uint64_t) || Text.size() < Width * 2)
+    {
+        return false;
+    }
+
+    Out = 0;
+    for(uint64_t I = 0; I < Width; ++I)
+    {
+        const char High = Text[I * 2];
+        const char Low = Text[I * 2 + 1];
+        auto HexDigit = [](char C) -> int {
+            if(C >= '0' && C <= '9')
+            {
+                return C - '0';
+            }
+            C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+            return C >= 'a' && C <= 'f' ? C - 'a' + 10 : -1;
+        };
+        const int Hi = HexDigit(High);
+        const int Lo = HexDigit(Low);
+        if(Hi < 0 || Lo < 0)
+        {
+            return false;
+        }
+        Out |= static_cast<uint64_t>((Hi << 4) | Lo) << (I * 8);
+    }
+    return true;
+}
+
 bool containsCaseInsensitive(std::string Text, std::string Needle)
 {
     std::transform(Text.begin(), Text.end(), Text.begin(),
@@ -544,23 +575,29 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
         std::string WidthText;
         std::string RefType;
         std::string FunctionEntry;
+        std::string BytesText;
         uint64_t Slot = 0;
         uint64_t Target = 0;
         uint64_t Width = 0;
+        uint64_t EncodedTarget = 0;
         if(!getField(Header, Row, "slot_va", SlotText)
            || !getField(Header, Row, "target_va", TargetText)
            || !getField(Header, Row, "width", WidthText)
            || !getField(Header, Row, "ref_type", RefType)
            || !getField(Header, Row, "function_entry", FunctionEntry)
+           || !getField(Header, Row, "bytes", BytesText)
            || !parseUnsigned(SlotText, Slot) || !parseUnsigned(TargetText, Target)
-           || !parseUnsigned(WidthText, Width) || Width == 0)
+           || !parseUnsigned(WidthText, Width) || Width == 0
+           || !parseLittleEndianHexValue(BytesText, Width, EncodedTarget))
         {
             continue;
         }
 
-        // Keep only data slots. Rows inside functions are instruction operands
-        // (calls, jumps, pushes) and must not become address_in_data facts.
-        if(RefType != "DATA" || !FunctionEntry.empty())
+        // Keep only pointer values physically stored at the reported address.
+        // Ghidra also reports DATA xrefs from instructions outside recognized
+        // functions; their instruction bytes do not encode Target at Slot and
+        // must not become address_in_data facts.
+        if(RefType != "DATA" || !FunctionEntry.empty() || EncodedTarget != Target)
         {
             continue;
         }

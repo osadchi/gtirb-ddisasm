@@ -630,6 +630,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t Count = 0;
     uint64_t StrongCount = 0;
     uint64_t DataXrefCount = 0;
+    uint64_t ImmediateAddressCount = 0;
     uint64_t ComputedJumpCount = 0;
     while(std::getline(Stream, Line))
     {
@@ -644,6 +645,8 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
         std::string RefType;
         std::string FromKind;
         std::string ToSection;
+        std::string InstructionSizeText;
+        std::string InstructionBytes;
         uint64_t From = 0;
         uint64_t Target = 0;
         if(!getField(Header, Row, "from_va", FromText)
@@ -654,6 +657,26 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
            || !parseUnsigned(FromText, From) || !parseUnsigned(TargetText, Target))
         {
             continue;
+        }
+
+        // A 32-bit PUSH immediate whose operand is the address of the target
+        // takes the address of an object; it does not read a pointer stored at
+        // that target.  Keep this evidence separate so printable four-byte
+        // objects are not mistaken for pointers merely because their bytes
+        // happen to form an in-image address.
+        uint64_t InstructionSize = 0;
+        uint64_t Immediate = 0;
+        if(FromKind == "code" && RefType == "DATA"
+           && getField(Header, Row, "instr_size", InstructionSizeText)
+           && getField(Header, Row, "instr_bytes", InstructionBytes)
+           && parseUnsigned(InstructionSizeText, InstructionSize) && InstructionSize == 5
+           && InstructionBytes.size() == 10 && InstructionBytes.substr(0, 2) == "68"
+           && parseLittleEndianHexValue(InstructionBytes.substr(2), 4, Immediate)
+           && Immediate == Target)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_immediate_address", LineNumber,
+                     std::to_string(Target));
+            ++ImmediateAddressCount;
         }
 
         if(FromKind == "code" && ToSection == ".text" && RefType == "DATA")
@@ -686,6 +709,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer flow targets: " << Count << "\n";
     std::cerr << "Loaded analyzer strong flow targets: " << StrongCount << "\n";
     std::cerr << "Loaded analyzer data xrefs: " << DataXrefCount << "\n";
+    std::cerr << "Loaded analyzer immediate addresses: " << ImmediateAddressCount << "\n";
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";
 }
 

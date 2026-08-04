@@ -988,6 +988,18 @@ known_block(Block,"code",Size,"analyzer computed jump target"):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg.
 
+// If a Ghidra code span starts with an instruction independently decoded by
+// both Ghidra and IDA, an internal data candidate must not split that span.
+// The containment requirement keeps analyzer boundaries out of ordinary code.
+known_block(Block,"code",Size,"analyzer consensus span over data"):-
+    analyzer_code_block(Block,AnalyzerSize),
+    analyzer_consensus_instruction(Block,_),
+    data_block_candidate(Data,_),
+    Block <= Data,
+    Data < Block + AnalyzerSize,
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg.
+
 known_block(Block,"code",Size,"fde-entry"):-
     fde_addresses(Block,_),
     !misaligned_fde_start(Block,_),

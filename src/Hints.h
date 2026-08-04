@@ -40,6 +40,7 @@ public:
     void readAnalyzerCodeBlocks(const std::string& FileName);
     void readAnalyzerInstructions(const std::string& FileName);
     void readAnalyzerDataUnits(const std::string& FileName);
+    void readAnalyzerStructuredData(const std::string& FileName);
     void readAnalyzerPtrSlots(const std::string& FileName);
     void readAnalyzerXrefs(const std::string& FileName);
 

@@ -111,6 +111,11 @@ void AnalysisPipeline::loadAnalyzerDataUnits(const std::string &Path)
     DatalogHints.readAnalyzerDataUnits(Path);
 }
 
+void AnalysisPipeline::loadAnalyzerStructuredData(const std::string &Path)
+{
+    DatalogHints.readAnalyzerStructuredData(Path);
+}
+
 void AnalysisPipeline::loadAnalyzerPtrSlots(const std::string &Path)
 {
     DatalogHints.readAnalyzerPtrSlots(Path);

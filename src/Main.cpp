@@ -146,6 +146,8 @@ int main(int argc, char **argv)
         "Ghidra/export TSV with call fallthroughs used as code evidence")(
         "analyzer-data-units", po::value<std::string>(),
         "Ghidra/export TSV with data units used as narrow data/scalar evidence")(
+        "analyzer-structured-data", po::value<std::string>(),
+        "Ghidra/export TSV with recognized structure fields used as data boundaries")(
         "analyzer-ptr-slots", po::value<std::string>(),
         "Ghidra/export TSV with pointer slots used as data pointer evidence")(
         "analyzer-xrefs", po::value<std::string>(),
@@ -331,6 +333,10 @@ int main(int argc, char **argv)
     if(vm.count("analyzer-data-units"))
     {
         Pipeline.loadAnalyzerDataUnits(vm["analyzer-data-units"].as<std::string>());
+    }
+    if(vm.count("analyzer-structured-data"))
+    {
+        Pipeline.loadAnalyzerStructuredData(vm["analyzer-structured-data"].as<std::string>());
     }
     if(vm.count("analyzer-ptr-slots"))
     {

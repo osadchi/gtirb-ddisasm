@@ -1078,6 +1078,9 @@ data_object_boundary(EA):-
     symbolic_expr_from_relocation(EA,_,_,_,_);
     moved_data_label(EA,_,_,_).
 
+data_object_boundary(EA):-
+    analyzer_data_block(EA,_,"structured-field",_).
+
 /////////////////////////////////////////////////////////////////////////////////
 // This facts specifies that a label should be printed in the .bss section for
 // the given address (because it is referenced somewhere)

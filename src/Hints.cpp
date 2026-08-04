@@ -327,6 +327,67 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
     std::cerr << "Loaded analyzer scalar anti-symbol slots: " << ScalarCount << "\n";
 }
 
+void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find analyzer structured data file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    if(!std::getline(Stream, Line))
+    {
+        return;
+    }
+    auto Header = parseHeader(Line);
+    uint32_t LineNumber = 1;
+    uint64_t Count = 0;
+    std::string ParentType;
+    std::string ParentSection;
+    bool HaveParent = false;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        if(Line.empty())
+        {
+            continue;
+        }
+        auto Row = splitTab(Line);
+        std::string VaText, SizeText, Section, Type, ComponentPath, DepthText, IsComponent;
+        uint64_t Va = 0, Size = 0, Depth = 0;
+        if(!getField(Header, Row, "va", VaText) || !getField(Header, Row, "size", SizeText)
+           || !getField(Header, Row, "section", Section)
+           || !getField(Header, Row, "data_type", Type)
+           || !getField(Header, Row, "component_path", ComponentPath)
+           || !getField(Header, Row, "component_depth", DepthText)
+           || !getField(Header, Row, "is_component", IsComponent)
+           || !parseUnsigned(VaText, Va) || !parseUnsigned(SizeText, Size)
+           || !parseUnsigned(DepthText, Depth) || Size == 0)
+        {
+            continue;
+        }
+        if(Depth == 0 && IsComponent == "False")
+        {
+            ParentType = Type;
+            ParentSection = Section;
+            HaveParent = true;
+        }
+        else if(HaveParent && Depth == 1 && IsComponent == "True"
+                && ParentType == "FuncInfo" && ParentSection == Section
+                && ComponentPath == "maxState" && Type == "__ehstate_t" && Size == 4
+                && Section != ".rsrc")
+        {
+            addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(Size)
+                         + "\tstructured-field\t" + Section);
+            ++Count;
+        }
+    }
+    std::cerr << "Loaded analyzer structured field blocks: " << Count << "\n";
+}
+
 void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
 {
     std::ifstream Stream(FileName);

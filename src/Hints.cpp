@@ -135,6 +135,14 @@ bool isCodeFlowRefType(const std::string &RefType)
                || containsCaseInsensitive(RefType, "FALL_THROUGH")
                || containsCaseInsensitive(RefType, "FLOW"));
 }
+
+bool isStrongCodeFlowRefType(const std::string &RefType)
+{
+    return RefType != "DATA" && !RefType.empty()
+           && !containsCaseInsensitive(RefType, "FALL_THROUGH")
+           && (containsCaseInsensitive(RefType, "JUMP")
+               || containsCaseInsensitive(RefType, "CALL"));
+}
 } // namespace
 
 void HintsLoader::addTuple(const std::string &Namespace, const std::string &RelationName,
@@ -351,6 +359,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
 
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
+    uint64_t StrongCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -379,9 +388,16 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
         }
 
         addTuple(AnalyzerNamespace, "analyzer_flow_target", LineNumber, std::to_string(Target));
+        if(isStrongCodeFlowRefType(RefType))
+        {
+            addTuple(AnalyzerNamespace, "analyzer_strong_flow_target", LineNumber,
+                     std::to_string(Target));
+            ++StrongCount;
+        }
         ++Count;
     }
     std::cerr << "Loaded analyzer flow targets: " << Count << "\n";
+    std::cerr << "Loaded analyzer strong flow targets: " << StrongCount << "\n";
 }
 
 void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace)

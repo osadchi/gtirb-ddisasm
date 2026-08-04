@@ -1514,6 +1514,10 @@ block_heuristic(Block,"code",Size,0,"analyzer flow target"):-
     unresolved_block(Block,"code",Size),
     analyzer_flow_target(Block).
 
+block_heuristic(Block,"code",Size,0,"analyzer strong flow target"):-
+    unresolved_block(Block,"code",Size),
+    analyzer_strong_flow_target(Block).
+
 block_heuristic(Block,"code",Size,0,"aligned address in data"):-
     !binary_isa("X86"),
     !binary_isa("ARM"),

@@ -228,6 +228,9 @@ binary_isa(ArchName):-
 .decl analyzer_flow_target(EA:address)
 .input analyzer_flow_target
 
+.decl analyzer_strong_flow_target(EA:address)
+.input analyzer_strong_flow_target
+
 .decl dynamic_entry(tag:symbol, value:unsigned)
 .input dynamic_entry
 

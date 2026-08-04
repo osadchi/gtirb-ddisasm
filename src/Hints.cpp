@@ -486,7 +486,8 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
                 && ((Depth == 1 && ParentType == "FuncInfo" && ComponentPath == "maxState"
                      && Type == "__ehstate_t")
                     || ((ComponentPath == "tryHigh" || endsWith(ComponentPath, ".tryHigh"))
-                        && Type == "__ehstate_t")))
+                        && Type == "__ehstate_t")
+                    || (ComponentPath == "[0].action" && Type == "action *")))
         {
             addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
                      std::to_string(Va) + "\t" + std::to_string(Size)

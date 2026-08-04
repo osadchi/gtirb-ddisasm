@@ -96,6 +96,26 @@ void AnalysisPipeline::loadHints(const std::string &Path)
     DatalogHints.read(Path, getPassSlugs());
 }
 
+void AnalysisPipeline::loadAnalyzerCodeBlocks(const std::string &Path)
+{
+    DatalogHints.readAnalyzerCodeBlocks(Path);
+}
+
+void AnalysisPipeline::loadAnalyzerDataUnits(const std::string &Path)
+{
+    DatalogHints.readAnalyzerDataUnits(Path);
+}
+
+void AnalysisPipeline::loadAnalyzerPtrSlots(const std::string &Path)
+{
+    DatalogHints.readAnalyzerPtrSlots(Path);
+}
+
+void AnalysisPipeline::loadAnalyzerXrefs(const std::string &Path)
+{
+    DatalogHints.readAnalyzerXrefs(Path);
+}
+
 void AnalysisPipeline::notifyPassBegin(const AnalysisPass &Name)
 {
     for(auto &Listener : Listeners)

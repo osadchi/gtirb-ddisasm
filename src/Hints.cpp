@@ -22,7 +22,126 @@
 //===----------------------------------------------------------------------===//
 #include "Hints.h"
 
+#include <algorithm>
+#include <cctype>
+#include <fstream>
 #include <iostream>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+const std::string AnalyzerNamespace = "disassembly";
+
+std::vector<std::string> splitTab(const std::string &Line)
+{
+    std::vector<std::string> Fields;
+    std::stringstream Stream(Line);
+    std::string Field;
+    while(std::getline(Stream, Field, '\t'))
+    {
+        Fields.push_back(Field);
+    }
+    if(!Line.empty() && Line.back() == '\t')
+    {
+        Fields.emplace_back();
+    }
+    return Fields;
+}
+
+std::string trimHeaderPrefix(std::string Header)
+{
+    if(!Header.empty() && Header[0] == '#')
+    {
+        Header.erase(Header.begin());
+    }
+    while(!Header.empty() && std::isspace(static_cast<unsigned char>(Header.front())))
+    {
+        Header.erase(Header.begin());
+    }
+    return Header;
+}
+
+std::unordered_map<std::string, size_t> parseHeader(const std::string &Line)
+{
+    std::unordered_map<std::string, size_t> Result;
+    auto Fields = splitTab(trimHeaderPrefix(Line));
+    for(size_t I = 0; I < Fields.size(); ++I)
+    {
+        Result[Fields[I]] = I;
+    }
+    return Result;
+}
+
+bool getField(const std::unordered_map<std::string, size_t> &Header,
+              const std::vector<std::string> &Row, const std::string &Name, std::string &Out)
+{
+    auto It = Header.find(Name);
+    if(It == Header.end() || It->second >= Row.size())
+    {
+        return false;
+    }
+    Out = Row[It->second];
+    return true;
+}
+
+bool parseUnsigned(const std::string &Text, uint64_t &Out)
+{
+    if(Text.empty())
+    {
+        return false;
+    }
+    try
+    {
+        size_t Pos = 0;
+        Out = std::stoull(Text, &Pos, 0);
+        return Pos == Text.size();
+    }
+    catch(const std::exception &)
+    {
+        return false;
+    }
+}
+
+bool containsCaseInsensitive(std::string Text, std::string Needle)
+{
+    std::transform(Text.begin(), Text.end(), Text.begin(),
+                   [](unsigned char C) { return std::tolower(C); });
+    std::transform(Needle.begin(), Needle.end(), Needle.begin(),
+                   [](unsigned char C) { return std::tolower(C); });
+    return Text.find(Needle) != std::string::npos;
+}
+
+bool isPointerLikeType(const std::string &Type)
+{
+    return Type.find('*') != std::string::npos || containsCaseInsensitive(Type, "pointer");
+}
+
+bool isScalarAntiSymbolType(const std::string &Type)
+{
+    if(Type.empty() || Type == "Alignment" || isPointerLikeType(Type))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool isCodeFlowRefType(const std::string &RefType)
+{
+    return RefType != "DATA" && !RefType.empty()
+           && (containsCaseInsensitive(RefType, "JUMP")
+               || containsCaseInsensitive(RefType, "CALL")
+               || containsCaseInsensitive(RefType, "FALL_THROUGH")
+               || containsCaseInsensitive(RefType, "FLOW"));
+}
+} // namespace
+
+void HintsLoader::addTuple(const std::string &Namespace, const std::string &RelationName,
+                           uint32_t LineNumber, const std::string &Tuple)
+{
+    HintsTable[Namespace][RelationName].emplace_back(LineNumber, Tuple);
+}
 
 void HintsLoader::read(const std::string &FileName, const std::set<std::string> &Namespaces)
 {
@@ -56,8 +175,213 @@ void HintsLoader::read(const std::string &FileName, const std::set<std::string> 
 
         std::string Remainder;
         std::getline(Row, Remainder);
-        HintsTable[Namespace][RelationName].emplace_back(LineNumber, Remainder);
+        addTuple(Namespace, RelationName, LineNumber, Remainder);
     }
+}
+
+void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find analyzer code blocks file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    if(!std::getline(Stream, Line))
+    {
+        return;
+    }
+    auto Header = parseHeader(Line);
+
+    uint32_t LineNumber = 1;
+    uint64_t Count = 0;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        if(Line.empty())
+        {
+            continue;
+        }
+        auto Row = splitTab(Line);
+        std::string StartText;
+        std::string SizeText;
+        uint64_t Start = 0;
+        uint64_t Size = 0;
+        if(!getField(Header, Row, "start_va", StartText) || !getField(Header, Row, "size", SizeText)
+           || !parseUnsigned(StartText, Start) || !parseUnsigned(SizeText, Size) || Size == 0)
+        {
+            continue;
+        }
+        addTuple(AnalyzerNamespace, "analyzer_code_block", LineNumber,
+                 std::to_string(Start) + "\t" + std::to_string(Size));
+        ++Count;
+    }
+    std::cerr << "Loaded analyzer code blocks: " << Count << "\n";
+}
+
+void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find analyzer data units file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    if(!std::getline(Stream, Line))
+    {
+        return;
+    }
+    auto Header = parseHeader(Line);
+
+    uint32_t LineNumber = 1;
+    uint64_t ScalarCount = 0;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        if(Line.empty())
+        {
+            continue;
+        }
+        auto Row = splitTab(Line);
+        std::string VaText;
+        std::string SizeText;
+        std::string Section;
+        std::string Type;
+        uint64_t Va = 0;
+        uint64_t Size = 0;
+        if(!getField(Header, Row, "va", VaText) || !getField(Header, Row, "size", SizeText)
+           || !getField(Header, Row, "section", Section)
+           || !getField(Header, Row, "data_type", Type) || !parseUnsigned(VaText, Va)
+           || !parseUnsigned(SizeText, Size) || Size == 0)
+        {
+            continue;
+        }
+
+        // Exact pointer-sized scalar evidence is used only as anti-symbol
+        // evidence. Datalog will apply the architecture pointer-size filter.
+        if(isScalarAntiSymbolType(Type) && (Size == 4 || Size == 8) && Section != ".rsrc")
+        {
+            addTuple(AnalyzerNamespace, "analyzer_scalar_data", LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(Size));
+            ++ScalarCount;
+        }
+    }
+    std::cerr << "Loaded analyzer scalar anti-symbol slots: " << ScalarCount << "\n";
+}
+
+void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find analyzer pointer slots file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    if(!std::getline(Stream, Line))
+    {
+        return;
+    }
+    auto Header = parseHeader(Line);
+
+    uint32_t LineNumber = 1;
+    uint64_t Count = 0;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        if(Line.empty())
+        {
+            continue;
+        }
+        auto Row = splitTab(Line);
+        std::string SlotText;
+        std::string TargetText;
+        std::string WidthText;
+        std::string RefType;
+        std::string FunctionEntry;
+        uint64_t Slot = 0;
+        uint64_t Target = 0;
+        uint64_t Width = 0;
+        if(!getField(Header, Row, "slot_va", SlotText)
+           || !getField(Header, Row, "target_va", TargetText)
+           || !getField(Header, Row, "width", WidthText)
+           || !getField(Header, Row, "ref_type", RefType)
+           || !getField(Header, Row, "function_entry", FunctionEntry)
+           || !parseUnsigned(SlotText, Slot) || !parseUnsigned(TargetText, Target)
+           || !parseUnsigned(WidthText, Width) || Width == 0)
+        {
+            continue;
+        }
+
+        // Keep only data slots. Rows inside functions are instruction operands
+        // (calls, jumps, pushes) and must not become address_in_data facts.
+        if(RefType != "DATA" || !FunctionEntry.empty())
+        {
+            continue;
+        }
+
+        addTuple(AnalyzerNamespace, "analyzer_pointer_slot", LineNumber,
+                 std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
+                     + std::to_string(Width));
+        ++Count;
+    }
+    std::cerr << "Loaded analyzer pointer slots: " << Count << "\n";
+}
+
+void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find analyzer xrefs file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    if(!std::getline(Stream, Line))
+    {
+        return;
+    }
+    auto Header = parseHeader(Line);
+
+    uint32_t LineNumber = 1;
+    uint64_t Count = 0;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        if(Line.empty())
+        {
+            continue;
+        }
+        auto Row = splitTab(Line);
+        std::string TargetText;
+        std::string RefType;
+        std::string FromKind;
+        std::string ToSection;
+        uint64_t Target = 0;
+        if(!getField(Header, Row, "to_va", TargetText)
+           || !getField(Header, Row, "ref_type", RefType)
+           || !getField(Header, Row, "from_kind", FromKind)
+           || !getField(Header, Row, "to_section", ToSection)
+           || !parseUnsigned(TargetText, Target))
+        {
+            continue;
+        }
+
+        if(FromKind != "code" || ToSection != ".text" || !isCodeFlowRefType(RefType))
+        {
+            continue;
+        }
+
+        addTuple(AnalyzerNamespace, "analyzer_flow_target", LineNumber, std::to_string(Target));
+        ++Count;
+    }
+    std::cerr << "Loaded analyzer flow targets: " << Count << "\n";
 }
 
 void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace)

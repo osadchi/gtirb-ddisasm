@@ -331,6 +331,8 @@ basic_target(Val):-
     (
         known_code(Val)
         ;
+        analyzer_flow_target(Val)
+        ;
         relative_address(_,_,_,_,Val,_)
         ;
         binary_type("DYN"),
@@ -770,6 +772,7 @@ data_block_candidate(Addr,Pt_size):-
     ascii_string(StrBeg,StrEnd),
     StrBeg <= Dest, Dest < StrEnd,
     arch.pointer_size(Pt_size).
+
 /**
 The block candidate defined by address 'Block' extends from 'BegAddr' to 'EndAddr'.
 In most cases 'BegAddr' and 'Block' coincide, but there are exceptions such as
@@ -1502,6 +1505,14 @@ block_heuristic(Block,"code",Size,0,"code section start"):-
     unresolved_block(Block,"code",Size),
     code_section(Section),
     loaded_section(Block,_,Section).
+
+block_heuristic(Block,"code",Size,0,"analyzer code"):-
+    unresolved_block(Block,"code",Size),
+    analyzer_code_block(Block,_).
+
+block_heuristic(Block,"code",Size,0,"analyzer flow target"):-
+    unresolved_block(Block,"code",Size),
+    analyzer_flow_target(Block).
 
 block_heuristic(Block,"code",Size,0,"aligned address in data"):-
     !binary_isa("X86"),

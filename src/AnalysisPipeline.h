@@ -67,6 +67,10 @@ public:
     void configureSouffleInterpreter(const std::string& InterpreterDir,
                                      const std::string& LibraryDir);
     void loadHints(const std::string& Path);
+    void loadAnalyzerCodeBlocks(const std::string& Path);
+    void loadAnalyzerDataUnits(const std::string& Path);
+    void loadAnalyzerPtrSlots(const std::string& Path);
+    void loadAnalyzerXrefs(const std::string& Path);
 
     void run(gtirb::Context& Context, gtirb::Module& Module);
 

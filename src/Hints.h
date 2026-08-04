@@ -26,6 +26,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 
 #include "gtirb-decoder/DatalogIO.h"
 
@@ -36,6 +37,10 @@ public:
     Load hints file from disk.
     */
     void read(const std::string& FileName, const std::set<std::string>& Namespaces);
+    void readAnalyzerCodeBlocks(const std::string& FileName);
+    void readAnalyzerDataUnits(const std::string& FileName);
+    void readAnalyzerPtrSlots(const std::string& FileName);
+    void readAnalyzerXrefs(const std::string& FileName);
 
     /**
     Inserts loaded hints into a souffle program
@@ -45,6 +50,9 @@ public:
     void insert(souffle::SouffleProgram& Program, const std::string& Namespace);
 
 private:
+    void addTuple(const std::string& Namespace, const std::string& RelationName,
+                  uint32_t LineNumber, const std::string& Tuple);
+
     // map of (namespace -> map(relation name -> list(pair(lineno, tuple text))))
     std::unordered_map<std::string,
                        std::unordered_map<std::string, std::list<std::pair<uint32_t, std::string>>>>

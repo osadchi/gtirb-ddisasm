@@ -140,6 +140,14 @@ int main(int argc, char **argv)
         "debug", "generate assembler file with debugging information")(
         "debug-dir", po::value<std::string>(), "location to write CSV files for debugging")(
         "hints", po::value<std::string>(), "location of user-provided hints file")(
+        "analyzer-code-blocks", po::value<std::string>(),
+        "Ghidra/export TSV with code block spans used as code evidence")(
+        "analyzer-data-units", po::value<std::string>(),
+        "Ghidra/export TSV with data units used as narrow data/scalar evidence")(
+        "analyzer-ptr-slots", po::value<std::string>(),
+        "Ghidra/export TSV with pointer slots used as data pointer evidence")(
+        "analyzer-xrefs", po::value<std::string>(),
+        "Ghidra/export TSV with code xrefs used as control-flow target evidence")(
         "input-file", po::value<std::string>(), "file to disasemble")(
         "ignore-errors", "Return success even if there are disassembly errors.")(
         "keep-functions,K", po::value<std::vector<std::string>>()->multitoken(),
@@ -309,6 +317,22 @@ int main(int argc, char **argv)
     if(vm.count("hints"))
     {
         Pipeline.loadHints(vm["hints"].as<std::string>());
+    }
+    if(vm.count("analyzer-code-blocks"))
+    {
+        Pipeline.loadAnalyzerCodeBlocks(vm["analyzer-code-blocks"].as<std::string>());
+    }
+    if(vm.count("analyzer-data-units"))
+    {
+        Pipeline.loadAnalyzerDataUnits(vm["analyzer-data-units"].as<std::string>());
+    }
+    if(vm.count("analyzer-ptr-slots"))
+    {
+        Pipeline.loadAnalyzerPtrSlots(vm["analyzer-ptr-slots"].as<std::string>());
+    }
+    if(vm.count("analyzer-xrefs"))
+    {
+        Pipeline.loadAnalyzerXrefs(vm["analyzer-xrefs"].as<std::string>());
     }
 
     if(vm.count("with-souffle-relations"))

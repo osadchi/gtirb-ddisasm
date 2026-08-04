@@ -489,6 +489,10 @@ address_in_data_overlaps_string(EA, EAString):-
         EAString < EA+Pt_size, EA+Pt_size <= End
     ).
 
+address_in_data(EA,Val):-
+    analyzer_pointer_slot(EA,Val,Size),
+    arch.pointer_size(Size).
+
 // address_in_data considers anything that points to the code region
 // this refinement restricts that to the beginning of the final blocks
 .decl address_in_data_refined(EA:address,Val:address)
@@ -801,6 +805,15 @@ data_object_point(EA,Size,"symbol-symbol",4,"symbol-symbol"):-
 data_object_point(EA,Pt_size,"symbol",3,"pointer array"):-
     data_object_candidate(EA,Pt_size,"symbol"),
     address_array(EA,_,_).
+
+data_object_point(EA,Pt_size,"symbol",100,"analyzer pointer slot"):-
+    data_object_candidate(EA,Pt_size,"symbol"),
+    analyzer_pointer_slot(EA,_,Pt_size).
+
+data_object_point(EA,Pt_size,"symbol",-100,"analyzer scalar data"):-
+    data_object_candidate(EA,Pt_size,"symbol"),
+    analyzer_scalar_data(EA,Pt_size),
+    !analyzer_pointer_slot(EA,_,Pt_size).
 
 // a pointer array should point to elements of the same type
 // the pointed elements get points if they are all the same type

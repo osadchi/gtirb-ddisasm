@@ -822,7 +822,37 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                     // string
                     else if(const auto S = DataStrings.find(CurrentAddr); S != DataStrings.end())
                     {
-                        DataBlock = gtirb::DataBlock::Create(Context, S->End - CurrentAddr);
+                        uint64_t StringSize = S->End - CurrentAddr;
+                        if(Module.getFileFormat() == gtirb::FileFormat::PE
+                           && Module.getISA() == gtirb::ISA::IA32)
+                        {
+                            const uint64_t AlignedSize = ((StringSize + 3) / 4) * 4;
+                            const auto NextBoundary = DataBoundary.lower_bound(CurrentAddr + 1);
+                            const uint64_t MaxSize =
+                                NextBoundary == DataBoundary.end()
+                                    ? StringSize
+                                    : static_cast<uint64_t>(*NextBoundary - CurrentAddr);
+                            if(AlignedSize > StringSize && AlignedSize <= MaxSize
+                               && blockOffset + AlignedSize <= ByteInterval.getSize())
+                            {
+                                const unsigned char *Bytes =
+                                    ByteInterval.rawBytes<const unsigned char>();
+                                bool AllZero = true;
+                                for(uint64_t I = StringSize; I < AlignedSize; ++I)
+                                {
+                                    if(Bytes[blockOffset + I] != 0)
+                                    {
+                                        AllZero = false;
+                                        break;
+                                    }
+                                }
+                                if(AllZero)
+                                {
+                                    StringSize = AlignedSize;
+                                }
+                            }
+                        }
+                        DataBlock = gtirb::DataBlock::Create(Context, StringSize);
                         TypesTable[DataBlock->getUUID()] = S->Encoding;
                     }
                     else

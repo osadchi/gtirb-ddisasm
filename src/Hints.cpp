@@ -113,6 +113,12 @@ bool containsCaseInsensitive(std::string Text, std::string Needle)
     return Text.find(Needle) != std::string::npos;
 }
 
+bool endsWith(const std::string &Text, const std::string &Suffix)
+{
+    return Text.size() >= Suffix.size()
+           && Text.compare(Text.size() - Suffix.size(), Suffix.size(), Suffix) == 0;
+}
+
 std::string upperCopy(std::string Text)
 {
     std::transform(Text.begin(), Text.end(), Text.begin(),
@@ -475,10 +481,12 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
                 ++Count;
             }
         }
-        else if(HaveParent && Depth == 1 && IsComponent == "True"
-                && ParentType == "FuncInfo" && ParentSection == Section
-                && ComponentPath == "maxState" && Type == "__ehstate_t" && Size == 4
-                && Section != ".rsrc")
+        else if(HaveParent && IsComponent == "True" && ParentSection == Section && Size == 4
+                && Section != ".rsrc"
+                && ((Depth == 1 && ParentType == "FuncInfo" && ComponentPath == "maxState"
+                     && Type == "__ehstate_t")
+                    || ((ComponentPath == "tryHigh" || endsWith(ComponentPath, ".tryHigh"))
+                        && Type == "__ehstate_t")))
         {
             addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
                      std::to_string(Va) + "\t" + std::to_string(Size)

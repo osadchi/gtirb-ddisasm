@@ -292,6 +292,8 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t FunctionInstructionCount = 0;
+    uint64_t FunctionEntryCount = 0;
+    std::set<uint64_t> FunctionEntries;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -323,6 +325,13 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
             {
                 AnalyzerFunctionInstructions[Va] = Instruction;
                 ++FunctionInstructionCount;
+                uint64_t Entry = 0;
+                if(parseUnsigned(FunctionEntry, Entry) && FunctionEntries.insert(Entry).second)
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_function_entry", LineNumber,
+                             std::to_string(Entry));
+                    ++FunctionEntryCount;
+                }
             }
         }
 
@@ -336,6 +345,7 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer call fallthrough targets: " << Count << "\n";
     std::cerr << "Loaded analyzer function instructions: " << FunctionInstructionCount << "\n";
+    std::cerr << "Loaded analyzer function entries: " << FunctionEntryCount << "\n";
 }
 
 void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
@@ -631,6 +641,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t StrongCount = 0;
     uint64_t DataXrefCount = 0;
     uint64_t ImmediateAddressCount = 0;
+    uint64_t DataObjectAddressCount = 0;
     uint64_t ComputedJumpCount = 0;
     while(std::getline(Stream, Line))
     {
@@ -685,6 +696,12 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                      std::to_string(From) + "\t" + std::to_string(Target));
             ++DataXrefCount;
         }
+        if(FromKind == "data" && RefType == "DATA")
+        {
+            addTuple(AnalyzerNamespace, "analyzer_data_object_address", LineNumber,
+                     std::to_string(Target));
+            ++DataObjectAddressCount;
+        }
         if(FromKind == "code" && ToSection == ".text" && RefType == "COMPUTED_JUMP")
         {
             addTuple(AnalyzerNamespace, "analyzer_computed_jump_target", LineNumber,
@@ -710,6 +727,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer strong flow targets: " << StrongCount << "\n";
     std::cerr << "Loaded analyzer data xrefs: " << DataXrefCount << "\n";
     std::cerr << "Loaded analyzer immediate addresses: " << ImmediateAddressCount << "\n";
+    std::cerr << "Loaded analyzer data object addresses: " << DataObjectAddressCount << "\n";
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";
 }
 

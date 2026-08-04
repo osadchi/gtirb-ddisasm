@@ -249,6 +249,12 @@ binary_isa(ArchName):-
 .decl analyzer_immediate_address(EA:address)
 .input analyzer_immediate_address
 
+.decl analyzer_data_object_address(EA:address)
+.input analyzer_data_object_address
+
+.decl analyzer_function_entry(EA:address)
+.input analyzer_function_entry
+
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 

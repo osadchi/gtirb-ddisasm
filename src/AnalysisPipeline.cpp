@@ -101,6 +101,11 @@ void AnalysisPipeline::loadAnalyzerCodeBlocks(const std::string &Path)
     DatalogHints.readAnalyzerCodeBlocks(Path);
 }
 
+void AnalysisPipeline::loadAnalyzerInstructions(const std::string &Path)
+{
+    DatalogHints.readAnalyzerInstructions(Path);
+}
+
 void AnalysisPipeline::loadAnalyzerDataUnits(const std::string &Path)
 {
     DatalogHints.readAnalyzerDataUnits(Path);

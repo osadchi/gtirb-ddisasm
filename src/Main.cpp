@@ -142,6 +142,8 @@ int main(int argc, char **argv)
         "hints", po::value<std::string>(), "location of user-provided hints file")(
         "analyzer-code-blocks", po::value<std::string>(),
         "Ghidra/export TSV with code block spans used as code evidence")(
+        "analyzer-instructions", po::value<std::string>(),
+        "Ghidra/export TSV with call fallthroughs used as code evidence")(
         "analyzer-data-units", po::value<std::string>(),
         "Ghidra/export TSV with data units used as narrow data/scalar evidence")(
         "analyzer-ptr-slots", po::value<std::string>(),
@@ -321,6 +323,10 @@ int main(int argc, char **argv)
     if(vm.count("analyzer-code-blocks"))
     {
         Pipeline.loadAnalyzerCodeBlocks(vm["analyzer-code-blocks"].as<std::string>());
+    }
+    if(vm.count("analyzer-instructions"))
+    {
+        Pipeline.loadAnalyzerInstructions(vm["analyzer-instructions"].as<std::string>());
     }
     if(vm.count("analyzer-data-units"))
     {

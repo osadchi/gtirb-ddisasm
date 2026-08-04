@@ -229,6 +229,52 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     std::cerr << "Loaded analyzer code blocks: " << Count << "\n";
 }
 
+void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find analyzer instructions file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    if(!std::getline(Stream, Line))
+    {
+        return;
+    }
+    auto Header = parseHeader(Line);
+
+    uint32_t LineNumber = 1;
+    uint64_t Count = 0;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        if(Line.empty())
+        {
+            continue;
+        }
+        auto Row = splitTab(Line);
+        std::string FlowType;
+        std::string FallthroughText;
+        std::string Section;
+        uint64_t Fallthrough = 0;
+        if(!getField(Header, Row, "flow_type", FlowType)
+           || !getField(Header, Row, "fallthrough", FallthroughText)
+           || !getField(Header, Row, "section", Section) || Section != ".text"
+           || !containsCaseInsensitive(FlowType, "CALL") || FallthroughText.empty()
+           || !parseUnsigned(FallthroughText, Fallthrough))
+        {
+            continue;
+        }
+
+        addTuple(AnalyzerNamespace, "analyzer_call_fallthrough_target", LineNumber,
+                 std::to_string(Fallthrough));
+        ++Count;
+    }
+    std::cerr << "Loaded analyzer call fallthrough targets: " << Count << "\n";
+}
+
 void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
 {
     std::ifstream Stream(FileName);

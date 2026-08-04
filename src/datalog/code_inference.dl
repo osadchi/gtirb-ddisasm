@@ -934,6 +934,14 @@ known_block(Block,"code",Size,"function symbol"):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg.
 
+// A fallthrough reported after a call is direct evidence that execution resumes
+// at the next instruction.  Treat it as structural code evidence instead of a
+// score so a mistaken no-return inference cannot turn the continuation into data.
+known_block(Block,"code",Size,"analyzer call fallthrough"):-
+    analyzer_call_fallthrough_target(Block),
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg.
+
 known_block(Block,"code",Size,"fde-entry"):-
     fde_addresses(Block,_),
     !misaligned_fde_start(Block,_),

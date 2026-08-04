@@ -38,6 +38,7 @@ public:
     */
     void read(const std::string& FileName, const std::set<std::string>& Namespaces);
     void readAnalyzerCodeBlocks(const std::string& FileName);
+    void readAnalyzerInstructions(const std::string& FileName);
     void readAnalyzerDataUnits(const std::string& FileName);
     void readAnalyzerPtrSlots(const std::string& FileName);
     void readAnalyzerXrefs(const std::string& FileName);

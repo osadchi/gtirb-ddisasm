@@ -344,6 +344,7 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
     auto Header = parseHeader(Line);
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
+    uint64_t StringCount = 0;
     std::string ParentType;
     std::string ParentSection;
     bool HaveParent = false;
@@ -373,6 +374,12 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
             ParentType = Type;
             ParentSection = Section;
             HaveParent = true;
+            if(Type == "TerminatedCString" && Section != ".rsrc")
+            {
+                addTuple(AnalyzerNamespace, "analyzer_string_range", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Va + Size));
+                ++StringCount;
+            }
             if(Type == "undefined4" && Size == 4 && Section == ".data")
             {
                 addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
@@ -393,6 +400,7 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
         }
     }
     std::cerr << "Loaded analyzer structured field blocks: " << Count << "\n";
+    std::cerr << "Loaded analyzer terminated string ranges: " << StringCount << "\n";
 }
 
 void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)

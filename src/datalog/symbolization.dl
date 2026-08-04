@@ -493,6 +493,26 @@ address_in_data(EA,Val):-
     analyzer_pointer_slot(EA,Val,Size),
     arch.pointer_size(Size).
 
+// A pointer-sized integer beginning strictly inside an analyzer-confirmed
+// terminated string is character data, not an address.  Explicit pointer-slot
+// and relocation evidence takes precedence over the string classification.
+.decl analyzer_confirmed_pointer(EA:address)
+
+analyzer_confirmed_pointer(EA):-
+    analyzer_pointer_slot(EA,_,_).
+
+analyzer_confirmed_pointer(EA):-
+    relocation(EA,_,_,_,_,_,_).
+
+.decl analyzer_string_interior_nonpointer(EA:address)
+
+analyzer_string_interior_nonpointer(EA):-
+    analyzer_string_range(Begin,End),
+    address_in_data(EA,_),
+    Begin < EA,
+    EA < End,
+    !analyzer_confirmed_pointer(EA).
+
 // address_in_data considers anything that points to the code region
 // this refinement restricts that to the beginning of the final blocks
 .decl address_in_data_refined(EA:address,Val:address)
@@ -523,6 +543,7 @@ address_in_data_refined(EA,Val):-
         binary_type("EXEC")
     ),
     address_in_data(EA,Val),
+    !analyzer_string_interior_nonpointer(EA),
     data_segment(Beg,End),
     Val >= Beg,
     Val <= End,
@@ -544,6 +565,7 @@ address_in_data_refined(EA,Val):-
         binary_type("EXEC")
     ),
     address_in_data(EA,Val),
+    !analyzer_string_interior_nonpointer(EA),
     block(Val),
     data_segment(Beg0,End0),
     arch.pointer_size(PtSize),

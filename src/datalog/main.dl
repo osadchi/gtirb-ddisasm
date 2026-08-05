@@ -225,6 +225,9 @@ binary_isa(ArchName):-
 .decl analyzer_exact_instruction(EA:address,Size:unsigned)
 .input analyzer_exact_instruction
 
+.decl analyzer_ghidra_instruction(EA:address,Size:unsigned)
+.input analyzer_ghidra_instruction
+
 .decl analyzer_ida_function_instruction(EA:address,Size:unsigned)
 .input analyzer_ida_function_instruction
 
@@ -272,6 +275,9 @@ binary_isa(ArchName):-
 
 .decl analyzer_ida_data_range(EA:address,Size:unsigned)
 .input analyzer_ida_data_range
+
+.decl analyzer_ida_offset_dword(EA:address)
+.input analyzer_ida_offset_dword
 
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target

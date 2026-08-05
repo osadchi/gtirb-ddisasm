@@ -441,6 +441,8 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
         {
             auto Instruction = std::make_pair(Size, upperCopy(Mnemonic));
             AnalyzerInstructions[Va] = Instruction;
+            addTuple(AnalyzerNamespace, "analyzer_ghidra_instruction", LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(Size));
             if(!FunctionEntry.empty())
             {
                 AnalyzerFunctionInstructions[Va] = Instruction;
@@ -487,6 +489,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t PointerRecordCount = 0;
     uint64_t InferredPointerRecordCount = 0;
     uint64_t IdaDataRangeCount = 0;
+    uint64_t IdaOffsetDwordCount = 0;
     uint64_t IdaByteCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
@@ -703,6 +706,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         if(CurrentOffsetDword)
                         {
                             CurrentOffsetTarget = trimWhitespace(OperandText.substr(7));
+                            addTuple(AnalyzerNamespace, "analyzer_ida_offset_dword",
+                                     LineNumber, std::to_string(DataVa));
+                            ++IdaOffsetDwordCount;
                         }
                         if(DwordCount > 0)
                         {
@@ -880,6 +886,90 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
     }
 
+    // A run of two or more explicit IDA data directives, bounded by the next
+    // code/procedure item, is stronger evidence than a single `dd offset`.
+    // Keep the rule conservative: Ghidra must not report any instruction start
+    // inside the exact address range.  This preserves embedded PE/Delphi data
+    // records whose bytes otherwise form a plausible instruction stream.
+    std::vector<uint64_t> AnalyzerInstructionVas;
+    AnalyzerInstructionVas.reserve(AnalyzerInstructions.size());
+    for(const auto &Entry : AnalyzerInstructions)
+    {
+        AnalyzerInstructionVas.push_back(Entry.first);
+    }
+    std::sort(AnalyzerInstructionVas.begin(), AnalyzerInstructionVas.end());
+
+    uint64_t IdaDataRunCount = 0;
+    uint64_t IdaConsensusDataRunCount = 0;
+    for(size_t I = 0; I < IdaListingItems.size();)
+    {
+        if(IdaListingItems[I].Kind != IdaListingKind::Data)
+        {
+            ++I;
+            continue;
+        }
+
+        const uint64_t Begin = IdaListingItems[I].Va;
+        const uint32_t SourceLine = IdaListingItems[I].Line;
+        bool PreviousIsBarrier = false;
+        for(size_t K = I; K > 0; --K)
+        {
+            const auto &Previous = IdaListingItems[K - 1];
+            if(Previous.Kind == IdaListingKind::Label)
+            {
+                continue;
+            }
+            PreviousIsBarrier = Previous.Kind == IdaListingKind::Barrier;
+            break;
+        }
+        uint64_t PreviousDataVa = std::numeric_limits<uint64_t>::max();
+        size_t DistinctDataItems = 0;
+        bool HasOffsetDword = false;
+        size_t J = I;
+        while(J < IdaListingItems.size())
+        {
+            const auto &Item = IdaListingItems[J];
+            if(Item.Kind == IdaListingKind::Label)
+            {
+                ++J;
+                continue;
+            }
+            if(Item.Kind != IdaListingKind::Data)
+            {
+                break;
+            }
+            if(Item.Va != PreviousDataVa)
+            {
+                ++DistinctDataItems;
+                PreviousDataVa = Item.Va;
+            }
+            HasOffsetDword = HasOffsetDword || Item.IsOffsetDword;
+            ++J;
+        }
+
+        if(DistinctDataItems >= 2 && J < IdaListingItems.size())
+        {
+            const uint64_t End = IdaListingItems[J].Va;
+            if(End > Begin && End - Begin <= 4096)
+            {
+                ++IdaDataRunCount;
+                const auto Instruction =
+                    std::lower_bound(AnalyzerInstructionVas.begin(),
+                                     AnalyzerInstructionVas.end(), Begin);
+                if(PreviousIsBarrier && IdaListingItems[J].Kind == IdaListingKind::Barrier
+                   && HasOffsetDword
+                   && (Instruction == AnalyzerInstructionVas.end() || *Instruction >= End))
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_ida_data_range", SourceLine,
+                             std::to_string(Begin) + "\t" + std::to_string(End - Begin));
+                    ++IdaDataRangeCount;
+                    ++IdaConsensusDataRunCount;
+                }
+            }
+        }
+        I = std::max(J, I + 1);
+    }
+
     std::sort(PointerRecords.begin(), PointerRecords.end(),
               [](const IdaPointerRecord &Lhs, const IdaPointerRecord &Rhs) {
                   return Lhs.Va < Rhs.Va;
@@ -976,10 +1066,14 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
+    std::cerr << "Loaded IDA offset dwords: " << IdaOffsetDwordCount << "\n";
     std::cerr << "Loaded IDA numeric bytes: " << IdaByteCount << "\n";
     std::cerr << "Loaded IDA data directive ranges: " << IdaDataRangeCount << "\n";
     std::cerr << "Loaded bounded IDA/Ghidra-disputed code islands: "
               << IdaBoundedCodeIslandCount << "\n";
+    std::cerr << "Loaded IDA data runs: " << IdaDataRunCount << "\n";
+    std::cerr << "Loaded IDA/Ghidra consensus data runs: " << IdaConsensusDataRunCount
+              << "\n";
     std::cerr << "Loaded IDA pointer records: " << PointerRecordCount << "\n";
     std::cerr << "Loaded inferred IDA pointer records: " << InferredPointerRecordCount << "\n";
     std::cerr << "Loaded IDA pointer-record tails: " << PointerRecordTailCount << "\n";

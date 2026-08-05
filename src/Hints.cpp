@@ -52,6 +52,22 @@ struct IdaDataDirective
     std::string Target;
 };
 
+enum class IdaListingKind
+{
+    Data,
+    Code,
+    Label,
+    Barrier
+};
+
+struct IdaListingItem
+{
+    uint64_t Va = 0;
+    uint32_t Line = 0;
+    IdaListingKind Kind = IdaListingKind::Barrier;
+    bool IsOffsetDword = false;
+};
+
 std::vector<std::string> splitTab(const std::string &Line)
 {
     std::vector<std::string> Fields;
@@ -483,6 +499,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::set<uint64_t> Emitted;
     std::vector<IdaPointerRecord> PointerRecords;
     std::vector<IdaDataDirective> IdaDataDirectives;
+    std::vector<IdaListingItem> IdaListingItems;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -535,6 +552,63 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     if(Comment != std::string::npos)
                     {
                         Rest.erase(Comment);
+                    }
+                    std::vector<std::string> ListingTokens;
+                    {
+                        std::stringstream ListingStream(Rest);
+                        std::string ListingToken;
+                        while(ListingStream >> ListingToken)
+                        {
+                            ListingTokens.push_back(ListingToken);
+                        }
+                    }
+                    if(!ListingTokens.empty())
+                    {
+                        auto IsDataToken = [](const std::string &Text) {
+                            const std::string Upper = upperCopy(Text);
+                            return Upper == "DB" || Upper == "DW" || Upper == "DD"
+                                   || Upper == "DQ" || Upper == "DT" || Upper == "ALIGN"
+                                   || Upper == "TEXT";
+                        };
+                        size_t DirectiveIndex = ListingTokens.size();
+                        for(size_t I = 0; I < std::min<size_t>(3, ListingTokens.size()); ++I)
+                        {
+                            if(IsDataToken(ListingTokens[I]))
+                            {
+                                DirectiveIndex = I;
+                                break;
+                            }
+                        }
+
+                        IdaListingItem Item{DataVa, LineNumber, IdaListingKind::Code, false};
+                        if(DirectiveIndex != ListingTokens.size())
+                        {
+                            Item.Kind = IdaListingKind::Data;
+                            Item.IsOffsetDword =
+                                upperCopy(ListingTokens[DirectiveIndex]) == "DD"
+                                && DirectiveIndex + 1 < ListingTokens.size()
+                                && upperCopy(ListingTokens[DirectiveIndex + 1]) == "OFFSET";
+                        }
+                        else if(ListingTokens.size() == 1
+                                && ListingTokens[0].back() == ':')
+                        {
+                            Item.Kind = IdaListingKind::Label;
+                        }
+                        else
+                        {
+                            for(const std::string &ListingToken : ListingTokens)
+                            {
+                                const std::string Upper = upperCopy(ListingToken);
+                                if(Upper == "PROC" || Upper == "ENDP" || Upper == "SEGMENT"
+                                   || Upper == "ENDS" || Upper == "ASSUME" || Upper == "ORG"
+                                   || Upper == "PUBLIC" || Upper == "EXTRN")
+                                {
+                                    Item.Kind = IdaListingKind::Barrier;
+                                    break;
+                                }
+                            }
+                        }
+                        IdaListingItems.push_back(Item);
                     }
                     std::stringstream Tokens(Rest);
                     std::string Token;
@@ -728,6 +802,55 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         Emitted.insert(Va);
     }
 
+    uint64_t IdaBoundedCodeIslandCount = 0;
+    for(size_t I = 0; I < IdaListingItems.size(); ++I)
+    {
+        if(IdaListingItems[I].Kind != IdaListingKind::Data
+           || !IdaListingItems[I].IsOffsetDword)
+        {
+            continue;
+        }
+
+        bool SawCode = false;
+        bool AnalyzerDisagrees = true;
+        uint64_t Begin = 0;
+        for(size_t J = I + 1; J < IdaListingItems.size(); ++J)
+        {
+            const auto &Item = IdaListingItems[J];
+            if(Item.Kind == IdaListingKind::Label)
+            {
+                continue;
+            }
+            if(Item.Kind == IdaListingKind::Barrier)
+            {
+                break;
+            }
+            if(Item.Kind == IdaListingKind::Code)
+            {
+                if(!SawCode)
+                {
+                    Begin = Item.Va;
+                    SawCode = true;
+                }
+                if(AnalyzerInstructions.count(Item.Va) != 0)
+                {
+                    AnalyzerDisagrees = false;
+                }
+                continue;
+            }
+
+            if(SawCode && AnalyzerDisagrees && Item.Va > Begin && Item.Va - Begin <= 32)
+            {
+                addTuple(AnalyzerNamespace, "analyzer_ida_data_range",
+                         IdaListingItems[I].Line,
+                         std::to_string(Begin) + "\t" + std::to_string(Item.Va - Begin));
+                ++IdaDataRangeCount;
+                ++IdaBoundedCodeIslandCount;
+            }
+            break;
+        }
+    }
+
     std::sort(PointerRecords.begin(), PointerRecords.end(),
               [](const IdaPointerRecord &Lhs, const IdaPointerRecord &Rhs) {
                   return Lhs.Va < Rhs.Va;
@@ -826,6 +949,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
     std::cerr << "Loaded IDA numeric bytes: " << IdaByteCount << "\n";
     std::cerr << "Loaded IDA data directive ranges: " << IdaDataRangeCount << "\n";
+    std::cerr << "Loaded bounded IDA/Ghidra-disputed code islands: "
+              << IdaBoundedCodeIslandCount << "\n";
     std::cerr << "Loaded IDA pointer records: " << PointerRecordCount << "\n";
     std::cerr << "Loaded inferred IDA pointer records: " << InferredPointerRecordCount << "\n";
     std::cerr << "Loaded IDA pointer-record tails: " << PointerRecordTailCount << "\n";

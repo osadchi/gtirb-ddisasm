@@ -28,6 +28,7 @@
 #include <iostream>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace
@@ -96,6 +97,48 @@ bool parseUnsigned(const std::string &Text, uint64_t &Out)
     {
         size_t Pos = 0;
         Out = std::stoull(Text, &Pos, 0);
+        return Pos == Text.size();
+    }
+    catch(const std::exception &)
+    {
+        return false;
+    }
+}
+
+std::string trimWhitespace(std::string Text)
+{
+    auto NotSpace = [](unsigned char C) { return !std::isspace(C); };
+    Text.erase(Text.begin(), std::find_if(Text.begin(), Text.end(), NotSpace));
+    Text.erase(std::find_if(Text.rbegin(), Text.rend(), NotSpace).base(), Text.end());
+    return Text;
+}
+
+bool parseIdaUnsigned(std::string Text, uint64_t &Out)
+{
+    Text = trimWhitespace(std::move(Text));
+    if(Text.empty())
+    {
+        return false;
+    }
+
+    int Base = 0;
+    if(Text.back() == 'h' || Text.back() == 'H')
+    {
+        Text.pop_back();
+        Base = 16;
+    }
+    if(Text.empty()
+       || !std::all_of(Text.begin(), Text.end(), [Base](unsigned char C) {
+              return Base == 16 ? std::isxdigit(C) : std::isdigit(C);
+          }))
+    {
+        return false;
+    }
+
+    try
+    {
+        size_t Pos = 0;
+        Out = std::stoull(Text, &Pos, Base);
         return Pos == Text.size();
     }
     catch(const std::exception &)
@@ -363,6 +406,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t ExactCount = 0;
     uint64_t IdaFunctionExactCount = 0;
     uint64_t ScalarCount = 0;
+    uint64_t PointerRecordTailCount = 0;
+    bool HavePreviousOffsetDword = false;
+    uint64_t PreviousOffsetDwordVa = 0;
     bool InIdaProcedure = false;
     std::set<uint64_t> Emitted;
     while(std::getline(Stream, Line))
@@ -380,6 +426,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         // IDA distinguishes a numeric dword from a symbolic pointer in its
         // listing (`dd 400000h` versus `dd offset name`).  Preserve this exact
         // scalar evidence before restricting the rest of this reader to code.
+        bool CurrentOffsetDword = false;
+        uint64_t CurrentDataVa = 0;
         auto Colon = Line.find(':');
         if(Colon != std::string::npos && Line.size() >= Colon + 1 + 8)
         {
@@ -390,6 +438,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                 DataVa = std::stoull(Line.substr(Colon + 1, 8), &Pos, 16);
                 if(Pos == 8)
                 {
+                    CurrentDataVa = DataVa;
                     std::string Rest = Line.substr(Colon + 1 + 8);
                     auto Comment = Rest.find(';');
                     if(Comment != std::string::npos)
@@ -404,26 +453,47 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         {
                             continue;
                         }
+
+                        std::string Operands;
+                        std::getline(Tokens, Operands);
+                        const std::string OperandText = trimWhitespace(Operands);
+                        const std::string UpperOperandText = upperCopy(OperandText);
+                        CurrentOffsetDword = UpperOperandText.rfind("OFFSET ", 0) == 0;
+                        std::stringstream OperandStream(Operands);
                         std::string Operand;
-                        if(Tokens >> Operand && Operand.size() > 1 && Operand.back() != ','
-                           && (Operand.back() == 'h' || Operand.back() == 'H')
-                           && std::all_of(Operand.begin(), Operand.end() - 1,
-                                          [](unsigned char C) { return std::isxdigit(C); }))
+                        std::vector<uint64_t> Values;
+                        while(std::getline(OperandStream, Operand, ','))
                         {
                             uint64_t Value = 0;
-                            try
+                            if(!parseIdaUnsigned(Operand, Value))
                             {
-                                Value = std::stoull(Operand.substr(0, Operand.size() - 1), nullptr,
-                                                    16);
+                                Values.clear();
+                                break;
                             }
-                            catch(const std::exception &)
+                            Values.push_back(Value);
+                        }
+
+                        if(Values.size() > 1 && HavePreviousOffsetDword
+                           && PreviousOffsetDwordVa + 4 == DataVa)
+                        {
+                            addTuple(AnalyzerNamespace, "analyzer_ida_pointer_record_tail",
+                                     LineNumber,
+                                     std::to_string(DataVa) + "\t"
+                                         + std::to_string(Values.size() * 4));
+                            ++PointerRecordTailCount;
+                        }
+                        else if(Values.size() == 1)
+                        {
+                            const std::string Scalar = trimWhitespace(Operands);
+                            if(Scalar.size() <= 1
+                               || (Scalar.back() != 'h' && Scalar.back() != 'H'))
                             {
                                 break;
                             }
                             addTuple(AnalyzerNamespace, "analyzer_ida_scalar", LineNumber,
                                      std::to_string(DataVa) + "\t4");
                             addTuple(AnalyzerNamespace, "analyzer_ida_numeric", LineNumber,
-                                     std::to_string(DataVa) + "\t" + std::to_string(Value)
+                                     std::to_string(DataVa) + "\t" + std::to_string(Values[0])
                                          + "\t4");
                             ++ScalarCount;
                         }
@@ -435,6 +505,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             {
             }
         }
+        HavePreviousOffsetDword = CurrentOffsetDword;
+        PreviousOffsetDwordVa = CurrentDataVa;
 
         constexpr size_t PrefixSize = 6;
         constexpr size_t AddressSize = 8;
@@ -500,6 +572,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
+    std::cerr << "Loaded IDA pointer-record tails: " << PointerRecordTailCount << "\n";
 }
 
 void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)

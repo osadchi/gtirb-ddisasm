@@ -764,6 +764,17 @@ known_block(EA,"data",Size,"analyzer pointer slot in code"):-
     Begin <= EA,
     EA + Size <= End.
 
+// An IDA `dd offset object` followed by `dd a,b,...` describes a pointer-led
+// record.  Preserve the numeric tail as data even when its bytes form a
+// plausible fall-through instruction stream.
+data_block_candidate(EA,Size),
+known_block(EA,"data",Size,"IDA pointer-record tail in code"):-
+    analyzer_ida_pointer_record_tail(EA,Size),
+    loaded_section(Begin,End,Section),
+    code_section(Section),
+    Begin <= EA,
+    EA + Size <= End.
+
 data_block_candidate(Block,Size),
 known_block(Block,"data",Size,"object symbol"):-
     defined_symbol(Block,Size,"OBJECT",_,_,_,_,_,_),

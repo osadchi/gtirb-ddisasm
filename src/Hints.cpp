@@ -35,6 +35,14 @@ namespace
 {
 const std::string AnalyzerNamespace = "disassembly";
 
+struct IdaPointerRecord
+{
+    uint64_t Va = 0;
+    uint64_t Size = 0;
+    uint32_t Line = 0;
+    std::string Target;
+};
+
 std::vector<std::string> splitTab(const std::string &Line)
 {
     std::vector<std::string> Fields;
@@ -407,10 +415,15 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaFunctionExactCount = 0;
     uint64_t ScalarCount = 0;
     uint64_t PointerRecordTailCount = 0;
+    uint64_t PointerRecordCount = 0;
+    uint64_t InferredPointerRecordCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
+    uint32_t PreviousOffsetDwordLine = 0;
+    std::string PreviousOffsetDwordTarget;
     bool InIdaProcedure = false;
     std::set<uint64_t> Emitted;
+    std::vector<IdaPointerRecord> PointerRecords;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -428,6 +441,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         // scalar evidence before restricting the rest of this reader to code.
         bool CurrentOffsetDword = false;
         uint64_t CurrentDataVa = 0;
+        uint32_t CurrentDataLine = 0;
+        std::string CurrentOffsetTarget;
         auto Colon = Line.find(':');
         if(Colon != std::string::npos && Line.size() >= Colon + 1 + 8)
         {
@@ -439,6 +454,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                 if(Pos == 8)
                 {
                     CurrentDataVa = DataVa;
+                    CurrentDataLine = LineNumber;
                     std::string Rest = Line.substr(Colon + 1 + 8);
                     auto Comment = Rest.find(';');
                     if(Comment != std::string::npos)
@@ -459,6 +475,10 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         const std::string OperandText = trimWhitespace(Operands);
                         const std::string UpperOperandText = upperCopy(OperandText);
                         CurrentOffsetDword = UpperOperandText.rfind("OFFSET ", 0) == 0;
+                        if(CurrentOffsetDword)
+                        {
+                            CurrentOffsetTarget = trimWhitespace(OperandText.substr(7));
+                        }
                         std::stringstream OperandStream(Operands);
                         std::string Operand;
                         std::vector<uint64_t> Values;
@@ -476,10 +496,19 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         if(Values.size() > 1 && HavePreviousOffsetDword
                            && PreviousOffsetDwordVa + 4 == DataVa)
                         {
+                            const uint64_t RecordSize = 4 + Values.size() * 4;
+                            addTuple(AnalyzerNamespace, "analyzer_ida_pointer_record",
+                                     PreviousOffsetDwordLine,
+                                     std::to_string(PreviousOffsetDwordVa) + "\t"
+                                         + std::to_string(RecordSize));
                             addTuple(AnalyzerNamespace, "analyzer_ida_pointer_record_tail",
                                      LineNumber,
                                      std::to_string(DataVa) + "\t"
                                          + std::to_string(Values.size() * 4));
+                            PointerRecords.push_back({PreviousOffsetDwordVa, RecordSize,
+                                                      PreviousOffsetDwordLine,
+                                                      PreviousOffsetDwordTarget});
+                            ++PointerRecordCount;
                             ++PointerRecordTailCount;
                         }
                         else if(Values.size() == 1)
@@ -507,6 +536,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
         HavePreviousOffsetDword = CurrentOffsetDword;
         PreviousOffsetDwordVa = CurrentDataVa;
+        PreviousOffsetDwordLine = CurrentDataLine;
+        PreviousOffsetDwordTarget = CurrentOffsetTarget;
 
         constexpr size_t PrefixSize = 6;
         constexpr size_t AddressSize = 8;
@@ -567,11 +598,47 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
         Emitted.insert(Va);
     }
+
+    std::sort(PointerRecords.begin(), PointerRecords.end(),
+              [](const IdaPointerRecord &Lhs, const IdaPointerRecord &Rhs) {
+                  return Lhs.Va < Rhs.Va;
+              });
+    std::set<uint64_t> KnownPointerRecordVas;
+    for(const auto &Record : PointerRecords)
+    {
+        KnownPointerRecordVas.insert(Record.Va);
+    }
+    for(size_t I = 1; I < PointerRecords.size(); ++I)
+    {
+        const auto &Previous = PointerRecords[I - 1];
+        const auto &Current = PointerRecords[I];
+        const uint64_t Stride = Previous.Size;
+        const uint64_t Gap = Current.Va - Previous.Va;
+        if(Stride == 0 || Stride > 64 || Gap <= Stride || Gap > Stride * 4
+           || Gap % Stride != 0 || Previous.Target != Current.Target)
+        {
+            continue;
+        }
+
+        for(uint64_t Va = Previous.Va + Stride; Va < Current.Va; Va += Stride)
+        {
+            if(!KnownPointerRecordVas.insert(Va).second)
+            {
+                continue;
+            }
+            addTuple(AnalyzerNamespace, "analyzer_ida_pointer_record", Previous.Line,
+                     std::to_string(Va) + "\t" + std::to_string(Stride));
+            ++InferredPointerRecordCount;
+        }
+    }
+
     std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
+    std::cerr << "Loaded IDA pointer records: " << PointerRecordCount << "\n";
+    std::cerr << "Loaded inferred IDA pointer records: " << InferredPointerRecordCount << "\n";
     std::cerr << "Loaded IDA pointer-record tails: " << PointerRecordTailCount << "\n";
 }
 

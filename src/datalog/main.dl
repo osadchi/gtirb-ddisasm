@@ -267,6 +267,9 @@ binary_isa(ArchName):-
 .decl analyzer_ida_pointer_record_tail(EA:address,Size:unsigned)
 .input analyzer_ida_pointer_record_tail
 
+.decl analyzer_ida_pointer_record(EA:address,Size:unsigned)
+.input analyzer_ida_pointer_record
+
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 

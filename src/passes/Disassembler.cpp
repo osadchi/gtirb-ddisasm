@@ -1718,7 +1718,13 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildAlignments(Module, Program);
     buildCodeSymbolicInformation(Module, Program);
     buildCfiDirectives(Module, Program);
-    buildSehTable(Module, Program);
+    // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
+    // printer represents a non-empty table with .SAFESEH directives plus
+    // ___safe_se_handler_{table,count} externals, which only exist when the
+    // caller enables /SAFESEH.  Keeping this AuxData therefore makes otherwise
+    // layout-free assembly depend on an out-of-band linker switch.  Omitting
+    // it produces the same empty SafeSEH policy as the reassemblable PE
+    // references and keeps the generated assembly self-contained.
     expandSymbolForwarding(Module, Program);
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.

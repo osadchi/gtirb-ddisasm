@@ -495,6 +495,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     bool HavePendingUtf16Text = false;
     uint64_t PendingUtf16TextVa = 0;
     uint32_t PendingUtf16TextLine = 0;
+    bool HavePendingIdaStructure = false;
+    uint64_t PendingIdaStructureVa = 0;
+    uint32_t PendingIdaStructureLine = 0;
     bool InIdaProcedure = false;
     std::set<uint64_t> Emitted;
     std::vector<IdaPointerRecord> PointerRecords;
@@ -545,6 +548,19 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         }
                         HavePendingUtf16Text = false;
                     }
+                    if(HavePendingIdaStructure && DataVa > PendingIdaStructureVa)
+                    {
+                        const uint64_t Size = DataVa - PendingIdaStructureVa;
+                        if(Size <= 4096)
+                        {
+                            addTuple(AnalyzerNamespace, "analyzer_ida_data_range",
+                                     PendingIdaStructureLine,
+                                     std::to_string(PendingIdaStructureVa) + "\t"
+                                         + std::to_string(Size));
+                            ++IdaDataRangeCount;
+                        }
+                        HavePendingIdaStructure = false;
+                    }
                     CurrentDataVa = DataVa;
                     CurrentDataLine = LineNumber;
                     std::string Rest = Line.substr(Colon + 1 + 8);
@@ -564,6 +580,15 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     }
                     if(!ListingTokens.empty())
                     {
+                        const bool IsIdaStructureStart =
+                            ListingTokens.size() >= 3 && !ListingTokens[2].empty()
+                            && ListingTokens[2][0] == '<';
+                        if(IsIdaStructureStart)
+                        {
+                            HavePendingIdaStructure = true;
+                            PendingIdaStructureVa = DataVa;
+                            PendingIdaStructureLine = LineNumber;
+                        }
                         auto IsDataToken = [](const std::string &Text) {
                             const std::string Upper = upperCopy(Text);
                             return Upper == "DB" || Upper == "DW" || Upper == "DD"
@@ -581,7 +606,11 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         }
 
                         IdaListingItem Item{DataVa, LineNumber, IdaListingKind::Code, false};
-                        if(DirectiveIndex != ListingTokens.size())
+                        if(IsIdaStructureStart)
+                        {
+                            Item.Kind = IdaListingKind::Data;
+                        }
+                        else if(DirectiveIndex != ListingTokens.size())
                         {
                             Item.Kind = IdaListingKind::Data;
                             Item.IsOffsetDword =

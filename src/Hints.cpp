@@ -471,6 +471,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t PointerRecordCount = 0;
     uint64_t InferredPointerRecordCount = 0;
     uint64_t IdaDataRangeCount = 0;
+    uint64_t IdaByteCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -534,6 +535,26 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                     IdaDataDirectives.push_back(
                                         {DataVa, Size, LineNumber, false, ""});
                                 }
+                            }
+                            break;
+                        }
+
+                        if(UpperToken == "DB")
+                        {
+                            std::string Operands;
+                            std::getline(Tokens, Operands);
+                            const std::string Operand = trimWhitespace(Operands);
+                            uint64_t Value = 0;
+                            // Only a single numeric byte is evidence here.
+                            // Strings, DUP expressions and symbolic operands
+                            // deliberately do not qualify.
+                            if(Operand.find(',') == std::string::npos
+                               && parseIdaUnsigned(Operand, Value) && Value <= 0xff)
+                            {
+                                AnalyzerIdaByteData.insert(DataVa);
+                                IdaDataDirectives.push_back(
+                                    {DataVa, 1, LineNumber, false, ""});
+                                ++IdaByteCount;
                             }
                             break;
                         }
@@ -776,6 +797,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
+    std::cerr << "Loaded IDA numeric bytes: " << IdaByteCount << "\n";
     std::cerr << "Loaded IDA data directive ranges: " << IdaDataRangeCount << "\n";
     std::cerr << "Loaded IDA pointer records: " << PointerRecordCount << "\n";
     std::cerr << "Loaded inferred IDA pointer records: " << InferredPointerRecordCount << "\n";
@@ -800,6 +822,7 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
 
     uint32_t LineNumber = 1;
     uint64_t ScalarCount = 0;
+    uint64_t ByteRunScalarCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -830,8 +853,37 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
                      std::to_string(Va) + "\t" + std::to_string(Size));
             ++ScalarCount;
         }
+
+        // Ghidra sometimes types only the first byte of a small constant
+        // table.  If IDA independently rendered every byte across a pointer
+        // width as numeric DB (rather than DD OFFSET), the in-image integer
+        // formed by those bytes is a scalar, not a pointer.  Emit both common
+        // pointer widths; Datalog selects the width of the current ISA.
+        if(isScalarAntiSymbolType(Type) && (Size == 1 || Size == 2)
+           && Section != ".rsrc")
+        {
+            for(uint64_t Width : {uint64_t(4), uint64_t(8)})
+            {
+                bool CompleteRun = true;
+                for(uint64_t Offset = 0; Offset < Width; ++Offset)
+                {
+                    if(AnalyzerIdaByteData.count(Va + Offset) == 0)
+                    {
+                        CompleteRun = false;
+                        break;
+                    }
+                }
+                if(CompleteRun)
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_ida_scalar", LineNumber,
+                             std::to_string(Va) + "\t" + std::to_string(Width));
+                    ++ByteRunScalarCount;
+                }
+            }
+        }
     }
     std::cerr << "Loaded analyzer scalar anti-symbol slots: " << ScalarCount << "\n";
+    std::cerr << "Loaded Ghidra/IDA byte-run scalar slots: " << ByteRunScalarCount << "\n";
 }
 
 void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)

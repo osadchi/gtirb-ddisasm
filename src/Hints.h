@@ -63,6 +63,10 @@ private:
         HintsTable;
     std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> AnalyzerFunctionInstructions;
     std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> AnalyzerInstructions;
+    // Addresses that IDA rendered as individual numeric DB directives.  A
+    // later Ghidra data-unit pass uses contiguous runs as strong anti-pointer
+    // evidence without relying on program-specific addresses.
+    std::set<uint64_t> AnalyzerIdaByteData;
 };
 
 #endif /* _HINTS_H_ */

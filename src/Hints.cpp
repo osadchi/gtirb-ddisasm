@@ -48,6 +48,7 @@ struct IdaDataDirective
     uint64_t Va = 0;
     uint64_t Size = 0;
     uint32_t Line = 0;
+    bool IsDword = false;
     bool IsOffset = false;
     std::string Target;
 };
@@ -666,7 +667,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                 if(Size > 0 && Size <= 64)
                                 {
                                     IdaDataDirectives.push_back(
-                                        {DataVa, Size, LineNumber, false, ""});
+                                        {DataVa, Size, LineNumber, false, false, ""});
                                 }
                             }
                             break;
@@ -686,7 +687,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                             {
                                 AnalyzerIdaByteData.insert(DataVa);
                                 IdaDataDirectives.push_back(
-                                    {DataVa, 1, LineNumber, false, ""});
+                                    {DataVa, 1, LineNumber, false, false, ""});
                                 ++IdaByteCount;
                             }
                             break;
@@ -713,7 +714,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         if(DwordCount > 0)
                         {
                             const uint64_t Size = DwordCount * 4;
-                            IdaDataDirectives.push_back({DataVa, Size, LineNumber,
+                            IdaDataDirectives.push_back({DataVa, Size, LineNumber, true,
                                                          CurrentOffsetDword,
                                                          CurrentOffsetTarget});
                         }
@@ -899,8 +900,33 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     }
     std::sort(AnalyzerInstructionVas.begin(), AnalyzerInstructionVas.end());
 
+    // Two adjacent `dd offset` fields followed by an exact numeric byte form
+    // the header of a nested/continued data object, not an instruction
+    // stream.  Precompute those rare record starts so a single linear scan of
+    // the IDA listing can extend them to the end of their local data run.
+    auto SortedIdaDataDirectives = IdaDataDirectives;
+    std::sort(SortedIdaDataDirectives.begin(), SortedIdaDataDirectives.end(),
+              [](const IdaDataDirective &Lhs, const IdaDataDirective &Rhs) {
+                  return Lhs.Va < Rhs.Va;
+              });
+    std::vector<std::pair<uint64_t, uint32_t>> ExtendablePointerRecords;
+    for(size_t I = 0; I + 2 < SortedIdaDataDirectives.size(); ++I)
+    {
+        const auto &Head = SortedIdaDataDirectives[I];
+        const auto &Body = SortedIdaDataDirectives[I + 1];
+        const auto &Next = SortedIdaDataDirectives[I + 2];
+        if(Head.IsDword && Head.IsOffset && Head.Size == 4 && Body.IsDword
+           && Body.IsOffset && Body.Size == 4 && Body.Va == Head.Va + Head.Size
+           && !Next.IsDword && Next.Size == 1 && Next.Va == Body.Va + Body.Size)
+        {
+            ExtendablePointerRecords.emplace_back(Head.Va, Head.Line);
+        }
+    }
+    std::sort(ExtendablePointerRecords.begin(), ExtendablePointerRecords.end());
+
     uint64_t IdaDataRunCount = 0;
     uint64_t IdaConsensusDataRunCount = 0;
+    uint64_t IdaExtendedPointerRecordCount = 0;
     for(size_t I = 0; I < IdaListingItems.size();)
     {
         if(IdaListingItems[I].Kind != IdaListingKind::Data)
@@ -950,20 +976,40 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         if(DistinctDataItems >= 2 && J < IdaListingItems.size())
         {
             const uint64_t End = IdaListingItems[J].Va;
-            if(End > Begin && End - Begin <= 4096)
+            if(End > Begin)
             {
-                ++IdaDataRunCount;
-                const auto Instruction =
-                    std::lower_bound(AnalyzerInstructionVas.begin(),
-                                     AnalyzerInstructionVas.end(), Begin);
-                if(PreviousIsBarrier && IdaListingItems[J].Kind == IdaListingKind::Barrier
-                   && HasOffsetDword
-                   && (Instruction == AnalyzerInstructionVas.end() || *Instruction >= End))
+                auto Record = std::lower_bound(
+                    ExtendablePointerRecords.begin(), ExtendablePointerRecords.end(),
+                    std::make_pair(End, uint32_t(0)));
+                if(Record != ExtendablePointerRecords.begin())
                 {
-                    addTuple(AnalyzerNamespace, "analyzer_ida_data_range", SourceLine,
-                             std::to_string(Begin) + "\t" + std::to_string(End - Begin));
-                    ++IdaDataRangeCount;
-                    ++IdaConsensusDataRunCount;
+                    --Record;
+                    if(Record->first >= Begin && End - Record->first <= 64)
+                    {
+                        addTuple(AnalyzerNamespace, "analyzer_ida_data_range", Record->second,
+                                 std::to_string(Record->first) + "\t"
+                                     + std::to_string(End - Record->first));
+                        ++IdaDataRangeCount;
+                        ++IdaExtendedPointerRecordCount;
+                    }
+                }
+
+                if(End - Begin <= 4096)
+                {
+                    ++IdaDataRunCount;
+                    const auto Instruction =
+                        std::lower_bound(AnalyzerInstructionVas.begin(),
+                                         AnalyzerInstructionVas.end(), Begin);
+                    if(PreviousIsBarrier && IdaListingItems[J].Kind == IdaListingKind::Barrier
+                       && HasOffsetDword
+                       && (Instruction == AnalyzerInstructionVas.end() || *Instruction >= End))
+                    {
+                        addTuple(AnalyzerNamespace, "analyzer_ida_data_range", SourceLine,
+                                 std::to_string(Begin) + "\t"
+                                     + std::to_string(End - Begin));
+                        ++IdaDataRangeCount;
+                        ++IdaConsensusDataRunCount;
+                    }
                 }
             }
         }
@@ -1073,6 +1119,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaBoundedCodeIslandCount << "\n";
     std::cerr << "Loaded IDA data runs: " << IdaDataRunCount << "\n";
     std::cerr << "Loaded IDA/Ghidra consensus data runs: " << IdaConsensusDataRunCount
+              << "\n";
+    std::cerr << "Loaded extended IDA pointer records: " << IdaExtendedPointerRecordCount
               << "\n";
     std::cerr << "Loaded IDA pointer records: " << PointerRecordCount << "\n";
     std::cerr << "Loaded inferred IDA pointer records: " << InferredPointerRecordCount << "\n";

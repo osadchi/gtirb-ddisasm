@@ -361,11 +361,22 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint32_t LineNumber = 0;
     uint64_t Count = 0;
     uint64_t ExactCount = 0;
+    uint64_t IdaFunctionExactCount = 0;
     uint64_t ScalarCount = 0;
+    bool InIdaProcedure = false;
     std::set<uint64_t> Emitted;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
+        if(containsCaseInsensitive(Line, " proc near")
+           || containsCaseInsensitive(Line, " proc far"))
+        {
+            InIdaProcedure = true;
+        }
+        else if(containsCaseInsensitive(Line, " endp"))
+        {
+            InIdaProcedure = false;
+        }
         // IDA distinguishes a numeric dword from a symbolic pointer in its
         // listing (`dd 400000h` versus `dd offset name`).  Preserve this exact
         // scalar evidence before restricting the rest of this reader to code.
@@ -470,6 +481,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         addTuple(AnalyzerNamespace, "analyzer_exact_instruction", LineNumber,
                  std::to_string(Va) + "\t" + std::to_string(It->second.first));
         ++ExactCount;
+        if(InIdaProcedure)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_ida_function_instruction", LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(It->second.first));
+            ++IdaFunctionExactCount;
+        }
         if(AnalyzerFunctionInstructions.count(Va) != 0)
         {
             addTuple(AnalyzerNamespace, "analyzer_consensus_instruction", LineNumber,
@@ -480,6 +497,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     }
     std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
+    std::cerr << "Loaded exact instructions inside IDA procedures: "
+              << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
 }
 

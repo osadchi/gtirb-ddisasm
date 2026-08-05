@@ -225,6 +225,9 @@ binary_isa(ArchName):-
 .decl analyzer_exact_instruction(EA:address,Size:unsigned)
 .input analyzer_exact_instruction
 
+.decl analyzer_ida_function_instruction(EA:address,Size:unsigned)
+.input analyzer_ida_function_instruction
+
 .decl analyzer_data_block(EA:address,Size:unsigned,Kind:symbol,Section:symbol)
 .input analyzer_data_block
 

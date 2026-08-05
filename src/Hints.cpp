@@ -43,6 +43,15 @@ struct IdaPointerRecord
     std::string Target;
 };
 
+struct IdaDataDirective
+{
+    uint64_t Va = 0;
+    uint64_t Size = 0;
+    uint32_t Line = 0;
+    bool IsOffset = false;
+    std::string Target;
+};
+
 std::vector<std::string> splitTab(const std::string &Line)
 {
     std::vector<std::string> Fields;
@@ -153,6 +162,50 @@ bool parseIdaUnsigned(std::string Text, uint64_t &Out)
     {
         return false;
     }
+}
+
+uint64_t countIdaDwordOperands(const std::string &Operands)
+{
+    std::stringstream OperandStream(Operands);
+    std::string Operand;
+    uint64_t Count = 0;
+    while(std::getline(OperandStream, Operand, ','))
+    {
+        Operand = trimWhitespace(std::move(Operand));
+        if(Operand.empty())
+        {
+            return 0;
+        }
+
+        std::string UpperOperand = Operand;
+        std::transform(UpperOperand.begin(), UpperOperand.end(), UpperOperand.begin(),
+                       [](unsigned char C) { return std::toupper(C); });
+        if(UpperOperand.rfind("OFFSET ", 0) == 0)
+        {
+            ++Count;
+            continue;
+        }
+
+        const auto Dup = UpperOperand.find("DUP(");
+        if(Dup != std::string::npos)
+        {
+            uint64_t DupCount = 0;
+            if(!parseIdaUnsigned(UpperOperand.substr(0, Dup), DupCount) || DupCount == 0)
+            {
+                return 0;
+            }
+            Count += DupCount;
+            continue;
+        }
+
+        uint64_t Value = 0;
+        if(!parseIdaUnsigned(Operand, Value))
+        {
+            return 0;
+        }
+        ++Count;
+    }
+    return Count;
 }
 
 bool parseLittleEndianHexValue(const std::string &Text, uint64_t Width, uint64_t &Out)
@@ -417,6 +470,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t PointerRecordTailCount = 0;
     uint64_t PointerRecordCount = 0;
     uint64_t InferredPointerRecordCount = 0;
+    uint64_t IdaDataRangeCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -424,6 +478,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     bool InIdaProcedure = false;
     std::set<uint64_t> Emitted;
     std::vector<IdaPointerRecord> PointerRecords;
+    std::vector<IdaDataDirective> IdaDataDirectives;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -465,19 +520,45 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     std::string Token;
                     while(Tokens >> Token)
                     {
-                        if(upperCopy(Token) != "DD")
+                        const std::string UpperToken = upperCopy(Token);
+                        if(UpperToken == "ALIGN")
+                        {
+                            std::string Operand;
+                            std::getline(Tokens, Operand);
+                            uint64_t Alignment = 0;
+                            if(parseIdaUnsigned(Operand, Alignment) && Alignment > 0)
+                            {
+                                const uint64_t Size = (Alignment - (DataVa % Alignment)) % Alignment;
+                                if(Size > 0 && Size <= 64)
+                                {
+                                    IdaDataDirectives.push_back(
+                                        {DataVa, Size, LineNumber, false, ""});
+                                }
+                            }
+                            break;
+                        }
+
+                        if(UpperToken != "DD")
                         {
                             continue;
                         }
 
                         std::string Operands;
                         std::getline(Tokens, Operands);
+                        const uint64_t DwordCount = countIdaDwordOperands(Operands);
                         const std::string OperandText = trimWhitespace(Operands);
                         const std::string UpperOperandText = upperCopy(OperandText);
                         CurrentOffsetDword = UpperOperandText.rfind("OFFSET ", 0) == 0;
                         if(CurrentOffsetDword)
                         {
                             CurrentOffsetTarget = trimWhitespace(OperandText.substr(7));
+                        }
+                        if(DwordCount > 0)
+                        {
+                            const uint64_t Size = DwordCount * 4;
+                            IdaDataDirectives.push_back({DataVa, Size, LineNumber,
+                                                         CurrentOffsetDword,
+                                                         CurrentOffsetTarget});
                         }
                         std::stringstream OperandStream(Operands);
                         std::string Operand;
@@ -632,11 +713,70 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
     }
 
+    std::sort(IdaDataDirectives.begin(), IdaDataDirectives.end(),
+              [](const IdaDataDirective &Lhs, const IdaDataDirective &Rhs) {
+                  return Lhs.Va < Rhs.Va;
+              });
+    for(size_t I = 0; I < IdaDataDirectives.size();)
+    {
+        if(!IdaDataDirectives[I].IsOffset)
+        {
+            ++I;
+            continue;
+        }
+
+        size_t J = I + 1;
+        uint64_t RunEnd = IdaDataDirectives[I].Va + IdaDataDirectives[I].Size;
+        std::vector<size_t> OffsetIndexes = {I};
+        while(J < IdaDataDirectives.size() && IdaDataDirectives[J].Va == RunEnd)
+        {
+            if(IdaDataDirectives[J].IsOffset)
+            {
+                OffsetIndexes.push_back(J);
+            }
+            RunEnd += IdaDataDirectives[J].Size;
+            ++J;
+        }
+
+        if(OffsetIndexes.size() >= 2)
+        {
+            const uint64_t RunStart = IdaDataDirectives[OffsetIndexes[0]].Va;
+            const uint64_t Stride =
+                IdaDataDirectives[OffsetIndexes[1]].Va - IdaDataDirectives[OffsetIndexes[0]].Va;
+            bool Regular = Stride >= 8 && Stride <= 64 && RunEnd > RunStart + Stride;
+            for(size_t Index : OffsetIndexes)
+            {
+                if((IdaDataDirectives[Index].Va - RunStart) % Stride != 0)
+                {
+                    Regular = false;
+                    break;
+                }
+            }
+            if(Regular)
+            {
+                for(uint64_t Va = RunStart; Va + Stride <= RunEnd; Va += Stride)
+                {
+                    if(!KnownPointerRecordVas.insert(Va).second)
+                    {
+                        continue;
+                    }
+                    addTuple(AnalyzerNamespace, "analyzer_ida_pointer_record",
+                             IdaDataDirectives[OffsetIndexes[0]].Line,
+                             std::to_string(Va) + "\t" + std::to_string(Stride));
+                    ++InferredPointerRecordCount;
+                }
+            }
+        }
+
+        I = std::max(J, I + 1);
+    }
+
     std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
+    std::cerr << "Loaded IDA data directive ranges: " << IdaDataRangeCount << "\n";
     std::cerr << "Loaded IDA pointer records: " << PointerRecordCount << "\n";
     std::cerr << "Loaded inferred IDA pointer records: " << InferredPointerRecordCount << "\n";
     std::cerr << "Loaded IDA pointer-record tails: " << PointerRecordTailCount << "\n";

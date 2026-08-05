@@ -154,6 +154,8 @@ int main(int argc, char **argv)
         "Ghidra/export TSV with pointer slots used as data pointer evidence")(
         "analyzer-xrefs", po::value<std::string>(),
         "Ghidra/export TSV with code xrefs used as control-flow target evidence")(
+        "analyzer-imports", po::value<std::string>(),
+        "Ghidra/export TSV with resolved import names keyed by IAT address")(
         "input-file", po::value<std::string>(), "file to disasemble")(
         "ignore-errors", "Return success even if there are disassembly errors.")(
         "keep-functions,K", po::value<std::vector<std::string>>()->multitoken(),
@@ -238,7 +240,9 @@ int main(int argc, char **argv)
     std::cerr << "Building the initial gtirb representation " << std::flush;
     auto StartBuildZeroIR = std::chrono::high_resolution_clock::now();
     std::string Filename = vm["input-file"].as<std::string>();
-    auto GTIRB = GtirbBuilder::read(Filename);
+    auto GTIRB = GtirbBuilder::read(
+        Filename,
+        vm.count("analyzer-imports") ? vm["analyzer-imports"].as<std::string>() : std::string());
     if(!GTIRB)
     {
         std::cerr << "\nERROR: " << Filename << ": " << GTIRB.getError().message() << "\n";

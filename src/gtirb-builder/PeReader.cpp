@@ -29,8 +29,10 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 
 namespace fs = boost::filesystem;
@@ -46,6 +48,74 @@ std::string toLower(std::string S)
         return static_cast<char>(std::tolower(C));
     });
     return S;
+}
+
+std::vector<std::string> splitTsv(const std::string &Line)
+{
+    std::vector<std::string> Fields;
+    size_t Begin = 0;
+    while(Begin <= Line.size())
+    {
+        size_t End = Line.find('\t', Begin);
+        Fields.push_back(Line.substr(Begin, End == std::string::npos ? std::string::npos
+                                                                    : End - Begin));
+        if(End == std::string::npos)
+        {
+            break;
+        }
+        Begin = End + 1;
+    }
+    return Fields;
+}
+
+std::unordered_map<uint64_t, std::pair<std::string, std::string>>
+loadAnalyzerImportNames(const std::string &Path)
+{
+    std::unordered_map<uint64_t, std::pair<std::string, std::string>> Result;
+    if(Path.empty())
+    {
+        return Result;
+    }
+
+    std::ifstream Input(Path);
+    if(!Input)
+    {
+        std::cerr << "WARNING: could not open analyzer imports TSV: " << Path << "\n";
+        return Result;
+    }
+
+    std::string Line;
+    while(std::getline(Input, Line))
+    {
+        if(!Line.empty() && Line.back() == '\r')
+        {
+            Line.pop_back();
+        }
+        if(Line.empty() || Line.front() == '#')
+        {
+            continue;
+        }
+
+        // library, symbol, external_address, ref_from_va, ref_type,
+        // from_section, from_kind
+        std::vector<std::string> Fields = splitTsv(Line);
+        if(Fields.size() < 7 || Fields[0].empty() || Fields[1].empty()
+           || Fields[3].size() < 3 || Fields[3].compare(0, 2, "0x") != 0)
+        {
+            continue;
+        }
+
+        try
+        {
+            uint64_t Address = std::stoull(Fields[3].substr(2), nullptr, 16);
+            Result.emplace(Address, std::make_pair(Fields[0], Fields[1]));
+        }
+        catch(const std::exception &)
+        {
+            continue;
+        }
+    }
+    return Result;
 }
 
 bool endsWithStdcallSuffix(const std::string &S)
@@ -292,11 +362,17 @@ std::unordered_map<std::string, std::string> loadImportDecorations(
 } // namespace
 
 PeReader::PeReader(std::string Path, std::string Name, std::shared_ptr<gtirb::Context> Context,
-                   gtirb::IR *IR, std::shared_ptr<LIEF::Binary> Binary)
+                   gtirb::IR *IR, std::shared_ptr<LIEF::Binary> Binary,
+                   const std::string &AnalyzerImportsPath)
     : GtirbBuilder(Path, Name, Context, IR, Binary)
 {
     Pe = std::dynamic_pointer_cast<LIEF::PE::Binary>(Binary);
     assert(Pe && "Expected PE");
+    AnalyzerImportNames = loadAnalyzerImportNames(AnalyzerImportsPath);
+    if(!AnalyzerImportsPath.empty())
+    {
+        std::cerr << "Loaded analyzer import names: " << AnalyzerImportNames.size() << "\n";
+    }
 };
 
 void PeReader::build()
@@ -730,7 +806,15 @@ std::vector<auxdata::PeImportEntry> PeReader::importEntries()
             std::string Function = Entry.is_ordinal()
                                        ? ImportName + '@' + std::to_string(Entry.ordinal())
                                        : Entry.name();
-            if(!Entry.is_ordinal() && Function.find('@') == std::string::npos)
+            uint64_t IatAddress = ImageBase + Entry.iat_address();
+            auto AnalyzerIt = AnalyzerImportNames.find(IatAddress);
+            if(AnalyzerIt != AnalyzerImportNames.end()
+               && toLower(fs::path(AnalyzerIt->second.first).replace_extension("").string())
+                      == toLower(ImportName))
+            {
+                Function = AnalyzerIt->second.second;
+            }
+            if(Function.find('@') == std::string::npos)
             {
                 auto It = ImportDecorations.find(toLower(ImportName) + "!" + Function);
                 if(It != ImportDecorations.end())
@@ -738,8 +822,7 @@ std::vector<auxdata::PeImportEntry> PeReader::importEntries()
                     Function = It->second;
                 }
             }
-            ImportEntries.push_back(
-                {ImageBase + Entry.iat_address(), Ordinal, Function, Import.name()});
+            ImportEntries.push_back({IatAddress, Ordinal, Function, Import.name()});
         }
     }
     return ImportEntries;

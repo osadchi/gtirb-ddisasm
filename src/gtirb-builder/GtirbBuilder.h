@@ -55,7 +55,8 @@ public:
         gtirb::IR* IR;
     };
 
-    static gtirb::ErrorOr<GTIRB> read(std::string Path);
+    static gtirb::ErrorOr<GTIRB> read(std::string Path,
+                                      std::string AnalyzerImportsPath = std::string());
     virtual void build();
 
     /// \enum build_error

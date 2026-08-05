@@ -28,7 +28,7 @@
 
 using GTIRB = GtirbBuilder::GTIRB;
 
-gtirb::ErrorOr<GTIRB> GtirbBuilder::read(std::string Path)
+gtirb::ErrorOr<GTIRB> GtirbBuilder::read(std::string Path, std::string AnalyzerImportsPath)
 {
     // Check that the file exists.
     if(!fs::exists(Path))
@@ -68,7 +68,8 @@ gtirb::ErrorOr<GTIRB> GtirbBuilder::read(std::string Path)
             }
             case LIEF::Binary::FORMATS::PE:
             {
-                PeReader Pe(Path, fs::path(Path).filename().string(), Context, IR, Binary);
+                PeReader Pe(Path, fs::path(Path).filename().string(), Context, IR, Binary,
+                            AnalyzerImportsPath);
                 Pe.build();
                 break;
             }

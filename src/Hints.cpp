@@ -399,8 +399,21 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                            && std::all_of(Operand.begin(), Operand.end() - 1,
                                           [](unsigned char C) { return std::isxdigit(C); }))
                         {
+                            uint64_t Value = 0;
+                            try
+                            {
+                                Value = std::stoull(Operand.substr(0, Operand.size() - 1), nullptr,
+                                                    16);
+                            }
+                            catch(const std::exception &)
+                            {
+                                break;
+                            }
                             addTuple(AnalyzerNamespace, "analyzer_ida_scalar", LineNumber,
                                      std::to_string(DataVa) + "\t4");
+                            addTuple(AnalyzerNamespace, "analyzer_ida_numeric", LineNumber,
+                                     std::to_string(DataVa) + "\t" + std::to_string(Value)
+                                         + "\t4");
                             ++ScalarCount;
                         }
                         break;

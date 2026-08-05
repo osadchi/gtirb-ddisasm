@@ -491,6 +491,13 @@ address_in_data_overlaps_string(EA, EAString):-
 
 .decl analyzer_addressed_ascii_string(EA:address)
 
+.decl analyzer_ida_numeric_sequence(EA:address)
+
+analyzer_ida_numeric_sequence(EA):-
+    analyzer_pointer_slot(EA,Value,4),
+    analyzer_ida_numeric(EA-4,Previous,4),
+    Value = Previous * 2.
+
 analyzer_addressed_ascii_string(EA):-
     analyzer_immediate_address(EA),
     arch.pointer_size(4),
@@ -532,7 +539,8 @@ address_in_data(EA,Val):-
     analyzer_pointer_slot(EA,Val,Size),
     arch.pointer_size(Size),
     !analyzer_addressed_ascii_string(EA),
-    !analyzer_ida_scalar(EA,Size).
+    !analyzer_ida_scalar(EA,Size),
+    !analyzer_ida_numeric_sequence(EA).
 
 // A pointer-sized integer beginning strictly inside an analyzer-confirmed
 // terminated string is character data, not an address.  Explicit pointer-slot
@@ -542,7 +550,8 @@ address_in_data(EA,Val):-
 analyzer_confirmed_pointer(EA):-
     analyzer_pointer_slot(EA,_,Size),
     !analyzer_addressed_ascii_string(EA),
-    !analyzer_ida_scalar(EA,Size).
+    !analyzer_ida_scalar(EA,Size),
+    !analyzer_ida_numeric_sequence(EA).
 
 analyzer_confirmed_pointer(EA):-
     relocation(EA,_,_,_,_,_,_).
@@ -589,6 +598,7 @@ address_in_data_refined(EA,Val):-
     !analyzer_string_interior_nonpointer(EA),
     !analyzer_addressed_ascii_string(EA),
     !analyzer_ida_scalar(EA,PtSize),
+    !analyzer_ida_numeric_sequence(EA),
     data_segment(Beg,End),
     Val >= Beg,
     Val <= End,
@@ -613,6 +623,7 @@ address_in_data_refined(EA,Val):-
     !analyzer_string_interior_nonpointer(EA),
     !analyzer_addressed_ascii_string(EA),
     !analyzer_ida_scalar(EA,PtSize),
+    !analyzer_ida_numeric_sequence(EA),
     block(Val),
     data_segment(Beg0,End0),
     arch.pointer_size(PtSize),
@@ -879,7 +890,8 @@ data_object_point(EA,Pt_size,"symbol",100,"analyzer pointer slot"):-
     data_object_candidate(EA,Pt_size,"symbol"),
     analyzer_pointer_slot(EA,_,Pt_size),
     !analyzer_addressed_ascii_string(EA),
-    !analyzer_ida_scalar(EA,Pt_size).
+    !analyzer_ida_scalar(EA,Pt_size),
+    !analyzer_ida_numeric_sequence(EA).
 
 data_object_point(EA,Pt_size,"symbol",-100,"analyzer scalar data"):-
     data_object_candidate(EA,Pt_size,"symbol"),

@@ -764,6 +764,15 @@ known_block(EA,"data",Size,"analyzer pointer slot in code"):-
     Begin <= EA,
     EA + Size <= End.
 
+// Analyzer-typed strings are data even when the linker placed their literal
+// pool in an executable PE section.  Their bytes commonly form plausible x86
+// instruction streams, so retain the exact external data-unit boundary.
+data_block_candidate(EA,Size),
+known_block(EA,"data",Size,"analyzer string in code"):-
+    analyzer_data_block(EA,Size,"string",Section),
+    code_section(Section),
+    Size > 0.
+
 // An IDA `dd offset object` followed by `dd a,b,...` describes a pointer-led
 // record.  Preserve the numeric tail as data even when its bytes form a
 // plausible fall-through instruction stream.
@@ -1517,6 +1526,14 @@ discarded_block(Block,"code",Size,"IDA data directive",0):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg,
     analyzer_ida_data_range(Data,DataSize),
+    Beg < Data + DataSize,
+    Data < End.
+
+discarded_block(Block,"code",Size,"analyzer string",0):-
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg,
+    analyzer_data_block(Data,DataSize,"string",Section),
+    code_section(Section),
     Beg < Data + DataSize,
     Data < End.
 

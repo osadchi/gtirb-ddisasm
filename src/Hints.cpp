@@ -1264,6 +1264,14 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
             {
                 addTuple(AnalyzerNamespace, "analyzer_string_range", LineNumber,
                          std::to_string(Va) + "\t" + std::to_string(Va + Size));
+                // A typed analyzer string is also exact block-kind evidence.
+                // In PE files produced by Delphi, literal pools can live in
+                // executable sections and their bytes frequently decode as a
+                // plausible instruction stream.  Preserve the analyzer's
+                // explicit data unit so code inference cannot consume it.
+                addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Size)
+                             + "\tstring\t" + Section);
                 ++StringCount;
             }
             if(Type == "undefined4" && Size == 4 && Section == ".data")

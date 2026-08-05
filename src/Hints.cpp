@@ -476,6 +476,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
     std::string PreviousOffsetDwordTarget;
+    bool HavePendingUtf16Text = false;
+    uint64_t PendingUtf16TextVa = 0;
+    uint32_t PendingUtf16TextLine = 0;
     bool InIdaProcedure = false;
     std::set<uint64_t> Emitted;
     std::vector<IdaPointerRecord> PointerRecords;
@@ -509,6 +512,22 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                 DataVa = std::stoull(Line.substr(Colon + 1, 8), &Pos, 16);
                 if(Pos == 8)
                 {
+                    // IDA emits wide strings as one or more consecutive
+                    // `text "UTF-16LE", ...` directives.  The address on the
+                    // following listing line is the exact end of this data.
+                    if(HavePendingUtf16Text && DataVa > PendingUtf16TextVa)
+                    {
+                        const uint64_t Size = DataVa - PendingUtf16TextVa;
+                        if(Size <= 4096)
+                        {
+                            addTuple(AnalyzerNamespace, "analyzer_ida_data_range",
+                                     PendingUtf16TextLine,
+                                     std::to_string(PendingUtf16TextVa) + "\t"
+                                         + std::to_string(Size));
+                            ++IdaDataRangeCount;
+                        }
+                        HavePendingUtf16Text = false;
+                    }
                     CurrentDataVa = DataVa;
                     CurrentDataLine = LineNumber;
                     std::string Rest = Line.substr(Colon + 1 + 8);
@@ -522,6 +541,14 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     while(Tokens >> Token)
                     {
                         const std::string UpperToken = upperCopy(Token);
+                        if(UpperToken == "TEXT"
+                           && containsCaseInsensitive(Rest, "\"UTF-16LE\""))
+                        {
+                            HavePendingUtf16Text = true;
+                            PendingUtf16TextVa = DataVa;
+                            PendingUtf16TextLine = LineNumber;
+                            break;
+                        }
                         if(UpperToken == "ALIGN")
                         {
                             std::string Operand;

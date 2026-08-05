@@ -547,6 +547,27 @@ address_in_data(EA,Val):-
 // and relocation evidence takes precedence over the string classification.
 .decl analyzer_confirmed_pointer(EA:address)
 
+// A raw pointer-sized value whose destination is an analyzer-confirmed
+// string start is a pointer even when its little-endian bytes also happen to
+// form a short printable string (for example, an address ending in ASCII
+// bytes).  This recovers pointer fields inside otherwise-untyped structures
+// without relying on program-specific addresses.
+.decl analyzer_pointer_to_string(EA:address,Val:address)
+.decl analyzer_string_contains(EA:address)
+
+analyzer_string_contains(EA):-
+    analyzer_string_range(Begin,End),
+    EA = range(Begin,End,1).
+
+analyzer_pointer_to_string(EA,Val):-
+    analyzer_string_range(Val,_),
+    address_in_data(EA,Val),
+    arch.pointer_size(PtSize),
+    EA % PtSize = 0,
+    !analyzer_ida_scalar(EA,PtSize),
+    !analyzer_ida_numeric_sequence(EA),
+    !analyzer_string_contains(EA).
+
 analyzer_confirmed_pointer(EA):-
     analyzer_pointer_slot(EA,_,Size),
     !analyzer_addressed_ascii_string(EA),
@@ -555,6 +576,9 @@ analyzer_confirmed_pointer(EA):-
 
 analyzer_confirmed_pointer(EA):-
     relocation(EA,_,_,_,_,_,_).
+
+analyzer_confirmed_pointer(EA):-
+    analyzer_pointer_to_string(EA,_).
 
 .decl analyzer_string_interior_nonpointer(EA:address)
 
@@ -568,6 +592,9 @@ analyzer_string_interior_nonpointer(EA):-
 // address_in_data considers anything that points to the code region
 // this refinement restricts that to the beginning of the final blocks
 .decl address_in_data_refined(EA:address,Val:address)
+
+address_in_data_refined(EA,Val):-
+    analyzer_pointer_to_string(EA,Val).
 
 address_in_data_refined(EA,Val):-
     binary_type("DYN"),
@@ -908,6 +935,10 @@ data_object_point(EA,Pt_size,"symbol",100,"analyzer pointer slot"):-
     !analyzer_addressed_ascii_string(EA),
     !analyzer_ida_scalar(EA,Pt_size),
     !analyzer_ida_numeric_sequence(EA).
+
+data_object_point(EA,Pt_size,"symbol",100,"analyzer pointer to string"):-
+    data_object_candidate(EA,Pt_size,"symbol"),
+    analyzer_pointer_to_string(EA,_).
 
 data_object_point(EA,Pt_size,"symbol",-100,"analyzer scalar data"):-
     data_object_candidate(EA,Pt_size,"symbol"),

@@ -933,7 +933,11 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
             ParentType = Type;
             ParentSection = Section;
             HaveParent = true;
-            if(Type == "TerminatedCString" && Section != ".rsrc")
+            // Different analyzer versions use either the concrete
+            // TerminatedCString name or the generic `string` name for the
+            // same object.  In both cases the start is strong evidence for
+            // resolving raw in-image dwords that point at the string.
+            if(containsCaseInsensitive(Type, "string") && Section != ".rsrc")
             {
                 addTuple(AnalyzerNamespace, "analyzer_string_range", LineNumber,
                          std::to_string(Va) + "\t" + std::to_string(Va + Size));

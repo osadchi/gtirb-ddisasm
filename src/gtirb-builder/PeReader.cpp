@@ -413,6 +413,13 @@ void PeReader::buildSymbols()
         }
     };
 
+    // MASM treats __ImageBase as a linker-defined external symbol.  Model it
+    // as a proxy from the start so the later PE symbolization pass reuses this
+    // symbol instead of creating an integral symbol at the preferred address.
+    // Having both forms makes pprinter emit an EXTERN and an equate with the
+    // same name, which ml rejects as a symbol redefinition.
+    AddProxySymbol(isa() == gtirb::ISA::IA32 ? "___ImageBase" : "__ImageBase", false);
+
     for(auto &Entry : importEntries())
     {
         std::string &Function = std::get<2>(Entry);

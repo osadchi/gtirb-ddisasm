@@ -712,10 +712,25 @@ string_candidate_refined(EA,End,"ascii"):-
 string(EA,End,Encoding):-
     data_object(EA,Size,"string"),
     string_candidate_refined(EA,End,Encoding),
+    !suppressed_data_symbol_span(EA),
     Size = End-EA.
 
 ///////////////////////////////////////////////////////////////////////////
 .decl data_object_candidate(ea:address,size:unsigned,type:symbol)
+
+// Format-specific readers may identify pointer-shaped literals which must
+// remain raw data.  In particular, a PE resource section can be omitted from
+// the emitted ASM and linked separately; turning an outside literal that
+// happens to point into that section into a symbolic expression then makes
+// pprinter emit a zero for the unavailable target.
+.decl suppressed_data_symbol_candidate(EA:address,Dest:address)
+
+.decl suppressed_data_symbol_span(EA:address)
+
+suppressed_data_symbol_span(EA):-
+    suppressed_data_symbol_candidate(Begin,_),
+    arch.pointer_size(PtSize),
+    EA = range(Begin,Begin+PtSize,1).
 
 .decl data_object_point(ea:address,size:unsigned,type:symbol,points:number,why:symbol)
 
@@ -731,6 +746,7 @@ data_object_candidate(EA,Size,"symbol-symbol"):-
 data_object_candidate(EA,Pt_size,"symbol"):-
     arch.pointer_size(Pt_size),
     address_in_data_refined(EA,Dest),
+    !suppressed_data_symbol_candidate(EA,Dest),
     !impossible_jump_target(Dest).
 
 data_object_candidate(EA,Size,"string"):-
@@ -1163,6 +1179,15 @@ data_object_boundary(EA):-
 
 data_object_boundary(EA):-
     analyzer_data_block(EA,_,"structured-field",_).
+
+// Suppression changes only the interpretation, not the proven width of the
+// source object.  Preserve its boundaries even when a larger string or scalar
+// candidate spans the same bytes.
+data_object_boundary(EA),
+data_object_boundary(EA+PtSize):-
+    suppressed_data_symbol_candidate(EA,_),
+    arch.pointer_size(PtSize),
+    EA % PtSize = 0.
 
 /////////////////////////////////////////////////////////////////////////////////
 // This facts specifies that a label should be printed in the .bss section for

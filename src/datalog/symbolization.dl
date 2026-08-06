@@ -506,6 +506,31 @@ address_in_data_overlaps_string(EA, EAString):-
 
 .decl analyzer_ida_numeric_sequence(EA:address)
 
+.decl analyzer_instruction_overlaps_ida_numeric_table_scalar(EA:address,Size:unsigned)
+.decl trusted_analyzer_ida_numeric_table_scalar(EA:address,Size:unsigned)
+
+analyzer_instruction_overlaps_ida_numeric_table_scalar(EA,Size):-
+    analyzer_ida_numeric_table_scalar_candidate(EA,Size),
+    analyzer_ghidra_instruction(Instruction,InstructionSize),
+    Instruction < EA + Size,
+    EA < Instruction + InstructionSize.
+
+// Numeric DD arrays commonly store packed character data, Delphi metadata
+// tags, or monotonic scalar tables whose values merely happen to be valid
+// image addresses.  Accept that interpretation only when Ghidra has no
+// overlapping instruction and neither PE relocations nor analyzer pointer
+// slots provide contrary evidence.
+trusted_analyzer_ida_numeric_table_scalar(EA,Size):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_numeric_table_scalar_candidate(EA,Size),
+    !analyzer_instruction_overlaps_ida_numeric_table_scalar(EA,Size),
+    !relocation(EA,_,_,_,_,_,_),
+    !analyzer_pointer_slot(EA,_,Size).
+
+analyzer_ida_scalar(EA,Size):-
+    trusted_analyzer_ida_numeric_table_scalar(EA,Size).
+
 analyzer_ida_numeric_sequence(EA):-
     analyzer_pointer_slot(EA,Value,4),
     analyzer_ida_numeric(EA-4,Previous,4),

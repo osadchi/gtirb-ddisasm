@@ -597,6 +597,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t ExactCount = 0;
     uint64_t IdaFunctionExactCount = 0;
     uint64_t ScalarCount = 0;
+    uint64_t IdaNumericTableScalarCount = 0;
     uint64_t PointerRecordTailCount = 0;
     uint64_t PointerRecordCount = 0;
     uint64_t InferredPointerRecordCount = 0;
@@ -853,6 +854,59 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                 break;
                             }
                             Values.push_back(Value);
+                        }
+
+                        if(Values.size() > 1)
+                        {
+                            bool ConstantDelta = Values.size() >= 3;
+                            uint64_t Delta = 0;
+                            if(ConstantDelta)
+                            {
+                                Delta = Values[1] - Values[0];
+                                ConstantDelta = Delta != 0;
+                                for(size_t I = 2; I < Values.size() && ConstantDelta; ++I)
+                                {
+                                    ConstantDelta = Values[I] - Values[I - 1] == Delta;
+                                }
+                            }
+
+                            auto IsPrintable = [](uint64_t Byte) {
+                                return 0x20 <= Byte && Byte <= 0x7e;
+                            };
+                            for(size_t I = 0; I < Values.size(); ++I)
+                            {
+                                const uint64_t Value = Values[I];
+                                const uint64_t B0 = Value & 0xff;
+                                const uint64_t B1 = (Value >> 8) & 0xff;
+                                const uint64_t B2 = (Value >> 16) & 0xff;
+                                const uint64_t B3 = (Value >> 24) & 0xff;
+                                const bool AsciiFragment = IsPrintable(B0) && IsPrintable(B1)
+                                                           && IsPrintable(B2)
+                                                           && IsPrintable(B3);
+                                const bool WideFragment = IsPrintable(B0) && B1 == 0
+                                                          && IsPrintable(B2) && B3 == 0;
+                                bool LengthPrefixedTag = false;
+                                if(I > 0 && I + 1 < Values.size()
+                                   && (Value & 0xffff) == 0x8000)
+                                {
+                                    const uint64_t Next = Values[I + 1];
+                                    const uint64_t Length = Next & 0xff;
+                                    LengthPrefixedTag = 1 <= Length && Length <= 31
+                                                        && IsPrintable((Next >> 8) & 0xff)
+                                                        && IsPrintable((Next >> 16) & 0xff)
+                                                        && IsPrintable((Next >> 24) & 0xff);
+                                }
+                                if(AsciiFragment || WideFragment || LengthPrefixedTag
+                                   || ConstantDelta)
+                                {
+                                    addTuple(
+                                        AnalyzerNamespace,
+                                        "analyzer_ida_numeric_table_scalar_candidate",
+                                        LineNumber,
+                                        std::to_string(DataVa + I * 4) + "\t4");
+                                    ++IdaNumericTableScalarCount;
+                                }
+                            }
                         }
 
                         if(Values.size() > 1 && HavePreviousOffsetDword
@@ -1241,6 +1295,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
+    std::cerr << "Loaded IDA numeric-table scalar candidates: "
+              << IdaNumericTableScalarCount << "\n";
     std::cerr << "Loaded IDA offset dwords: " << IdaOffsetDwordCount << "\n";
     std::cerr << "Loaded IDA numeric bytes: " << IdaByteCount << "\n";
     std::cerr << "Loaded IDA terminated ASCII strings: " << IdaAsciiStringCount << "\n";

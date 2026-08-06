@@ -21,6 +21,8 @@
 //
 //===----------------------------------------------------------------------===//
 #include <LIEF/PE/enums.h>
+#include <LIEF/PE/DataDirectory.hpp>
+#include <LIEF/PE/TLS.hpp>
 
 #include <boost/filesystem.hpp>
 #include <boost/uuid/uuid_io.hpp>
@@ -495,6 +497,30 @@ void PeReader::buildSymbols()
     // Having both forms makes pprinter emit an EXTERN and an equate with the
     // same name, which ml rejects as a symbol redefinition.
     AddProxySymbol(isa() == gtirb::ISA::IA32 ? "___ImageBase" : "__ImageBase", false);
+
+    // The MSVC linker discovers an existing PE TLS directory through the
+    // architecture-specific _tls_used symbol.  Without this symbol the
+    // directory bytes are still printed, but LINK omits the TLS data-directory
+    // entry and the loader never runs the callbacks or initializes _tls_index.
+    // Recover both linker-defined TLS symbols directly from the PE TLS
+    // directory instead of relying on debug symbols or analyzer hints.
+    if(Pe->has_tls())
+    {
+        const LIEF::PE::TLS *Tls = Pe->tls();
+        const bool IsIa32 = isa() == gtirb::ISA::IA32;
+        if(Tls->has_data_directory() && Tls->directory()->RVA() != 0)
+        {
+            uint64_t Address = Pe->optional_header().imagebase() + Tls->directory()->RVA();
+            gtirb::Symbol *TlsUsed =
+                Module->addSymbol(*Context, gtirb::Addr(Address),
+                                  IsIa32 ? "__tls_used" : "_tls_used");
+            // MASM must emit PUBLIC for LINK to discover this linker contract
+            // symbol.  The PE pprinter uses PeExportedSymbols as its PUBLIC
+            // symbol set; without a .def file this does not export it from the
+            // rebuilt image.
+            ExportedSymbols.push_back(TlsUsed->getUUID());
+        }
+    }
 
     for(auto &Entry : importEntries())
     {

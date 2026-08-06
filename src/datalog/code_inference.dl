@@ -831,6 +831,16 @@ known_block(BegAddr,"data",Size,"seh handler table"):-
     seh_handler_table(BegAddr,EndAddr),
     Size = EndAddr - BegAddr.
 
+// Preserve the PE TLS directory as a standalone data block. LINK recognizes
+// the architecture-specific _tls_used symbol only when it denotes a COFF data
+// symbol; leaving the directory inside a larger block makes the pprinter emit
+// an assembly-time equate and the rebuilt image loses its TLS directory.
+data_block_candidate(BegAddr,Size),
+known_block(BegAddr,"data",Size,"pe tls directory"):-
+    binary_format("PE"),
+    pe_data_directory("TLS_TABLE",BegAddr,Size),
+    Size > 0.
+
 data_block_candidate(Block,4),
 known_block(Block,"data",4,"relocation"):-
     binary_format("PE"),

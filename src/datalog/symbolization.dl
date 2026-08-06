@@ -1211,6 +1211,15 @@ data_object_boundary(EA):-
 data_object_boundary(EA):-
     analyzer_data_block(EA,_,"structured-field",_).
 
+// Keep the loader-consumed PE TLS directory separate from adjacent CONST
+// data so its _tls_used symbol can be attached to a real DataBlock and emitted
+// as a COFF symbol for LINK.
+data_object_boundary(Beg),
+data_object_boundary(Beg+Size):-
+    binary_format("PE"),
+    pe_data_directory("TLS_TABLE",Beg,Size),
+    Size > 0.
+
 // Suppression changes only the interpretation, not the proven width of the
 // source object.  Preserve its boundaries even when a larger string or scalar
 // candidate spans the same bytes.

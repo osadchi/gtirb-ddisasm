@@ -504,7 +504,7 @@ void PeReader::buildSymbols()
     // entry and the loader never runs the callbacks or initializes _tls_index.
     // Recover both linker-defined TLS symbols directly from the PE TLS
     // directory instead of relying on debug symbols or analyzer hints.
-    if(Pe->has_tls())
+    if(Pe->has_tls() && !Pe->tls()->callbacks().empty())
     {
         const LIEF::PE::TLS *Tls = Pe->tls();
         const bool IsIa32 = isa() == gtirb::ISA::IA32;

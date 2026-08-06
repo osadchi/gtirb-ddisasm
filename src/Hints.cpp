@@ -225,6 +225,96 @@ uint64_t countIdaDwordOperands(const std::string &Operands)
     return Count;
 }
 
+// Return the byte length of a self-contained, NUL-terminated ASCII DB
+// directive such as `db 'name',0` or `db 'Load ',27h,'%s',27h,0`.
+// Commas inside quoted literals and IDA's doubled-quote escaping are handled
+// here so that short strings omitted by another analyzer can still provide an
+// exact target boundary.  Symbolic operands and DUP expressions deliberately
+// do not qualify.
+bool parseIdaTerminatedAsciiSize(const std::string &Operands, uint64_t &Size)
+{
+    std::vector<std::string> Parts;
+    std::string Part;
+    char Quote = 0;
+    for(size_t I = 0; I < Operands.size(); ++I)
+    {
+        const char C = Operands[I];
+        if(Quote != 0)
+        {
+            Part.push_back(C);
+            if(C == Quote)
+            {
+                if(I + 1 < Operands.size() && Operands[I + 1] == Quote)
+                {
+                    Part.push_back(Operands[++I]);
+                }
+                else
+                {
+                    Quote = 0;
+                }
+            }
+        }
+        else if(C == '\'' || C == '"')
+        {
+            Quote = C;
+            Part.push_back(C);
+        }
+        else if(C == ',')
+        {
+            Parts.push_back(trimWhitespace(std::move(Part)));
+            Part.clear();
+        }
+        else
+        {
+            Part.push_back(C);
+        }
+    }
+    if(Quote != 0)
+    {
+        return false;
+    }
+    Parts.push_back(trimWhitespace(std::move(Part)));
+
+    uint64_t Count = 0;
+    bool SawLiteral = false;
+    bool LastWasNul = false;
+    for(const std::string &Item : Parts)
+    {
+        if(Item.size() >= 2 && (Item.front() == '\'' || Item.front() == '"')
+           && Item.back() == Item.front())
+        {
+            SawLiteral = true;
+            LastWasNul = false;
+            const char Delimiter = Item.front();
+            for(size_t I = 1; I + 1 < Item.size(); ++I)
+            {
+                ++Count;
+                if(Item[I] == Delimiter && I + 1 < Item.size() - 1
+                   && Item[I + 1] == Delimiter)
+                {
+                    ++I;
+                }
+            }
+            continue;
+        }
+
+        uint64_t Value = 0;
+        if(!parseIdaUnsigned(Item, Value) || Value > 0xff)
+        {
+            return false;
+        }
+        ++Count;
+        LastWasNul = Value == 0;
+    }
+
+    if(!SawLiteral || !LastWasNul || Count < 2)
+    {
+        return false;
+    }
+    Size = Count;
+    return true;
+}
+
 bool parseLittleEndianHexValue(const std::string &Text, uint64_t Width, uint64_t &Out)
 {
     if(Width == 0 || Width > sizeof(uint64_t) || Text.size() < Width * 2)
@@ -281,6 +371,19 @@ std::string upperCopy(std::string Text)
 bool isPointerLikeType(const std::string &Type)
 {
     return Type.find('*') != std::string::npos || containsCaseInsensitive(Type, "pointer");
+}
+
+bool isAnalyzerStringType(const std::string &Type)
+{
+    // Ghidra's `unicode` objects are UTF-16 strings.  Four consecutive
+    // character bytes can numerically resemble an in-image address; keeping
+    // the complete typed range prevents those character pairs from becoming
+    // spurious relocatable pointers.
+    return containsCaseInsensitive(Type, "string")
+           || containsCaseInsensitive(Type, "unicode")
+           || containsCaseInsensitive(Type, "utf-16")
+           || containsCaseInsensitive(Type, "utf16")
+           || containsCaseInsensitive(Type, "wstring");
 }
 
 bool isScalarAntiSymbolType(const std::string &Type)
@@ -492,6 +595,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaDataRangeCount = 0;
     uint64_t IdaOffsetDwordCount = 0;
     uint64_t IdaByteCount = 0;
+    uint64_t IdaAsciiStringCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -678,6 +782,15 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                             std::string Operands;
                             std::getline(Tokens, Operands);
                             const std::string Operand = trimWhitespace(Operands);
+                            uint64_t AsciiSize = 0;
+                            if(parseIdaTerminatedAsciiSize(Operand, AsciiSize))
+                            {
+                                addTuple(AnalyzerNamespace, "analyzer_string_range",
+                                         LineNumber,
+                                         std::to_string(DataVa) + "\t"
+                                             + std::to_string(DataVa + AsciiSize));
+                                ++IdaAsciiStringCount;
+                            }
                             uint64_t Value = 0;
                             // Only a single numeric byte is evidence here.
                             // Strings, DUP expressions and symbolic operands
@@ -686,6 +799,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                && parseIdaUnsigned(Operand, Value) && Value <= 0xff)
                             {
                                 AnalyzerIdaByteData.insert(DataVa);
+                                addTuple(AnalyzerNamespace, "analyzer_ida_numeric_byte",
+                                         LineNumber, std::to_string(DataVa));
                                 IdaDataDirectives.push_back(
                                     {DataVa, 1, LineNumber, false, false, ""});
                                 ++IdaByteCount;
@@ -1114,6 +1229,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
     std::cerr << "Loaded IDA offset dwords: " << IdaOffsetDwordCount << "\n";
     std::cerr << "Loaded IDA numeric bytes: " << IdaByteCount << "\n";
+    std::cerr << "Loaded IDA terminated ASCII strings: " << IdaAsciiStringCount << "\n";
     std::cerr << "Loaded IDA data directive ranges: " << IdaDataRangeCount << "\n";
     std::cerr << "Loaded bounded IDA/Ghidra-disputed code islands: "
               << IdaBoundedCodeIslandCount << "\n";
@@ -1260,7 +1376,7 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
             // TerminatedCString name or the generic `string` name for the
             // same object.  In both cases the start is strong evidence for
             // resolving raw in-image dwords that point at the string.
-            if(containsCaseInsensitive(Type, "string") && Section != ".rsrc")
+            if(isAnalyzerStringType(Type) && Section != ".rsrc")
             {
                 addTuple(AnalyzerNamespace, "analyzer_string_range", LineNumber,
                          std::to_string(Va) + "\t" + std::to_string(Va + Size));

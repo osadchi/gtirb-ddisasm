@@ -837,9 +837,7 @@ known_block(BegAddr,"data",Size,"seh handler table"):-
 // an assembly-time equate and the rebuilt image loses its TLS directory.
 data_block_candidate(BegAddr,Size),
 known_block(BegAddr,"data",Size,"pe tls directory"):-
-    binary_format("PE"),
-    pe_data_directory("TLS_TABLE",BegAddr,Size),
-    Size > 0.
+    pe_tls_directory_with_callbacks(BegAddr,Size).
 
 data_block_candidate(Block,4),
 known_block(Block,"data",4,"relocation"):-

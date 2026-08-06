@@ -309,6 +309,19 @@ symbolic_operand_point(EA,Imm_index,-1,"immediate is bitmask"):-
     instruction_get_operation(EA,Operation),
     arch.logic_operation(Operation).
 
+// A logical immediate can deliberately select a function address (for
+// example, `mask & function`).  The generic bitmask heuristic above cannot
+// distinguish that from an ordinary integer.  An analyzer DATA xref from the
+// exact instruction to the exact final code target is direct address evidence
+// and must dominate the negative bitmask score so the operand remains
+// relocatable in layout-free output.
+symbolic_operand_point(EA,Imm_index,100,"analyzer code-address immediate"):-
+    symbolic_operand_candidate(EA,Imm_index,Dest,"code"),
+    analyzer_data_xref(EA,Dest),
+    instruction_get_op(EA,Imm_index,Op),
+    op_immediate(Op,_,_),
+    instruction_immediate_offset(EA,Imm_index,_,_).
+
 // Heuristic: treat values with >=20 trailing zero bits (0xFFFFF) as bitmasks.
 //
 // This threshold is empirical, not architectural. It was chosen to avoid
@@ -498,8 +511,19 @@ analyzer_ida_numeric_sequence(EA):-
     analyzer_ida_numeric(EA-4,Previous,4),
     Value = Previous * 2.
 
+// `dd offset ...` is strong pointer evidence for the 32-bit PE records that
+// need this ASCII-overlap exception.  Keep the exception architecture-scoped:
+// applying it to PE32+ changes stable 64-bit TLS directory records.
+.decl analyzer_ida_offset_pointer_override(EA:address)
+
+analyzer_ida_offset_pointer_override(EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_offset_dword(EA).
+
 analyzer_addressed_ascii_string(EA):-
     analyzer_immediate_address(EA),
+    !analyzer_ida_offset_pointer_override(EA),
     arch.pointer_size(4),
     data_byte(EA,B0), 0x20 <= B0, B0 <= 0x7e,
     data_byte(EA+1,B1), 0x20 <= B1, B1 <= 0x7e,
@@ -512,6 +536,7 @@ analyzer_addressed_ascii_string(EA):-
 // ordinary pointer arrays.  A real function target remains a pointer.
 analyzer_addressed_ascii_string(EA):-
     analyzer_pointer_slot(EA,Val,4),
+    !analyzer_ida_offset_pointer_override(EA),
     analyzer_data_object_address(EA),
     !analyzer_function_entry(Val),
     data_byte(EA,B0), 0x20 <= B0, B0 <= 0x7e,
@@ -526,6 +551,7 @@ analyzer_addressed_ascii_string(EA):-
 // the terminating half of a longer character object, not an embedded pointer.
 analyzer_addressed_ascii_string(EA):-
     analyzer_pointer_slot(EA,_,4),
+    !analyzer_ida_offset_pointer_override(EA),
     data_byte(EA-4,P0), 0x20 <= P0, P0 <= 0x7e,
     data_byte(EA-3,P1), 0x20 <= P1, P1 <= 0x7e,
     data_byte(EA-2,P2), 0x20 <= P2, P2 <= 0x7e,
@@ -589,9 +615,114 @@ analyzer_string_interior_nonpointer(EA):-
     EA < End,
     !analyzer_confirmed_pointer(EA).
 
+// IDA may render an individual CRT initializer as pointer-sized numeric DBs
+// even though it is a function pointer.  Preserve that exact representation
+// separately from analyzer_ida_scalar: the latter is anti-pointer evidence for
+// an explicitly typed scalar, while an untyped DB run is undecided evidence.
+.decl analyzer_ida_numeric_byte_run(EA:address,Size:unsigned)
+
+analyzer_ida_numeric_byte_run(EA,4):-
+    analyzer_ida_numeric_byte(EA),
+    analyzer_ida_numeric_byte(EA+1),
+    analyzer_ida_numeric_byte(EA+2),
+    analyzer_ida_numeric_byte(EA+3).
+
+analyzer_ida_numeric_byte_run(EA,8):-
+    analyzer_ida_numeric_byte_run(EA,4),
+    analyzer_ida_numeric_byte(EA+4),
+    analyzer_ida_numeric_byte(EA+5),
+    analyzer_ida_numeric_byte(EA+6),
+    analyzer_ida_numeric_byte(EA+7).
+
+// Recover such an entry when its raw value is exactly a final code-block start
+// and an adjacent pointer-sized slot is already a proven code pointer.  This
+// identifies a local function-pointer array without relying on symbol names,
+// section names, or program-specific addresses.
+.decl analyzer_scalar_adjacent_code_pointer(EA:address,Val:address)
+
+analyzer_scalar_adjacent_code_pointer(EA,Val):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(PtSize),
+    analyzer_ida_numeric_byte_run(EA,PtSize),
+    EA % PtSize = 0,
+    data_uword(EA,PtSize,Val),
+    block(Val),
+    !analyzer_string_contains(EA),
+    (
+        address_in_data_refined(EA-PtSize,Adjacent), block(Adjacent)
+        ;
+        address_in_data_refined(EA+PtSize,Adjacent), block(Adjacent)
+    ).
+
+// IDA can leave pointer fields inside an otherwise-untyped data record as
+// four numeric DB directives even when the surrounding fields are typed
+// pointers.  Recover an aligned field when it is enclosed by two analyzer-
+// confirmed pointer slots in the same short record and its raw value is an
+// aligned address in a loaded data segment.  The enclosing slots and the
+// target segment are independent evidence; no symbol names or program
+// addresses participate in this rule.
+.decl analyzer_scalar_enclosed_record_pointer(EA:address,Val:address)
+.decl analyzer_record_pointer_anchor(EA:address)
+.decl analyzer_pointer_slot_before(EA:address,Distance:unsigned)
+.decl analyzer_pointer_slot_after(EA:address,Distance:unsigned)
+
+analyzer_record_pointer_anchor(EA):-
+    analyzer_pointer_slot(EA,_,_).
+
+// A raw field that ddisasm resolves to the exact start of an analyzer string
+// is equally strong record-structure evidence.  Some analyzers leave the
+// source field as four DB directives and therefore omit it from ptr_slots.
+analyzer_record_pointer_anchor(EA):-
+    analyzer_pointer_to_string(EA,_).
+
+// Materialize the small neighborhood of each actual pointer slot once.  This
+// keeps the record rule indexable by EA and avoids a quadratic pair of range
+// scans for every numeric DB run in a large image.
+analyzer_pointer_slot_before(EA,Distance):-
+    arch.pointer_size(PtSize),
+    analyzer_record_pointer_anchor(Slot),
+    Distance = range(PtSize,PtSize * 16 + 1,PtSize),
+    EA = Slot + Distance.
+
+analyzer_pointer_slot_after(EA,Distance):-
+    arch.pointer_size(PtSize),
+    analyzer_record_pointer_anchor(Slot),
+    Distance = range(PtSize,PtSize * 16 + 1,PtSize),
+    EA = Slot - Distance.
+
+analyzer_scalar_enclosed_record_pointer(EA,Val):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(PtSize),
+    analyzer_ida_numeric_byte_run(EA,PtSize),
+    EA % PtSize = 0,
+    data_uword(EA,PtSize,Val),
+    Val % PtSize = 0,
+    analyzer_pointer_slot_before(EA,BeforeOffset),
+    analyzer_pointer_slot_after(EA,AfterOffset),
+    BeforeOffset + AfterOffset <= PtSize * 16,
+    Before = EA - BeforeOffset,
+    After = EA + AfterOffset,
+    data_segment(SegmentBegin,SegmentEnd),
+    data_segment(TargetBegin,TargetEnd),
+    SegmentBegin <= Before,
+    Before < EA,
+    EA < After,
+    After < SegmentEnd,
+    TargetBegin <= Val,
+    Val < TargetEnd,
+    !analyzer_string_contains(EA).
+
 // address_in_data considers anything that points to the code region
 // this refinement restricts that to the beginning of the final blocks
 .decl address_in_data_refined(EA:address,Val:address)
+
+address_in_data_refined(EA,Val):-
+    analyzer_scalar_adjacent_code_pointer(EA,Val).
+
+address_in_data_refined(EA,Val):-
+    analyzer_scalar_enclosed_record_pointer(EA,Val).
 
 address_in_data_refined(EA,Val):-
     analyzer_pointer_to_string(EA,Val).
@@ -940,6 +1071,14 @@ data_object_point(EA,Pt_size,"symbol",100,"analyzer pointer to string"):-
     data_object_candidate(EA,Pt_size,"symbol"),
     analyzer_pointer_to_string(EA,_).
 
+data_object_point(EA,Pt_size,"symbol",100,"adjacent code pointer array entry"):-
+    data_object_candidate(EA,Pt_size,"symbol"),
+    analyzer_scalar_adjacent_code_pointer(EA,_).
+
+data_object_point(EA,Pt_size,"symbol",100,"enclosed analyzer record pointer"):-
+    data_object_candidate(EA,Pt_size,"symbol"),
+    analyzer_scalar_enclosed_record_pointer(EA,_).
+
 data_object_point(EA,Pt_size,"symbol",-100,"analyzer scalar data"):-
     data_object_candidate(EA,Pt_size,"symbol"),
     analyzer_scalar_data(EA,Pt_size),
@@ -1216,9 +1355,7 @@ data_object_boundary(EA):-
 // as a COFF symbol for LINK.
 data_object_boundary(Beg),
 data_object_boundary(Beg+Size):-
-    binary_format("PE"),
-    pe_data_directory("TLS_TABLE",Beg,Size),
-    Size > 0.
+    pe_tls_directory_with_callbacks(Beg,Size).
 
 // Suppression changes only the interpretation, not the proven width of the
 // source object.  Preserve its boundaries even when a larger string or scalar

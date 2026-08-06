@@ -31,15 +31,29 @@ moved_displacement_candidate(EA,Op_index,Dest,0x7FFE0000,Dest-0x7FFE0000):-
   symbolic_operand(EA,Op_index,Dest,"data"),
   Dest > 0x7FFE0000, Dest < 0x7FFE1000.
 
+// A non-empty callback array is the PE-local proof that the existing TLS
+// directory must be reconstructed by the assembly/link round trip.  Plain CRT
+// TLS records without callbacks are recreated by the runtime libraries; making
+// their four header fields symbolic only perturbs otherwise stable GTIRB.
+.decl pe_tls_directory_with_callbacks(Beg:address,Size:unsigned)
+
+pe_tls_directory_with_callbacks(Beg,Size):-
+    binary_format("PE"),
+    pe_data_directory("TLS_TABLE",Beg,Size),
+    arch.pointer_size(PtSize),
+    Size >= 4 * PtSize + 8,
+    data_uword(Beg + 3 * PtSize,PtSize,CallbackArrayValue),
+    CallbackArray = as(CallbackArrayValue,address),
+    data_uword(CallbackArray,PtSize,FirstCallback),
+    FirstCallback != 0.
+
 // The first four fields of IMAGE_TLS_DIRECTORY are absolute VA pointers:
 // raw-data begin/end, TLS index, and callback array.  Their semantics are
 // defined by PE itself and must bypass heuristic data-object competition so
 // LINK can recreate the corresponding base relocations.
 symbolic_data(EA,PtSize,as(Val,address)):-
-    binary_format("PE"),
-    pe_data_directory("TLS_TABLE",Beg,Size),
+    pe_tls_directory_with_callbacks(Beg,Size),
     arch.pointer_size(PtSize),
-    Size >= 4 * PtSize + 8,
     EA = range(Beg,Beg + 4 * PtSize,PtSize),
     data_uword(EA,PtSize,Val).
 

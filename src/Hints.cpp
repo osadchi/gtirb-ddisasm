@@ -386,6 +386,14 @@ bool isAnalyzerStringType(const std::string &Type)
            || containsCaseInsensitive(Type, "wstring");
 }
 
+bool isAnalyzerWideStringType(const std::string &Type)
+{
+    return containsCaseInsensitive(Type, "unicode")
+           || containsCaseInsensitive(Type, "utf-16")
+           || containsCaseInsensitive(Type, "utf16")
+           || containsCaseInsensitive(Type, "wstring");
+}
+
 bool isScalarAntiSymbolType(const std::string &Type)
 {
     if(Type.empty() || Type == "Alignment" || isPointerLikeType(Type))
@@ -1380,6 +1388,12 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
             {
                 addTuple(AnalyzerNamespace, "analyzer_string_range", LineNumber,
                          std::to_string(Va) + "\t" + std::to_string(Va + Size));
+                if(isAnalyzerWideStringType(Type))
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_wide_string_range", LineNumber,
+                             std::to_string(Va) + "\t" + std::to_string(Va + Size)
+                                 + "\t" + Section);
+                }
                 // A typed analyzer string is also exact block-kind evidence.
                 // In PE files produced by Delphi, literal pools can live in
                 // executable sections and their bytes frequently decode as a

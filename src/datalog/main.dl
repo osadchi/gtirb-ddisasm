@@ -237,6 +237,9 @@ binary_isa(ArchName):-
 .decl analyzer_string_range(Begin:address,End:address)
 .input analyzer_string_range
 
+.decl analyzer_wide_string_range(Begin:address,End:address,Section:symbol)
+.input analyzer_wide_string_range
+
 .decl analyzer_scalar_data(EA:address,Size:unsigned)
 .input analyzer_scalar_data
 

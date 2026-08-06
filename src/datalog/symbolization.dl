@@ -649,9 +649,10 @@ address_in_data(EA,Val):-
     !analyzer_ida_scalar(EA,Size),
     !analyzer_ida_numeric_sequence(EA).
 
-// A pointer-sized integer beginning strictly inside an analyzer-confirmed
-// terminated string is character data, not an address.  Explicit pointer-slot
-// and relocation evidence takes precedence over the string classification.
+// Pointer-sized values inside analyzer-confirmed strings are character data,
+// not addresses.  For wide strings embedded in executable sections this also
+// includes the first UTF-16 code unit: two characters frequently resemble an
+// in-image address.  Relocation evidence remains authoritative.
 .decl analyzer_confirmed_pointer(EA:address)
 
 // A raw pointer-sized value whose destination is an analyzer-confirmed
@@ -663,6 +664,13 @@ address_in_data(EA,Val):-
 
 analyzer_string_contains(EA):-
     analyzer_string_range(Begin,End),
+    EA = range(Begin,End,1).
+
+.decl analyzer_wide_executable_string_contains(EA:address)
+
+analyzer_wide_executable_string_contains(EA):-
+    analyzer_wide_string_range(Begin,End,Section),
+    section_property(Section,"Executable"),
     EA = range(Begin,End,1).
 
 analyzer_pointer_to_string(EA,Val):-
@@ -677,6 +685,7 @@ analyzer_pointer_to_string(EA,Val):-
 analyzer_confirmed_pointer(EA):-
     analyzer_pointer_slot(EA,_,Size),
     !analyzer_addressed_ascii_string(EA),
+    !analyzer_wide_executable_string_contains(EA),
     !analyzer_ida_scalar(EA,Size),
     !analyzer_ida_numeric_sequence(EA).
 
@@ -693,6 +702,15 @@ analyzer_string_interior_nonpointer(EA):-
     address_in_data(EA,_),
     Begin < EA,
     EA < End,
+    !analyzer_confirmed_pointer(EA).
+
+analyzer_string_interior_nonpointer(EA):-
+    analyzer_wide_string_range(Begin,End,Section),
+    section_property(Section,"Executable"),
+    address_in_data(EA,_),
+    arch.pointer_size(PtSize),
+    Begin <= EA,
+    EA + PtSize <= End,
     !analyzer_confirmed_pointer(EA).
 
 // IDA may render an individual CRT initializer as pointer-sized numeric DBs

@@ -511,15 +511,96 @@ analyzer_ida_numeric_sequence(EA):-
     analyzer_ida_numeric(EA-4,Previous,4),
     Value = Previous * 2.
 
-// `dd offset ...` is strong pointer evidence for the 32-bit PE records that
-// need this ASCII-overlap exception.  Keep the exception architecture-scoped:
-// applying it to PE32+ changes stable 64-bit TLS directory records.
+// IDA's `dd offset` is normally strong evidence, but it also mistakes three
+// printable bytes plus NUL for an in-image address.  Retain the override only
+// when an independent structural fact distinguishes a pointer from a short
+// character object: a writable source slot, a zero-fill destination, a nearby
+// analyzer data record, a function entry, or a standalone repeated-byte data
+// object (commonly a sentinel value).
 .decl analyzer_ida_offset_pointer_override(EA:address)
+.decl analyzer_string_contains(EA:address)
+.decl analyzer_near_scalar_interior(EA:address)
+
+// A target in the untyped tail of a nearby typed scalar run is weak pointer
+// evidence.  IDA commonly turns a printable little-endian dword into `offset`
+// merely because its numeric value happens to land there.
+analyzer_near_scalar_interior(EA):-
+    analyzer_pointer_slot(_,EA,_),
+    analyzer_scalar_data(Begin,Size),
+    Begin + Size <= EA,
+    EA <= Begin + 16.
 
 analyzer_ida_offset_pointer_override(EA):-
     binary_format("PE"),
     binary_isa("X86"),
-    analyzer_ida_offset_dword(EA).
+    analyzer_ida_offset_dword(EA),
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Writable"),
+    Begin <= EA,
+    EA + 4 <= End.
+
+analyzer_ida_offset_pointer_override(EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_offset_dword(EA),
+    analyzer_pointer_slot(EA,Val,4),
+    data_section(Section),
+    loaded_section(Begin,End,Section),
+    Begin <= Val,
+    Val < End,
+    @functor_data_valid(Val,1) = 0.
+
+analyzer_ida_offset_pointer_override(EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_offset_dword(EA),
+    analyzer_pointer_slot(EA,Val,4),
+    EA < Val,
+    Val <= EA + 64,
+    analyzer_pointer_slot(Val,_,4).
+
+// A materialized but analyzer-untyped destination is useful positive evidence
+// only when its geometry does not look like a backwards, unaligned ASCII
+// coincidence.  Typed strings, pointers, scalars, and structured blocks keep
+// their own stronger interpretation.
+analyzer_ida_offset_pointer_override(EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_offset_dword(EA),
+    analyzer_pointer_slot(EA,Val,4),
+    data_section(Section),
+    loaded_section(Begin,End,Section),
+    Begin <= Val,
+    Val < End,
+    @functor_data_valid(Val,1) = 1,
+    !analyzer_string_contains(Val),
+    !analyzer_pointer_slot(Val,_,_),
+    !analyzer_scalar_data(Val,4),
+    !analyzer_data_block(Val,_,_,_),
+    !analyzer_near_scalar_interior(Val),
+    (EA < Val; Val % 4 = 0).
+
+analyzer_ida_offset_pointer_override(EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_offset_dword(EA),
+    analyzer_pointer_slot(EA,Val,4),
+    analyzer_function_entry(Val).
+
+analyzer_ida_offset_pointer_override(EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_offset_dword(EA),
+    analyzer_pointer_slot(EA,Val,4),
+    data_section(Section),
+    loaded_section(Begin,End,Section),
+    Begin <= Val,
+    Val + 4 <= End,
+    data_byte(Val,B),
+    data_byte(Val+1,B),
+    data_byte(Val+2,B),
+    data_byte(Val+3,B),
+    (B < 0x20; B > 0x7e).
 
 analyzer_addressed_ascii_string(EA):-
     analyzer_immediate_address(EA),
@@ -579,7 +660,6 @@ address_in_data(EA,Val):-
 // bytes).  This recovers pointer fields inside otherwise-untyped structures
 // without relying on program-specific addresses.
 .decl analyzer_pointer_to_string(EA:address,Val:address)
-.decl analyzer_string_contains(EA:address)
 
 analyzer_string_contains(EA):-
     analyzer_string_range(Begin,End),

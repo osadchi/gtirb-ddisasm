@@ -800,6 +800,43 @@ known_block(EA,"data",Size,"IDA data directive in code"):-
     Begin <= EA,
     EA + Size <= End.
 
+// Treat a complete IDA data run as data only when Ghidra independently sees
+// a data-object reference to its beginning and no analyzer reports a control-
+// flow or function entry inside it.  Keeping the complete run avoids turning
+// Delphi RTTI records into isolated four-byte fragments.
+.decl analyzer_flow_in_ida_explicit_data_run(EA:address,Size:unsigned)
+.decl analyzer_function_in_ida_explicit_data_run(EA:address,Size:unsigned)
+.decl trusted_analyzer_ida_explicit_data_run(EA:address,Size:unsigned)
+
+analyzer_flow_in_ida_explicit_data_run(EA,Size):-
+    analyzer_ida_explicit_data_run(EA,Size),
+    analyzer_flow_target(Target),
+    EA <= Target,
+    Target < EA + Size.
+
+analyzer_function_in_ida_explicit_data_run(EA,Size):-
+    analyzer_ida_explicit_data_run(EA,Size),
+    analyzer_function_entry(Target),
+    EA <= Target,
+    Target < EA + Size.
+
+trusted_analyzer_ida_explicit_data_run(EA,Size):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_explicit_data_run(EA,Size),
+    Size >= 16,
+    analyzer_data_object_address(EA),
+    !analyzer_flow_in_ida_explicit_data_run(EA,Size),
+    !analyzer_function_in_ida_explicit_data_run(EA,Size),
+    loaded_section(Begin,End,Section),
+    code_section(Section),
+    Begin <= EA,
+    EA + Size <= End.
+
+data_block_candidate(EA,Size),
+known_block(EA,"data",Size,"analyzer-anchored IDA data run"):-
+    trusted_analyzer_ida_explicit_data_run(EA,Size).
+
 // IDA's `dd offset` and a PE base-relocation independently prove that these
 // four bytes are a pointer, even when their byte pattern decodes as x86 code.
 data_block_candidate(EA,4),
@@ -1534,6 +1571,13 @@ discarded_block(Block,"code",Size,"IDA data directive",0):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg,
     analyzer_ida_data_range(Data,DataSize),
+    Beg < Data + DataSize,
+    Data < End.
+
+discarded_block(Block,"code",Size,"analyzer-anchored IDA data run",0):-
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg,
+    trusted_analyzer_ida_explicit_data_run(Data,DataSize),
     Beg < Data + DataSize,
     Data < End.
 

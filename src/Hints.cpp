@@ -1048,6 +1048,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::sort(ExtendablePointerRecords.begin(), ExtendablePointerRecords.end());
 
     uint64_t IdaDataRunCount = 0;
+    uint64_t IdaExplicitDataRunCount = 0;
     uint64_t IdaConsensusDataRunCount = 0;
     uint64_t IdaExtendedPointerRecordCount = 0;
     for(size_t I = 0; I < IdaListingItems.size();)
@@ -1120,6 +1121,11 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                 if(End - Begin <= 4096)
                 {
                     ++IdaDataRunCount;
+                    addTuple(AnalyzerNamespace, "analyzer_ida_explicit_data_run",
+                             SourceLine,
+                             std::to_string(Begin) + "\t"
+                                 + std::to_string(End - Begin));
+                    ++IdaExplicitDataRunCount;
                     const auto Instruction =
                         std::lower_bound(AnalyzerInstructionVas.begin(),
                                          AnalyzerInstructionVas.end(), Begin);
@@ -1242,6 +1248,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded bounded IDA/Ghidra-disputed code islands: "
               << IdaBoundedCodeIslandCount << "\n";
     std::cerr << "Loaded IDA data runs: " << IdaDataRunCount << "\n";
+    std::cerr << "Loaded explicit IDA data runs: " << IdaExplicitDataRunCount << "\n";
     std::cerr << "Loaded IDA/Ghidra consensus data runs: " << IdaConsensusDataRunCount
               << "\n";
     std::cerr << "Loaded extended IDA pointer records: " << IdaExtendedPointerRecordCount

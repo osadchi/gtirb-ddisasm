@@ -1299,6 +1299,9 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto SymbolicExprs = convertSortedRelation<VectorByEA<SymbolicExpr>>("symbolic_expr", Program);
     auto SymbolMinusSymbol = convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
         "symbolic_expr_symbol_minus_symbol", Program);
+    auto AnalyzerImageBaseOffsets =
+        convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
+            "analyzer_image_base_offset_symbolic_expr", Program);
 
     auto DataStrings = convertSortedRelation<VectorByEA<StringDataObject>>("string", Program);
     auto SymbolSpecialTypes =
@@ -1413,6 +1416,35 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             {
                 std::cerr << "ByteInterval at address " << CurrentAddr << " not found" << std::endl;
                 exit(1);
+            }
+        }
+    }
+
+    // DataBlocks may contain several PE descriptor fields.  The normal loop
+    // above creates symbolic expressions at block starts, but a typed RVA can
+    // begin inside a larger descriptor block.  Materialize only the trusted
+    // analyzer ImageBaseOffset32 expressions that were not already emitted;
+    // do not split the descriptor merely to make the expression reachable.
+    for(const auto &SymExpr : AnalyzerImageBaseOffsets)
+    {
+        if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
+        {
+            gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+            if(auto Base = ByteInterval.getAddress())
+            {
+                uint64_t BlockOffset = SymExpr.EA - *Base;
+                if(ByteInterval.findSymbolicExpressionsAtOffset(BlockOffset).empty())
+                {
+                    gtirb::Symbol *Sym1 = findFirstSymbol(Module, SymExpr.Symbol1);
+                    gtirb::Symbol *Sym2 = findFirstSymbol(Module, SymExpr.Symbol2);
+                    gtirb::SymAttributeSet Attributes =
+                        buildSymbolicExpressionAttributes(SymExpr.EA, SymbolicExprAttributes);
+                    ByteInterval.addSymbolicExpression<gtirb::SymAddrAddr>(
+                        BlockOffset, static_cast<int64_t>(SymExpr.Scale), SymExpr.Offset, Sym2,
+                        Sym1, Attributes);
+                    gtirb::Offset ExpressionOffset(ByteInterval.getUUID(), BlockOffset);
+                    SymbolicSizes[ExpressionOffset] = SymExpr.Size;
+                }
             }
         }
     }

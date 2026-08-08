@@ -244,12 +244,20 @@ trusted_analyzer_image_base_offset(EA,Target,Size):-
 labeled_ea(Target):-
     trusted_analyzer_image_base_offset(_,Target,_).
 
-// PE32 suppresses heuristic non-relocation symbol differences globally.  This
-// rule bypasses that suppression only for the typed, same-section RVA facts.
-symbolic_expr_symbol_minus_symbol(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+// Preserve the trusted subset separately so the GTIRB builder can materialize
+// expressions that live inside a larger descriptor DataBlock.
+.decl analyzer_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output analyzer_image_base_offset_symbolic_expr
+
+analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
     trusted_analyzer_image_base_offset(EA,Target,Size),
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+// PE32 suppresses heuristic non-relocation symbol differences globally.  This
+// rule bypasses that suppression only for the typed .didata RVA facts.
+symbolic_expr_symbol_minus_symbol(EA,Size,ImageBaseSymbol,TargetSymbol,Scale,Offset):-
+    analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,Scale,Offset).
 
 inferred_special_symbol(Start,"__EntryPoint","GLOBAL","DEFAULT","FUNC","Beg"):-
     binary_format("PE"),

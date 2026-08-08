@@ -1443,6 +1443,20 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
             ParentType = Type;
             ParentSection = Section;
             HaveParent = true;
+            // PE delay-import names are WORD-aligned, variable-sized records.
+            // Their analyzer data units provide exact record starts, while the
+            // end of the final record may include section padding.  Export only
+            // starts here: the next start naturally terminates each preceding
+            // record without inventing a boundary after the final name.
+            if(Section == ".didata"
+               && (Type == "TerminatedCString"
+                   || Type.rfind("IMAGE_IMPORT_BY_NAME_", 0) == 0))
+            {
+                addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Size)
+                             + "\tdelay-import-name-start\t" + Section);
+                ++Count;
+            }
             // Different analyzer versions use either the concrete
             // TerminatedCString name or the generic `string` name for the
             // same object.  In both cases the start is strong evidence for

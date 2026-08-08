@@ -1498,6 +1498,12 @@ data_object_boundary(EA):-
 data_object_boundary(EA):-
     analyzer_data_block(EA,_,"structured-field",_).
 
+// PE delay-import IMAGE_IMPORT_BY_NAME records are WORD-aligned and the final
+// record can own the remaining section padding.  Analyzer evidence therefore
+// supplies record starts only; the following start terminates the prior block.
+data_object_boundary(EA):-
+    analyzer_data_block(EA,_,"delay-import-name-start",".didata").
+
 // Keep the loader-consumed PE TLS directory separate from adjacent CONST
 // data so its _tls_used symbol can be attached to a real DataBlock and emitted
 // as a COFF symbol for LINK.

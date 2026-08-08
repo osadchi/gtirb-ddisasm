@@ -1003,6 +1003,88 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 
+// An absolute address stored in writable PE32 data must be covered by a
+// HIGHLOW base relocation when the image has a relocation table.  Pointer
+// inference can otherwise mistake ordinary integer fields for addresses.
+// Keep code operands and attributed expressions intact; remove only plain
+// SymAddrConst expressions which live exclusively in final data blocks.
+void removeUnrelocatedWritableDataExpressions(gtirb::Module &Module)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
+    if(!Relocations)
+    {
+        return;
+    }
+    std::set<uint64_t> HighlowRelocations;
+    for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
+        *Relocations)
+    {
+        if(Type == "HIGHLOW")
+        {
+            HighlowRelocations.insert(RawAddress);
+        }
+    }
+    if(HighlowRelocations.empty())
+    {
+        return;
+    }
+
+    size_t Removed = 0;
+    for(gtirb::Section &Section : Module.sections())
+    {
+        if(!Section.isFlagSet(gtirb::SectionFlag::Writable))
+        {
+            continue;
+        }
+        for(gtirb::ByteInterval &ByteInterval : Section.byte_intervals())
+        {
+            if(!ByteInterval.getAddress())
+            {
+                continue;
+            }
+            std::vector<uint64_t> RemoveOffsets;
+            for(auto Expression : ByteInterval.symbolic_expressions())
+            {
+                const uint64_t Offset = Expression.getOffset();
+                const gtirb::Addr Address = *ByteInterval.getAddress() + Offset;
+                if(HighlowRelocations.count(static_cast<uint64_t>(Address)) != 0
+                   || Module.findDataBlocksOn(Address).empty()
+                   || !Module.findCodeBlocksOn(Address).empty())
+                {
+                    continue;
+                }
+                const auto *Value =
+                    std::get_if<gtirb::SymAddrConst>(&Expression.getSymbolicExpression());
+                if(Value && Value->Attributes.empty())
+                {
+                    RemoveOffsets.push_back(Offset);
+                }
+            }
+            for(uint64_t Offset : RemoveOffsets)
+            {
+                if(auto *Sizes =
+                       Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+                {
+                    Sizes->erase(gtirb::Offset(ByteInterval.getUUID(), Offset));
+                }
+                ByteInterval.removeSymbolicExpression(Offset);
+                ++Removed;
+            }
+        }
+    }
+    if(Removed != 0)
+    {
+        std::cerr << "INFO: Removed " << Removed
+                  << " unrelocated symbolic expressions from writable PE data\n";
+    }
+}
+
 // Restore PE32 loader-relocated pointers which were left raw after block
 // selection.  This post-pass is intentionally conservative: it never changes
 // blocks, never replaces an existing expression, and only uses an unambiguous
@@ -2202,6 +2284,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
+    removeUnrelocatedWritableDataExpressions(Module);
     recoverPeHighlowExpressions(Module);
     // These functions should not create additional symbols.
     buildCFG(Context, Module, Program);

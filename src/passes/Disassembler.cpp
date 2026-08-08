@@ -720,16 +720,184 @@ void buildCodeBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
 }
 
+std::optional<uint64_t> readModuleUnsigned(const gtirb::Module &Module, gtirb::Addr Address,
+                                           uint64_t Size)
+{
+    if(Size == 0 || Size > sizeof(uint64_t))
+    {
+        return std::nullopt;
+    }
+    auto Intervals = Module.findByteIntervalsOn(Address);
+    if(Intervals.empty())
+    {
+        return std::nullopt;
+    }
+    const gtirb::ByteInterval &Interval = *Intervals.begin();
+    if(!Interval.getAddress())
+    {
+        return std::nullopt;
+    }
+    const uint64_t Offset = Address - *Interval.getAddress();
+    if(Offset + Size > Interval.getInitializedSize())
+    {
+        return std::nullopt;
+    }
+    const uint8_t *Bytes = Interval.rawBytes<const uint8_t>() + Offset;
+    uint64_t Value = 0;
+    for(uint64_t I = 0; I < Size; ++I)
+    {
+        Value |= static_cast<uint64_t>(Bytes[I]) << (I * 8);
+    }
+    return Value;
+}
+
+bool moduleRangeIsPrintable(const gtirb::Module &Module, gtirb::Addr Address, uint64_t Size)
+{
+    for(uint64_t I = 0; I < Size; ++I)
+    {
+        const auto Byte = readModuleUnsigned(Module, Address + I, 1);
+        if(!Byte || *Byte < 0x20 || *Byte >= 0x7f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool moduleAddressIsMapped(const gtirb::Module &Module, uint64_t Address, uint64_t Size = 1)
+{
+    return readModuleUnsigned(Module, gtirb::Addr(Address), Size).has_value();
+}
+
+// Recover complete Delphi tkClass TypeInfo records.  The record is accepted
+// only when its class/parent pointers are mapped, its unit name is printable,
+// and every declared TPropInfo row has a mapped PPTypeInfo and a complete
+// printable ShortString name.  These constraints make the bounds intrinsic
+// to PE contents rather than project-specific symbols or addresses.
+std::vector<std::pair<uint64_t, uint64_t>>
+findDelphiClassPropertyRanges(const gtirb::Module &Module)
+{
+    std::set<std::pair<uint64_t, uint64_t>> Ranges;
+    if(Module.getFileFormat() != gtirb::FileFormat::PE || Module.getISA() != gtirb::ISA::IA32)
+    {
+        return {};
+    }
+
+    for(const gtirb::Section &Section : Module.sections())
+    {
+        for(const gtirb::ByteInterval &Interval : Section.byte_intervals())
+        {
+            if(!Interval.getAddress())
+            {
+                continue;
+            }
+            const uint64_t Begin = static_cast<uint64_t>(*Interval.getAddress());
+            const uint64_t Size = Interval.getInitializedSize();
+            const uint8_t *Bytes = Interval.rawBytes<const uint8_t>();
+            for(uint64_t Offset = 0; Offset + 32 < Size; ++Offset)
+            {
+                if(Bytes[Offset] != 7)
+                {
+                    continue;
+                }
+                const uint64_t Address = Begin + Offset;
+                const uint64_t NameSize = Bytes[Offset + 1];
+                if(NameSize < 1 || NameSize > 80 || Offset + 2 + NameSize + 12 >= Size
+                   || Bytes[Offset + 2] != 'T'
+                   || !moduleRangeIsPrintable(Module, gtirb::Addr(Address + 2), NameSize))
+                {
+                    continue;
+                }
+
+                const uint64_t TypeData = Address + 2 + NameSize;
+                const auto ClassType = readModuleUnsigned(Module, gtirb::Addr(TypeData), 4);
+                const auto ParentInfo = readModuleUnsigned(Module, gtirb::Addr(TypeData + 4), 4);
+                const auto TotalProperties =
+                    readModuleUnsigned(Module, gtirb::Addr(TypeData + 8), 2);
+                if(!ClassType || !ParentInfo || !TotalProperties
+                   || !moduleAddressIsMapped(Module, *ClassType, 4)
+                   || (*ParentInfo != 0 && !moduleAddressIsMapped(Module, *ParentInfo, 4))
+                   || *TotalProperties > 1024)
+                {
+                    continue;
+                }
+
+                const auto UnitSize = readModuleUnsigned(Module, gtirb::Addr(TypeData + 10), 1);
+                if(!UnitSize || *UnitSize > 255
+                   || (*UnitSize != 0
+                       && !moduleRangeIsPrintable(Module, gtirb::Addr(TypeData + 11), *UnitSize)))
+                {
+                    continue;
+                }
+                const uint64_t UnitEnd = TypeData + 11 + *UnitSize;
+                const auto LocalProperties = readModuleUnsigned(Module, gtirb::Addr(UnitEnd), 2);
+                if(!LocalProperties || *LocalProperties == 0
+                   || *LocalProperties > *TotalProperties || *LocalProperties > 512)
+                {
+                    continue;
+                }
+
+                uint64_t Cursor = UnitEnd + 2;
+                bool Valid = true;
+                for(uint64_t I = 0; I < *LocalProperties; ++I)
+                {
+                    const auto PropertyType =
+                        readModuleUnsigned(Module, gtirb::Addr(Cursor), 4);
+                    const auto PropertyNameSize =
+                        readModuleUnsigned(Module, gtirb::Addr(Cursor + 26), 1);
+                    if(!PropertyType || !PropertyNameSize || *PropertyNameSize == 0
+                       || !moduleAddressIsMapped(Module, *PropertyType)
+                       || !moduleRangeIsPrintable(Module, gtirb::Addr(Cursor + 27),
+                                                  *PropertyNameSize))
+                    {
+                        Valid = false;
+                        break;
+                    }
+                    Cursor += 27 + *PropertyNameSize;
+                }
+                if(Valid)
+                {
+                    Ranges.insert({Address, Cursor});
+                }
+            }
+        }
+    }
+    return {Ranges.begin(), Ranges.end()};
+}
+
 // Retype only final, already-sized CodeBlocks that are fully contained in a
-// structurally validated Delphi TPropInfo row.  This runs after code symbolic
-// information has been emitted so true HIGHLOW pointer expressions survive.
-// Accidental instruction expressions without a matching PE relocation are
-// removed before the block becomes data.
-void retypeDelphiPropertyBlocks(gtirb::Context &Context, gtirb::Module &Module,
+// structurally validated Delphi metadata record.  This runs after code
+// symbolic information has been emitted so true HIGHLOW pointer expressions
+// survive.  Accidental instruction expressions without a matching PE
+// relocation are removed before the block becomes data.
+void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                                souffle::SouffleProgram &Program)
 {
     auto RetypedBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_retyped_delphi_property_block", Program);
+    const auto ClassRanges = findDelphiClassPropertyRanges(Module);
+    size_t ClassBlockCount = 0;
+    for(const gtirb::CodeBlock &Block : Module.code_blocks())
+    {
+        if(!Block.getAddress() || Block.getSize() == 0)
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+        const uint64_t End = Begin + Block.getSize();
+        auto Range = std::upper_bound(
+            ClassRanges.begin(), ClassRanges.end(), Begin,
+            [](uint64_t Address, const auto &Item) { return Address < Item.first; });
+        if(Range != ClassRanges.begin())
+        {
+            --Range;
+            if(Range->first <= Begin && End <= Range->second
+               && RetypedBlocks.insert(*Block.getAddress()).second)
+            {
+                ++ClassBlockCount;
+            }
+        }
+    }
     if(RetypedBlocks.empty())
     {
         return;
@@ -795,7 +963,8 @@ void retypeDelphiPropertyBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
 
     std::cerr << "INFO: Retyped " << RetypedCount
-              << " structurally validated Delphi property blocks as data; removed "
+              << " structurally validated Delphi metadata blocks as data ("
+              << ClassBlockCount << " from complete tkClass records); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 
@@ -1811,7 +1980,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildDataBlocks(Context, Module, Program);
     buildAlignments(Module, Program);
     buildCodeSymbolicInformation(Module, Program);
-    retypeDelphiPropertyBlocks(Context, Module, Program);
+    retypeDelphiMetadataBlocks(Context, Module, Program);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus

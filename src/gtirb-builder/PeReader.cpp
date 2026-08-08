@@ -502,18 +502,17 @@ void PeReader::buildSymbols()
     // architecture-specific _tls_used symbol.  Without this symbol the
     // directory bytes are still printed, but LINK omits the TLS data-directory
     // entry and the loader never runs the callbacks or initializes _tls_index.
-    // Recover both linker-defined TLS symbols directly from the PE TLS
-    // directory instead of relying on debug symbols or analyzer hints.
-    if(Pe->has_tls() && !Pe->tls()->callbacks().empty())
+    // Recover the linker-defined TLS symbol directly from the PE TLS directory
+    // instead of relying on debug symbols or analyzer hints. Empty-callback
+    // IA32 directories still require it so the loader initializes the template.
+    if(Pe->has_tls() && (!Pe->tls()->callbacks().empty() || isa() == gtirb::ISA::IA32))
     {
         const LIEF::PE::TLS *Tls = Pe->tls();
-        const bool IsIa32 = isa() == gtirb::ISA::IA32;
         if(Tls->has_data_directory() && Tls->directory()->RVA() != 0)
         {
             uint64_t Address = Pe->optional_header().imagebase() + Tls->directory()->RVA();
             gtirb::Symbol *TlsUsed =
-                Module->addSymbol(*Context, gtirb::Addr(Address),
-                                  IsIa32 ? "__tls_used" : "_tls_used");
+                Module->addSymbol(*Context, gtirb::Addr(Address), "_tls_used");
             // MASM must emit PUBLIC for LINK to discover this linker contract
             // symbol.  The PE pprinter uses PeExportedSymbols as its PUBLIC
             // symbol set; without a .def file this does not export it from the

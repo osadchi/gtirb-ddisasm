@@ -47,6 +47,63 @@ pe_tls_directory_with_callbacks(Beg,Size):-
     data_uword(CallbackArray,PtSize,FirstCallback),
     FirstCallback != 0.
 
+// Older IA32 images can carry a valid, fully relocated TLS directory while
+// leaving the callback array empty.  The linker still needs the four absolute
+// pointer fields to remain symbolic; the callback test above is deliberately
+// retained for the existing CRT/x64 path, where unconditionally publishing
+// _tls_used would perturb otherwise stable images.
+.decl pe_ia32_relocated_tls_field(EA:address,Anchor:address,Target:address,Size:unsigned,Offset:number)
+
+pe_ia32_relocated_tls_field(EA,Target,Target,PtSize,0):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(PtSize),
+    PtSize = 4,
+    pe_data_directory("TLS_TABLE",Beg,DirectorySize),
+    DirectorySize >= 4 * PtSize + 8,
+    !pe_tls_directory_with_callbacks(Beg,DirectorySize),
+    EA = range(Beg,Beg + 4 * PtSize,PtSize),
+    relocation(EA,"HIGHLOW",_,_,_,_,_),
+    data_uword(EA,PtSize,Value),
+    Target = as(Value,address),
+    loaded_section(TargetBeg,TargetEnd,_),
+    Target >= TargetBeg,
+    Target < TargetEnd.
+
+// A TLS end pointer is allowed to denote the end of its zero-filled template.
+// Anchor that expression at a real block inside the BSS interval instead of
+// minting a symbol outside every block.  Keeping the first two pointer-sized
+// cells separate also preserves the template/tail split used by PE32 linkers.
+pe_ia32_relocated_tls_field(EA,Anchor,Target,PtSize,as(Target,number)-as(Anchor,number)):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(PtSize),
+    PtSize = 4,
+    pe_data_directory("TLS_TABLE",Beg,DirectorySize),
+    DirectorySize >= 4 * PtSize + 8,
+    !pe_tls_directory_with_callbacks(Beg,DirectorySize),
+    EA = range(Beg,Beg + 4 * PtSize,PtSize),
+    relocation(EA,"HIGHLOW",_,_,_,_,_),
+    data_uword(EA,PtSize,Value),
+    Target = as(Value,address),
+    data_uword(Beg,PtSize,TlsStartValue),
+    data_uword(Beg + PtSize,PtSize,TlsEndValue),
+    TlsStart = as(TlsStartValue,address),
+    TlsEnd = as(TlsEndValue,address),
+    Target = TlsEnd,
+    Anchor = TlsStart + 2 * PtSize,
+    Anchor < Target.
+
+labeled_ea(Anchor):-
+    pe_ia32_relocated_tls_field(_,Anchor,_,_,_).
+
+.decl pe_ia32_tls_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output pe_ia32_tls_symbolic_expr
+
+pe_ia32_tls_symbolic_expr(EA,Size,Symbol,Offset):-
+    pe_ia32_relocated_tls_field(EA,Anchor,_,Size,Offset),
+    best_symexpr_symbol(Anchor,Symbol,"Beg").
+
 // The first four fields of IMAGE_TLS_DIRECTORY are absolute VA pointers:
 // raw-data begin/end, TLS index, and callback array.  Their semantics are
 // defined by PE itself and must bypass heuristic data-object competition so

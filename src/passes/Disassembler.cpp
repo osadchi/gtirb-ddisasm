@@ -1304,6 +1304,8 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             "analyzer_image_base_offset_symbolic_expr", Program);
     auto AnalyzerDelayImportAbsolute = convertSortedRelation<VectorByEA<SymbolicExpr>>(
         "analyzer_delay_import_absolute_symbolic_expr", Program);
+    auto PeIa32TlsExpressions = convertSortedRelation<VectorByEA<SymbolicExpr>>(
+        "pe_ia32_tls_symbolic_expr", Program);
 
     auto DataStrings = convertSortedRelation<VectorByEA<StringDataObject>>("string", Program);
     auto SymbolSpecialTypes =
@@ -1454,6 +1456,30 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     // descriptor blocks.  Add their proven absolute expressions without
     // turning every expression address into a DataBlock boundary.
     for(const auto &SymExpr : AnalyzerDelayImportAbsolute)
+    {
+        if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
+        {
+            gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+            if(auto Base = ByteInterval.getAddress())
+            {
+                uint64_t BlockOffset = SymExpr.EA - *Base;
+                if(ByteInterval.findSymbolicExpressionsAtOffset(BlockOffset).empty())
+                {
+                    gtirb::Symbol *Symbol = findFirstSymbol(Module, SymExpr.Symbol);
+                    gtirb::SymAttributeSet Attributes =
+                        buildSymbolicExpressionAttributes(SymExpr.EA, SymbolicExprAttributes);
+                    ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
+                        BlockOffset, SymExpr.Addend, Symbol, Attributes);
+                    gtirb::Offset ExpressionOffset(ByteInterval.getUUID(), BlockOffset);
+                    SymbolicSizes[ExpressionOffset] = SymExpr.Size;
+                }
+            }
+        }
+    }
+    // A PE32 TLS descriptor without callbacks still contains relocation-backed
+    // absolute fields.  Add them inside the descriptor block so publishing
+    // _tls_used does not force four artificial DWORD DataBlocks.
+    for(const auto &SymExpr : PeIa32TlsExpressions)
     {
         if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
         {

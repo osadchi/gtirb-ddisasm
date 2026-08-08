@@ -1511,6 +1511,17 @@ data_object_boundary(Beg),
 data_object_boundary(Beg+Size):-
     pe_tls_directory_with_callbacks(Beg,Size).
 
+// IA32 TLS directories without callbacks are still linker metadata when the
+// PE relocation table proves their pointer fields.  Keep the pointer half and
+// the trailing scalar half as two blocks, while symbolic expressions are
+// materialized later without introducing per-field block boundaries.
+data_object_boundary(Beg),
+data_object_boundary(Beg+4*PtSize),
+data_object_boundary(Beg+Size):-
+    pe_data_directory("TLS_TABLE",Beg,Size),
+    arch.pointer_size(PtSize),
+    pe_ia32_relocated_tls_field(_,_,_,_,_).
+
 // Suppression changes only the interpretation, not the proven width of the
 // source object.  Preserve its boundaries even when a larger string or scalar
 // candidate spans the same bytes.

@@ -568,6 +568,7 @@ bool isNullReg(const std::string &reg)
 void expandSymbolForwarding(gtirb::Module &Module, souffle::SouffleProgram &Program)
 {
     auto *SymbolForwarding = Module.getAuxData<gtirb::schema::SymbolForwarding>();
+    std::map<std::string, gtirb::Symbol *> DestinationCache;
     for(auto &Output : *Program.getRelation("plt_block"))
     {
         gtirb::Addr Ea;
@@ -591,7 +592,16 @@ void expandSymbolForwarding(gtirb::Module &Module, souffle::SouffleProgram &Prog
         std::string Name;
         Output >> Ea >> Name;
         auto FoundSrc = Module.findSymbols(Ea);
-        gtirb::Symbol *Dest = findFirstSymbol(Module, Name, true);
+        auto [CacheIt, Inserted] = DestinationCache.emplace(Name, nullptr);
+        if(Inserted)
+        {
+            // GLOBAL/WEAK binding is an ELF concept.  Looking it up for every
+            // PE import reference is both meaningless and very expensive for
+            // symbol-heavy images.
+            const bool FindGlobal = Module.getFileFormat() != gtirb::FileFormat::PE;
+            CacheIt->second = findFirstSymbol(Module, Name, FindGlobal);
+        }
+        gtirb::Symbol *Dest = CacheIt->second;
         for(gtirb::Symbol &Src : FoundSrc)
         {
             (*SymbolForwarding)[Src.getUUID()] = Dest->getUUID();
@@ -720,54 +730,82 @@ void buildCodeBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
 }
 
-std::optional<uint64_t> readModuleUnsigned(const gtirb::Module &Module, gtirb::Addr Address,
-                                           uint64_t Size)
+class ModuleByteReader
 {
-    if(Size == 0 || Size > sizeof(uint64_t))
+  public:
+    explicit ModuleByteReader(const gtirb::Module &Module)
     {
-        return std::nullopt;
-    }
-    auto Intervals = Module.findByteIntervalsOn(Address);
-    if(Intervals.empty())
-    {
-        return std::nullopt;
-    }
-    const gtirb::ByteInterval &Interval = *Intervals.begin();
-    if(!Interval.getAddress())
-    {
-        return std::nullopt;
-    }
-    const uint64_t Offset = Address - *Interval.getAddress();
-    if(Offset + Size > Interval.getInitializedSize())
-    {
-        return std::nullopt;
-    }
-    const uint8_t *Bytes = Interval.rawBytes<const uint8_t>() + Offset;
-    uint64_t Value = 0;
-    for(uint64_t I = 0; I < Size; ++I)
-    {
-        Value |= static_cast<uint64_t>(Bytes[I]) << (I * 8);
-    }
-    return Value;
-}
-
-bool moduleRangeIsPrintable(const gtirb::Module &Module, gtirb::Addr Address, uint64_t Size)
-{
-    for(uint64_t I = 0; I < Size; ++I)
-    {
-        const auto Byte = readModuleUnsigned(Module, Address + I, 1);
-        if(!Byte || *Byte < 0x20 || *Byte >= 0x7f)
+        for(const gtirb::Section &Section : Module.sections())
         {
-            return false;
+            for(const gtirb::ByteInterval &Interval : Section.byte_intervals())
+            {
+                if(Interval.getAddress() && Interval.getInitializedSize() != 0)
+                {
+                    const uint64_t Begin = static_cast<uint64_t>(*Interval.getAddress());
+                    Intervals.push_back(
+                        {Begin, Begin + Interval.getInitializedSize(),
+                         Interval.rawBytes<const uint8_t>()});
+                }
+            }
         }
+        std::sort(Intervals.begin(), Intervals.end(),
+                  [](const View &Left, const View &Right) { return Left.Begin < Right.Begin; });
     }
-    return true;
-}
 
-bool moduleAddressIsMapped(const gtirb::Module &Module, uint64_t Address, uint64_t Size = 1)
-{
-    return readModuleUnsigned(Module, gtirb::Addr(Address), Size).has_value();
-}
+    std::optional<uint64_t> read(uint64_t Address, uint64_t Size) const
+    {
+        if(Size == 0 || Size > sizeof(uint64_t))
+        {
+            return std::nullopt;
+        }
+        auto It = std::upper_bound(
+            Intervals.begin(), Intervals.end(), Address,
+            [](uint64_t Value, const View &Interval) { return Value < Interval.Begin; });
+        if(It == Intervals.begin())
+        {
+            return std::nullopt;
+        }
+        --It;
+        if(Address < It->Begin || Address + Size > It->End)
+        {
+            return std::nullopt;
+        }
+        const uint8_t *Bytes = It->Bytes + (Address - It->Begin);
+        uint64_t Value = 0;
+        for(uint64_t I = 0; I < Size; ++I)
+        {
+            Value |= static_cast<uint64_t>(Bytes[I]) << (I * 8);
+        }
+        return Value;
+    }
+
+    bool printable(uint64_t Address, uint64_t Size) const
+    {
+        for(uint64_t I = 0; I < Size; ++I)
+        {
+            const auto Byte = read(Address + I, 1);
+            if(!Byte || *Byte < 0x20 || *Byte >= 0x7f)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool mapped(uint64_t Address, uint64_t Size = 1) const
+    {
+        return read(Address, Size).has_value();
+    }
+
+  private:
+    struct View
+    {
+        uint64_t Begin;
+        uint64_t End;
+        const uint8_t *Bytes;
+    };
+    std::vector<View> Intervals;
+};
 
 // Recover complete Delphi tkClass TypeInfo records.  The record is accepted
 // only when its class/parent pointers are mapped, its unit name is printable,
@@ -775,7 +813,7 @@ bool moduleAddressIsMapped(const gtirb::Module &Module, uint64_t Address, uint64
 // printable ShortString name.  These constraints make the bounds intrinsic
 // to PE contents rather than project-specific symbols or addresses.
 std::vector<std::pair<uint64_t, uint64_t>>
-findDelphiClassPropertyRanges(const gtirb::Module &Module)
+findDelphiClassPropertyRanges(const gtirb::Module &Module, const ModuleByteReader &Reader)
 {
     std::set<std::pair<uint64_t, uint64_t>> Ranges;
     if(Module.getFileFormat() != gtirb::FileFormat::PE || Module.getISA() != gtirb::ISA::IA32)
@@ -804,33 +842,32 @@ findDelphiClassPropertyRanges(const gtirb::Module &Module)
                 const uint64_t NameSize = Bytes[Offset + 1];
                 if(NameSize < 1 || NameSize > 80 || Offset + 2 + NameSize + 12 >= Size
                    || Bytes[Offset + 2] != 'T'
-                   || !moduleRangeIsPrintable(Module, gtirb::Addr(Address + 2), NameSize))
+                   || !Reader.printable(Address + 2, NameSize))
                 {
                     continue;
                 }
 
                 const uint64_t TypeData = Address + 2 + NameSize;
-                const auto ClassType = readModuleUnsigned(Module, gtirb::Addr(TypeData), 4);
-                const auto ParentInfo = readModuleUnsigned(Module, gtirb::Addr(TypeData + 4), 4);
-                const auto TotalProperties =
-                    readModuleUnsigned(Module, gtirb::Addr(TypeData + 8), 2);
+                const auto ClassType = Reader.read(TypeData, 4);
+                const auto ParentInfo = Reader.read(TypeData + 4, 4);
+                const auto TotalProperties = Reader.read(TypeData + 8, 2);
                 if(!ClassType || !ParentInfo || !TotalProperties
-                   || !moduleAddressIsMapped(Module, *ClassType, 4)
-                   || (*ParentInfo != 0 && !moduleAddressIsMapped(Module, *ParentInfo, 4))
+                   || !Reader.mapped(*ClassType, 4)
+                   || (*ParentInfo != 0 && !Reader.mapped(*ParentInfo, 4))
                    || *TotalProperties > 1024)
                 {
                     continue;
                 }
 
-                const auto UnitSize = readModuleUnsigned(Module, gtirb::Addr(TypeData + 10), 1);
+                const auto UnitSize = Reader.read(TypeData + 10, 1);
                 if(!UnitSize || *UnitSize > 255
                    || (*UnitSize != 0
-                       && !moduleRangeIsPrintable(Module, gtirb::Addr(TypeData + 11), *UnitSize)))
+                       && !Reader.printable(TypeData + 11, *UnitSize)))
                 {
                     continue;
                 }
                 const uint64_t UnitEnd = TypeData + 11 + *UnitSize;
-                const auto LocalProperties = readModuleUnsigned(Module, gtirb::Addr(UnitEnd), 2);
+                const auto LocalProperties = Reader.read(UnitEnd, 2);
                 if(!LocalProperties || *LocalProperties == 0
                    || *LocalProperties > *TotalProperties || *LocalProperties > 512)
                 {
@@ -841,14 +878,11 @@ findDelphiClassPropertyRanges(const gtirb::Module &Module)
                 bool Valid = true;
                 for(uint64_t I = 0; I < *LocalProperties; ++I)
                 {
-                    const auto PropertyType =
-                        readModuleUnsigned(Module, gtirb::Addr(Cursor), 4);
-                    const auto PropertyNameSize =
-                        readModuleUnsigned(Module, gtirb::Addr(Cursor + 26), 1);
+                    const auto PropertyType = Reader.read(Cursor, 4);
+                    const auto PropertyNameSize = Reader.read(Cursor + 26, 1);
                     if(!PropertyType || !PropertyNameSize || *PropertyNameSize == 0
-                       || !moduleAddressIsMapped(Module, *PropertyType)
-                       || !moduleRangeIsPrintable(Module, gtirb::Addr(Cursor + 27),
-                                                  *PropertyNameSize))
+                       || !Reader.mapped(*PropertyType)
+                       || !Reader.printable(Cursor + 27, *PropertyNameSize))
                     {
                         Valid = false;
                         break;
@@ -875,7 +909,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
 {
     auto RetypedBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_retyped_delphi_property_block", Program);
-    const auto ClassRanges = findDelphiClassPropertyRanges(Module);
+    const ModuleByteReader Reader(Module);
+    const auto ClassRanges = findDelphiClassPropertyRanges(Module, Reader);
     size_t ClassBlockCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
@@ -966,6 +1001,110 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << " structurally validated Delphi metadata blocks as data ("
               << ClassBlockCount << " from complete tkClass records); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
+}
+
+// Restore PE32 loader-relocated pointers which were left raw after block
+// selection.  This post-pass is intentionally conservative: it never changes
+// blocks, never replaces an existing expression, and only uses an exact local
+// label already present at the raw HIGHLOW target.  More permissive recovery
+// belongs in pointer inference; this layer only preserves relocation evidence
+// that can be represented without changing any other GTIRB structure.
+void recoverExactPeHighlowExpressions(gtirb::Module &Module)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    std::map<uint64_t, gtirb::Symbol *> ExactLocalLabels;
+    const std::regex LocalLabelPattern(R"(^\.L_([0-9a-fA-F]+)$)");
+    for(gtirb::Symbol &Symbol : Module.symbols())
+    {
+        std::smatch Match;
+        const std::string Name = Symbol.getName();
+        if(!std::regex_match(Name, Match, LocalLabelPattern) || !Symbol.getAddress())
+        {
+            continue;
+        }
+        const uint64_t NamedAddress = std::stoull(Match[1].str(), nullptr, 16);
+        if(static_cast<uint64_t>(*Symbol.getAddress()) == NamedAddress)
+        {
+            ExactLocalLabels.emplace(NamedAddress, &Symbol);
+        }
+    }
+
+    const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
+    if(!Relocations)
+    {
+        return;
+    }
+
+    const ModuleByteReader Reader(Module);
+    std::set<uint64_t> ExistingExpressionAddresses;
+    for(const gtirb::ByteInterval &ByteInterval : Module.byte_intervals())
+    {
+        if(!ByteInterval.getAddress())
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*ByteInterval.getAddress());
+        for(auto Expression : ByteInterval.symbolic_expressions())
+        {
+            ExistingExpressionAddresses.insert(Begin + Expression.getOffset());
+        }
+    }
+
+    size_t Recovered = 0;
+    for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
+        *Relocations)
+    {
+        if(Type != "HIGHLOW")
+        {
+            continue;
+        }
+        if(ExistingExpressionAddresses.count(RawAddress) != 0)
+        {
+            continue;
+        }
+        const gtirb::Addr Address(RawAddress);
+        const auto Target = Reader.read(RawAddress, 4);
+        if(!Target)
+        {
+            continue;
+        }
+        auto TargetLabel = ExactLocalLabels.find(*Target);
+        if(TargetLabel == ExactLocalLabels.end())
+        {
+            continue;
+        }
+
+        auto Intervals = Module.findByteIntervalsOn(Address);
+        if(Intervals.empty())
+        {
+            continue;
+        }
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || Address + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
+        {
+            continue;
+        }
+        const uint64_t Offset = static_cast<uint64_t>(Address - *ByteInterval.getAddress());
+        ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
+            Offset, 0, TargetLabel->second, gtirb::SymAttributeSet{});
+        if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+        {
+            (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
+        }
+        ExistingExpressionAddresses.insert(RawAddress);
+        ++Recovered;
+    }
+    if(Recovered != 0)
+    {
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " exact PE HIGHLOW symbolic expressions\n";
+    }
 }
 
 // Create DataObjects for labeled objects in the BSS sections, without adding
@@ -1993,6 +2132,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
+    recoverExactPeHighlowExpressions(Module);
     // These functions should not create additional symbols.
     buildCFG(Context, Module, Program);
     buildPadding(Module, Program);

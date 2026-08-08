@@ -1005,11 +1005,10 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
 
 // Restore PE32 loader-relocated pointers which were left raw after block
 // selection.  This post-pass is intentionally conservative: it never changes
-// blocks, never replaces an existing expression, and only uses an exact local
-// label already present at the raw HIGHLOW target.  More permissive recovery
-// belongs in pointer inference; this layer only preserves relocation evidence
-// that can be represented without changing any other GTIRB structure.
-void recoverExactPeHighlowExpressions(gtirb::Module &Module)
+// blocks, never replaces an existing expression, and only uses an unambiguous
+// address-named local label whose referent contains the raw HIGHLOW target.
+// Interior targets are represented as label+offset without splitting blocks.
+void recoverPeHighlowExpressions(gtirb::Module &Module)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
        || Module.getISA() != gtirb::ISA::IA32)
@@ -1017,7 +1016,13 @@ void recoverExactPeHighlowExpressions(gtirb::Module &Module)
         return;
     }
 
-    std::map<uint64_t, gtirb::Symbol *> ExactLocalLabels;
+    struct LocalLabelRange
+    {
+        uint64_t Begin;
+        uint64_t End;
+        gtirb::Symbol *Label;
+    };
+    std::vector<LocalLabelRange> LocalLabelRanges;
     const std::regex LocalLabelPattern(R"(^\.L_([0-9a-fA-F]+)$)");
     for(gtirb::Symbol &Symbol : Module.symbols())
     {
@@ -1028,11 +1033,30 @@ void recoverExactPeHighlowExpressions(gtirb::Module &Module)
             continue;
         }
         const uint64_t NamedAddress = std::stoull(Match[1].str(), nullptr, 16);
-        if(static_cast<uint64_t>(*Symbol.getAddress()) == NamedAddress)
+        if(static_cast<uint64_t>(*Symbol.getAddress()) != NamedAddress)
         {
-            ExactLocalLabels.emplace(NamedAddress, &Symbol);
+            continue;
         }
+        uint64_t ReferentSize = 0;
+        if(const gtirb::CodeBlock *Block = Symbol.getReferent<gtirb::CodeBlock>())
+        {
+            ReferentSize = Block->getSize();
+        }
+        else if(const gtirb::DataBlock *Data = Symbol.getReferent<gtirb::DataBlock>())
+        {
+            ReferentSize = Data->getSize();
+        }
+        if(ReferentSize == 0)
+        {
+            continue;
+        }
+        LocalLabelRanges.push_back(
+            LocalLabelRange{NamedAddress, NamedAddress + ReferentSize, &Symbol});
     }
+    std::sort(LocalLabelRanges.begin(), LocalLabelRanges.end(),
+              [](const LocalLabelRange &Left, const LocalLabelRange &Right) {
+                  return std::tie(Left.Begin, Left.End) < std::tie(Right.Begin, Right.End);
+              });
 
     const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
     if(!Relocations)
@@ -1055,7 +1079,13 @@ void recoverExactPeHighlowExpressions(gtirb::Module &Module)
         }
     }
 
-    size_t Recovered = 0;
+    struct PendingExpression
+    {
+        uint64_t Address;
+        uint64_t Target;
+    };
+    std::vector<PendingExpression> PendingExpressions;
+    std::set<uint64_t> PendingTargets;
     for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
         *Relocations)
     {
@@ -1067,17 +1097,56 @@ void recoverExactPeHighlowExpressions(gtirb::Module &Module)
         {
             continue;
         }
-        const gtirb::Addr Address(RawAddress);
         const auto Target = Reader.read(RawAddress, 4);
         if(!Target)
         {
             continue;
         }
-        auto TargetLabel = ExactLocalLabels.find(*Target);
-        if(TargetLabel == ExactLocalLabels.end())
+        PendingExpressions.push_back(PendingExpression{RawAddress, *Target});
+        PendingTargets.insert(*Target);
+    }
+
+    // Resolve all targets with a sweep over the address-sorted label ranges.
+    // GTIRB may contain overlapping candidate blocks, so selecting only the
+    // nearest preceding label is insufficient.  Ambiguous overlaps are left
+    // raw; exactly one active range is required.
+    std::multimap<uint64_t, const LocalLabelRange *> ActiveRanges;
+    std::map<uint64_t, const LocalLabelRange *> TargetLabels;
+    size_t NextRange = 0;
+    for(uint64_t Target : PendingTargets)
+    {
+        while(NextRange < LocalLabelRanges.size()
+              && LocalLabelRanges[NextRange].Begin <= Target)
+        {
+            ActiveRanges.emplace(LocalLabelRanges[NextRange].End,
+                                 &LocalLabelRanges[NextRange]);
+            ++NextRange;
+        }
+        while(!ActiveRanges.empty() && ActiveRanges.begin()->first <= Target)
+        {
+            ActiveRanges.erase(ActiveRanges.begin());
+        }
+        if(ActiveRanges.size() == 1)
+        {
+            TargetLabels.emplace(Target, ActiveRanges.begin()->second);
+        }
+    }
+
+    size_t Recovered = 0;
+    for(const PendingExpression &Pending : PendingExpressions)
+    {
+        if(ExistingExpressionAddresses.count(Pending.Address) != 0)
         {
             continue;
         }
+        auto TargetLabel = TargetLabels.find(Pending.Target);
+        if(TargetLabel == TargetLabels.end())
+        {
+            continue;
+        }
+        const LocalLabelRange &LabelRange = *TargetLabel->second;
+        const uint64_t TargetOffset = Pending.Target - LabelRange.Begin;
+        const gtirb::Addr Address(Pending.Address);
 
         auto Intervals = Module.findByteIntervalsOn(Address);
         if(Intervals.empty())
@@ -1092,18 +1161,19 @@ void recoverExactPeHighlowExpressions(gtirb::Module &Module)
         }
         const uint64_t Offset = static_cast<uint64_t>(Address - *ByteInterval.getAddress());
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
-            Offset, 0, TargetLabel->second, gtirb::SymAttributeSet{});
+            Offset, static_cast<int64_t>(TargetOffset), LabelRange.Label,
+            gtirb::SymAttributeSet{});
         if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
         {
             (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
         }
-        ExistingExpressionAddresses.insert(RawAddress);
+        ExistingExpressionAddresses.insert(Pending.Address);
         ++Recovered;
     }
     if(Recovered != 0)
     {
         std::cerr << "INFO: Recovered " << Recovered
-                  << " exact PE HIGHLOW symbolic expressions\n";
+                  << " PE HIGHLOW symbolic expressions from local label ranges\n";
     }
 }
 
@@ -2132,7 +2202,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
-    recoverExactPeHighlowExpressions(Module);
+    recoverPeHighlowExpressions(Module);
     // These functions should not create additional symbols.
     buildCFG(Context, Module, Program);
     buildPadding(Module, Program);

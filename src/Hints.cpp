@@ -139,6 +139,24 @@ bool parseUnsigned(const std::string &Text, uint64_t &Out)
     }
 }
 
+bool parseHexUnsigned(const std::string &Text, uint64_t &Out)
+{
+    if(Text.empty())
+    {
+        return false;
+    }
+    try
+    {
+        size_t Pos = 0;
+        Out = std::stoull(Text, &Pos, 16);
+        return Pos == Text.size();
+    }
+    catch(const std::exception &)
+    {
+        return false;
+    }
+}
+
 std::string trimWhitespace(std::string Text)
 {
     auto NotSpace = [](unsigned char C) { return !std::isspace(C); };
@@ -1414,6 +1432,7 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t StringCount = 0;
+    uint64_t ImageBaseOffsetCount = 0;
     std::string ParentType;
     std::string ParentSection;
     bool HaveParent = false;
@@ -1426,7 +1445,8 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
         }
         auto Row = splitTab(Line);
         std::string VaText, SizeText, Section, Type, ComponentPath, DepthText, IsComponent;
-        uint64_t Va = 0, Size = 0, Depth = 0;
+        std::string ValueText;
+        uint64_t Va = 0, Size = 0, Depth = 0, Value = 0;
         if(!getField(Header, Row, "va", VaText) || !getField(Header, Row, "size", SizeText)
            || !getField(Header, Row, "section", Section)
            || !getField(Header, Row, "data_type", Type)
@@ -1437,6 +1457,14 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
            || !parseUnsigned(DepthText, Depth) || Size == 0)
         {
             continue;
+        }
+        if(Type == "ImageBaseOffset32" && Size == 4
+           && getField(Header, Row, "value", ValueText) && parseHexUnsigned(ValueText, Value))
+        {
+            addTuple(AnalyzerNamespace, "analyzer_image_base_offset", LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(Value) + "\t"
+                         + std::to_string(Size));
+            ++ImageBaseOffsetCount;
         }
         if(Depth == 0 && IsComponent == "False")
         {
@@ -1506,6 +1534,7 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer structured field blocks: " << Count << "\n";
     std::cerr << "Loaded analyzer terminated string ranges: " << StringCount << "\n";
+    std::cerr << "Loaded analyzer image-base offsets: " << ImageBaseOffsetCount << "\n";
 }
 
 void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)

@@ -225,6 +225,32 @@ inferred_special_symbol(ImageBase,ImageBaseSymbol,"LOCAL","DEFAULT","NONE","Beg"
     pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase).
 
+// Ghidra's ImageBaseOffset32 type is exact evidence for an RVA.  Delay-import
+// descriptors and name tables keep these RVAs in .didata with their targets.
+// Restricting both ends to that standard PE section avoids reinterpreting
+// ImageBaseOffset32 metadata in CONST and the adjacent bound/unload IAT arrays,
+// whose entries are absolute addresses.
+.decl trusted_analyzer_image_base_offset(EA:address,Target:address,Size:unsigned)
+
+trusted_analyzer_image_base_offset(EA,Target,Size):-
+    binary_format("PE"),
+    analyzer_image_base_offset(EA,Target,Size),
+    loaded_section(Beg,End,".didata"),
+    Beg <= EA,
+    EA + Size <= End,
+    Beg <= Target,
+    Target < End.
+
+labeled_ea(Target):-
+    trusted_analyzer_image_base_offset(_,Target,_).
+
+// PE32 suppresses heuristic non-relocation symbol differences globally.  This
+// rule bypasses that suppression only for the typed, same-section RVA facts.
+symbolic_expr_symbol_minus_symbol(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+    trusted_analyzer_image_base_offset(EA,Target,Size),
+    pe_image_base_symbol(ImageBaseSymbol),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
 inferred_special_symbol(Start,"__EntryPoint","GLOBAL","DEFAULT","FUNC","Beg"):-
     binary_format("PE"),
     entry_point(Start).

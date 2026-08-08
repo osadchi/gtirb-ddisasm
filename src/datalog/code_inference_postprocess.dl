@@ -38,6 +38,67 @@
 .decl block_information(Block:address,Size:unsigned,StartAddress:address,EndAddress:address)
 .output block_information
 
+// Delphi serializes each published property as a TPropInfo row:
+//
+//   PPTypeInfo, GetProc, SetProc, StoredProc, Index, Default,
+//   NameIndex, ShortString Name
+//
+// The three accessors are either 0/1, in-image addresses, or Delphi's
+// 0xffxxxxxx field-offset encoding.  Validate the PPTypeInfo indirection and
+// the complete printable ShortString before treating a row as metadata.  This
+// identifies the record from PE contents alone; no class/property names or
+// project addresses participate.
+.decl delphi_property_info_candidate(EA:address,NameSize:unsigned)
+.decl delphi_property_printable_prefix(EA:address,NameSize:unsigned,Count:unsigned)
+.decl delphi_property_info_range(EA:address,Size:unsigned)
+.decl analyzer_retyped_delphi_property_block(Block:address)
+.output analyzer_retyped_delphi_property_block
+
+delphi_property_info_candidate(EA,NameSize):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    address_in_data(EA,PropType),
+    address_in_data(PropType,TypeInfo),
+    data_byte(TypeInfo,Kind),
+    Kind <= 32,
+    data_uword(EA+4,4,GetProc),
+    data_uword(EA+8,4,SetProc),
+    data_uword(EA+12,4,StoredProc),
+    (
+        GetProc = 0;
+        GetProc = 1;
+        data_byte(as(GetProc,address),_);
+        (GetProc band 0xff000000) = 0xff000000
+    ),
+    (
+        SetProc = 0;
+        SetProc = 1;
+        data_byte(as(SetProc,address),_);
+        (SetProc band 0xff000000) = 0xff000000
+    ),
+    (
+        StoredProc = 0;
+        StoredProc = 1;
+        data_byte(as(StoredProc,address),_);
+        (StoredProc band 0xff000000) = 0xff000000
+    ),
+    data_byte(EA+26,NameSize),
+    1 <= NameSize,
+    NameSize <= 80.
+
+delphi_property_printable_prefix(EA,NameSize,0):-
+    delphi_property_info_candidate(EA,NameSize).
+
+delphi_property_printable_prefix(EA,NameSize,Count+1):-
+    delphi_property_printable_prefix(EA,NameSize,Count),
+    Count < NameSize,
+    data_byte(EA+27+Count,Byte),
+    0x20 <= Byte,
+    Byte < 0x7f.
+
+delphi_property_info_range(EA,27+NameSize):-
+    delphi_property_printable_prefix(EA,NameSize,NameSize).
+
 // Last instruction of refined block:
 //   In existence of branch with a delay-slot, the delay-slot is the last
 //   instruction.
@@ -153,6 +214,12 @@ block_information(Block,BlockSize,FirstEA,FirstEA+BlockSize):-
     arch.instruction_at(FirstEA,Block),
     instruction(LastInst,InsnSize,_,_,_,_,_,_,_,_),
     BlockSize = LastInst + InsnSize - Block.
+
+analyzer_retyped_delphi_property_block(Block):-
+    block_information(Block,BlockSize,_,_),
+    delphi_property_info_range(Data,DataSize),
+    Data <= Block,
+    Block + BlockSize <= Data + DataSize.
 
 /**
 Blocks are either contiguous or separated by data segments

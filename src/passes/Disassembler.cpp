@@ -720,6 +720,85 @@ void buildCodeBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
 }
 
+// Retype only final, already-sized CodeBlocks that are fully contained in a
+// structurally validated Delphi TPropInfo row.  This runs after code symbolic
+// information has been emitted so true HIGHLOW pointer expressions survive.
+// Accidental instruction expressions without a matching PE relocation are
+// removed before the block becomes data.
+void retypeDelphiPropertyBlocks(gtirb::Context &Context, gtirb::Module &Module,
+                               souffle::SouffleProgram &Program)
+{
+    auto RetypedBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
+        "analyzer_retyped_delphi_property_block", Program);
+    if(RetypedBlocks.empty())
+    {
+        return;
+    }
+
+    std::set<gtirb::Addr> HighlowRelocations;
+    for(auto &Tuple : *Program.getRelation("relocation"))
+    {
+        gtirb::Addr EA;
+        std::string Type, Name, Section, RelType;
+        int64_t Addend;
+        uint64_t SymbolIndex;
+        Tuple >> EA >> Type >> Name >> Addend >> SymbolIndex >> Section >> RelType;
+        if(Type == "HIGHLOW")
+        {
+            HighlowRelocations.insert(EA);
+        }
+    }
+
+    size_t RetypedCount = 0;
+    size_t RemovedExpressionCount = 0;
+    for(gtirb::Addr Address : RetypedBlocks)
+    {
+        auto CodeBlocks = Module.findCodeBlocksAt(Address);
+        if(CodeBlocks.empty())
+        {
+            continue;
+        }
+
+        gtirb::CodeBlock *CodeBlock = &*CodeBlocks.begin();
+        gtirb::ByteInterval *ByteInterval = CodeBlock->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress())
+        {
+            continue;
+        }
+
+        const uint64_t Size = CodeBlock->getSize();
+        const uint64_t BlockOffset = CodeBlock->getOffset();
+        std::vector<uint64_t> RemoveExpressions;
+        for(auto Expression : ByteInterval->symbolic_expressions())
+        {
+            const uint64_t Offset = Expression.getOffset();
+            const gtirb::Addr ExpressionAddress = *ByteInterval->getAddress() + Offset;
+            if(Address <= ExpressionAddress && ExpressionAddress < Address + Size
+               && !HighlowRelocations.count(ExpressionAddress))
+            {
+                RemoveExpressions.push_back(Offset);
+            }
+        }
+        for(uint64_t Offset : RemoveExpressions)
+        {
+            if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+            {
+                Sizes->erase(gtirb::Offset(ByteInterval->getUUID(), Offset));
+            }
+            ByteInterval->removeSymbolicExpression(Offset);
+            ++RemovedExpressionCount;
+        }
+
+        ByteInterval->removeBlock(CodeBlock);
+        ByteInterval->addBlock<gtirb::DataBlock>(Context, BlockOffset, Size);
+        ++RetypedCount;
+    }
+
+    std::cerr << "INFO: Retyped " << RetypedCount
+              << " structurally validated Delphi property blocks as data; removed "
+              << RemovedExpressionCount << " non-relocation expressions\n";
+}
+
 // Create DataObjects for labeled objects in the BSS sections, without adding
 // data to the ImageByteMap.
 
@@ -1154,9 +1233,14 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         std::string Conditional, Indirect, Type;
         Output >> SrcAddr >> DestAddr >> Conditional >> Indirect >> Type;
 
-        // ddisasm guarantees that these blocks exist
-        const gtirb::CodeBlock *Src = &*Module.findCodeBlocksOn(SrcAddr).begin();
-        const gtirb::CodeBlock *Dest = &*Module.findCodeBlocksOn(DestAddr).begin();
+        auto SrcBlocks = Module.findCodeBlocksOn(SrcAddr);
+        auto DestBlocks = Module.findCodeBlocksOn(DestAddr);
+        if(SrcBlocks.empty() || DestBlocks.empty())
+        {
+            continue;
+        }
+        const gtirb::CodeBlock *Src = &*SrcBlocks.begin();
+        const gtirb::CodeBlock *Dest = &*DestBlocks.begin();
 
         auto IsConditional = Conditional == "true" ? gtirb::ConditionalEdge::OnTrue
                                                    : gtirb::ConditionalEdge::OnFalse;
@@ -1173,7 +1257,12 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         gtirb::Addr SrcAddr;
         std::string Conditional, Type;
         Output >> SrcAddr >> Conditional >> Type;
-        const gtirb::CodeBlock *Src = &*Module.findCodeBlocksOn(SrcAddr).begin();
+        auto SrcBlocks = Module.findCodeBlocksOn(SrcAddr);
+        if(SrcBlocks.empty())
+        {
+            continue;
+        }
+        const gtirb::CodeBlock *Src = &*SrcBlocks.begin();
         auto isConditional = Conditional == "true" ? gtirb::ConditionalEdge::OnTrue
                                                    : gtirb::ConditionalEdge::OnFalse;
         gtirb::EdgeType EdgeType = getEdgeType(Type);
@@ -1188,7 +1277,12 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         std::string Conditional, Indirect, Type;
         T >> EA >> Name >> Conditional >> Indirect >> Type;
 
-        const gtirb::CodeBlock *CodeBlock = &*Module.findCodeBlocksOn(EA).begin();
+        auto CodeBlocks = Module.findCodeBlocksOn(EA);
+        if(CodeBlocks.empty())
+        {
+            continue;
+        }
+        const gtirb::CodeBlock *CodeBlock = &*CodeBlocks.begin();
         auto It = Module.findSymbols(Name);
         if(It.empty())
         {
@@ -1717,6 +1811,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildDataBlocks(Context, Module, Program);
     buildAlignments(Module, Program);
     buildCodeSymbolicInformation(Module, Program);
+    retypeDelphiPropertyBlocks(Context, Module, Program);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus

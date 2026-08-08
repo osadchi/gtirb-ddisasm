@@ -1433,6 +1433,7 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
     uint64_t Count = 0;
     uint64_t StringCount = 0;
     uint64_t ImageBaseOffsetCount = 0;
+    uint64_t DelayImportPointerCount = 0;
     std::string ParentType;
     std::string ParentSection;
     bool HaveParent = false;
@@ -1465,6 +1466,14 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
                      std::to_string(Va) + "\t" + std::to_string(Value) + "\t"
                          + std::to_string(Size));
             ++ImageBaseOffsetCount;
+        }
+        if(Type == "pointer32" && Size == 4 && Section == ".didata" && Depth == 0
+           && IsComponent == "False" && getField(Header, Row, "value", ValueText)
+           && parseHexUnsigned(ValueText, Value))
+        {
+            addTuple(AnalyzerNamespace, "analyzer_delay_import_pointer", LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(Value));
+            ++DelayImportPointerCount;
         }
         if(Depth == 0 && IsComponent == "False")
         {
@@ -1535,6 +1544,7 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
     std::cerr << "Loaded analyzer structured field blocks: " << Count << "\n";
     std::cerr << "Loaded analyzer terminated string ranges: " << StringCount << "\n";
     std::cerr << "Loaded analyzer image-base offsets: " << ImageBaseOffsetCount << "\n";
+    std::cerr << "Loaded analyzer delay-import pointers: " << DelayImportPointerCount << "\n";
 }
 
 void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)

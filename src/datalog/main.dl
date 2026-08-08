@@ -249,6 +249,9 @@ binary_isa(ArchName):-
 .decl analyzer_image_base_offset(EA:address,Value:address,Size:unsigned)
 .input analyzer_image_base_offset
 
+.decl analyzer_delay_import_pointer(EA:address,Value:address)
+.input analyzer_delay_import_pointer
+
 .decl analyzer_flow_target(EA:address)
 .input analyzer_flow_target
 

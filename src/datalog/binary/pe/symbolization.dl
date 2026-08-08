@@ -259,6 +259,52 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
 symbolic_expr_symbol_minus_symbol(EA,Size,ImageBaseSymbol,TargetSymbol,Scale,Offset):-
     analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,Scale,Offset).
 
+// The PE delay-load IAT and unload IAT contain paired absolute entries.  Ghidra
+// types the first array as pointer32 and its shadow as ImageBaseOffset32, whose
+// resolved value differs by ImageBase even though both stored DWORDs are equal.
+// Require both structural views of the same raw target before symbolizing.
+.decl trusted_delay_import_absolute_pair(PointerEA:address,ShadowEA:address,Target:address)
+
+trusted_delay_import_absolute_pair(PointerEA,ShadowEA,Target):-
+    binary_format("PE"),
+    base_address(ImageBase),
+    analyzer_delay_import_pointer(PointerEA,Target),
+    analyzer_image_base_offset(ShadowEA,ResolvedTarget,4),
+    ResolvedTarget = Target + ImageBase,
+    loaded_section(Beg,End,".didata"),
+    Beg <= PointerEA,
+    PointerEA + 4 <= End,
+    Beg <= ShadowEA,
+    ShadowEA + 4 <= End,
+    possible_ea(Target).
+
+labeled_ea(Target):-
+    trusted_delay_import_absolute_pair(_,_,Target).
+
+// A paired delay-import entry is also independent evidence for a code-block
+// boundary when the analyzer decoded a block at the exact target.  Without
+// this split, a preceding two-byte thunk and the 13-byte target thunk are
+// merged, leaving the inferred target symbol as an absolute value.
+block_needs_splitting_at(Target):-
+    trusted_delay_import_absolute_pair(_,_,Target),
+    analyzer_code_block(Target,_),
+    code_in_block(Target,Block),
+    Target != Block.
+
+// Keep these expressions out of symbolic_expr: that relation is also a data
+// boundary and would split the surrounding delay descriptor into DWORDs.
+// The GTIRB builder materializes this trusted output inside existing blocks.
+.decl analyzer_delay_import_absolute_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output analyzer_delay_import_absolute_symbolic_expr
+
+analyzer_delay_import_absolute_symbolic_expr(PointerEA,4,TargetSymbol,0):-
+    trusted_delay_import_absolute_pair(PointerEA,_,Target),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+analyzer_delay_import_absolute_symbolic_expr(ShadowEA,4,TargetSymbol,0):-
+    trusted_delay_import_absolute_pair(_,ShadowEA,Target),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
 inferred_special_symbol(Start,"__EntryPoint","GLOBAL","DEFAULT","FUNC","Beg"):-
     binary_format("PE"),
     entry_point(Start).

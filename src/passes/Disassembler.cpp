@@ -1302,6 +1302,8 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto AnalyzerImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_image_base_offset_symbolic_expr", Program);
+    auto AnalyzerDelayImportAbsolute = convertSortedRelation<VectorByEA<SymbolicExpr>>(
+        "analyzer_delay_import_absolute_symbolic_expr", Program);
 
     auto DataStrings = convertSortedRelation<VectorByEA<StringDataObject>>("string", Program);
     auto SymbolSpecialTypes =
@@ -1442,6 +1444,30 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                     ByteInterval.addSymbolicExpression<gtirb::SymAddrAddr>(
                         BlockOffset, static_cast<int64_t>(SymExpr.Scale), SymExpr.Offset, Sym2,
                         Sym1, Attributes);
+                    gtirb::Offset ExpressionOffset(ByteInterval.getUUID(), BlockOffset);
+                    SymbolicSizes[ExpressionOffset] = SymExpr.Size;
+                }
+            }
+        }
+    }
+    // Delay-load IAT and unload-IAT pairs can likewise live inside larger
+    // descriptor blocks.  Add their proven absolute expressions without
+    // turning every expression address into a DataBlock boundary.
+    for(const auto &SymExpr : AnalyzerDelayImportAbsolute)
+    {
+        if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
+        {
+            gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+            if(auto Base = ByteInterval.getAddress())
+            {
+                uint64_t BlockOffset = SymExpr.EA - *Base;
+                if(ByteInterval.findSymbolicExpressionsAtOffset(BlockOffset).empty())
+                {
+                    gtirb::Symbol *Symbol = findFirstSymbol(Module, SymExpr.Symbol);
+                    gtirb::SymAttributeSet Attributes =
+                        buildSymbolicExpressionAttributes(SymExpr.EA, SymbolicExprAttributes);
+                    ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
+                        BlockOffset, SymExpr.Addend, Symbol, Attributes);
                     gtirb::Offset ExpressionOffset(ByteInterval.getUUID(), BlockOffset);
                     SymbolicSizes[ExpressionOffset] = SymExpr.Size;
                 }

@@ -287,9 +287,7 @@ labeled_ea(Target):-
 // merged, leaving the inferred target symbol as an absolute value.
 block_needs_splitting_at(Target):-
     trusted_delay_import_absolute_pair(_,_,Target),
-    analyzer_code_block(Target,_),
-    code_in_block(Target,Block),
-    Target != Block.
+    analyzer_code_block(Target,_).
 
 // Keep these expressions out of symbolic_expr: that relation is also a data
 // boundary and would split the surrounding delay descriptor into DWORDs.

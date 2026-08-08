@@ -254,11 +254,6 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Target,TargetSymbol,"Beg").
 
-// PE32 suppresses heuristic non-relocation symbol differences globally.  This
-// rule bypasses that suppression only for the typed .didata RVA facts.
-symbolic_expr_symbol_minus_symbol(EA,Size,ImageBaseSymbol,TargetSymbol,Scale,Offset):-
-    analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,Scale,Offset).
-
 // The PE delay-load IAT and unload IAT contain paired absolute entries.  Ghidra
 // types the first array as pointer32 and its shadow as ImageBaseOffset32, whose
 // resolved value differs by ImageBase even though both stored DWORDs are equal.

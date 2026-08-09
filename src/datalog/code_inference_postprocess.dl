@@ -225,12 +225,14 @@ analyzer_retyped_delphi_property_block(Block):-
     Block + BlockSize <= Data + DataSize.
 
 // Recover only analyzer-confirmed procedure entries that did not survive the
-// final code-block selection.  Restricting this relation to missing refined
-// blocks keeps the materialization pass small even for large Delphi images.
+// final code-block selection.  Ghidra supplies the exact span and IDA must
+// decode its first instruction inside a procedure; pointer-record overlaps
+// remain data.  Restricting the relation to missing refined blocks keeps the
+// materialization pass small even for large Delphi images.
 analyzer_missing_reached_function_span(Block,Size):-
     analyzer_code_block(Block,Size),
     analyzer_ida_function_instruction(Block,_),
-    analyzer_flow_target(Block),
+    !analyzer_ida_pointer_record_overlap(Block,Size),
     !refined_block(Block).
 
 // Ghidra's function membership plus an identical IDA decode is independent

@@ -868,8 +868,8 @@ findDelphiClassPropertyRanges(const gtirb::Module &Module, const ModuleByteReade
                 }
                 const uint64_t UnitEnd = TypeData + 11 + *UnitSize;
                 const auto LocalProperties = Reader.read(UnitEnd, 2);
-                if(!LocalProperties || *LocalProperties == 0
-                   || *LocalProperties > *TotalProperties || *LocalProperties > 512)
+                if(!LocalProperties || *LocalProperties > *TotalProperties
+                   || *LocalProperties > 512)
                 {
                     continue;
                 }

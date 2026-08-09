@@ -53,6 +53,7 @@
 #include "Version.h"
 #include "gtirb-builder/GtirbBuilder.h"
 #include "passes/DisassemblyPass.h"
+#include "passes/Disassembler.h"
 #include "passes/FunctionInferencePass.h"
 #include "passes/NoReturnPass.h"
 #include "passes/SccPass.h"
@@ -366,6 +367,11 @@ int main(int argc, char **argv)
     {
         std::cerr << "Processing module: " << Module.getName() << "\n";
         Pipeline.run(*GTIRB->Context, Module);
+
+        // Function inference is the final pipeline stage that materializes
+        // local-label referents and block ranges.  Recover PE base-relocated
+        // interior pointers only after the complete GTIRB graph is stable.
+        recoverPeHighlowExpressions(Module);
 
         // Remove provisional AuxData tables.
         Module.removeAuxData<gtirb::schema::Relocations>();

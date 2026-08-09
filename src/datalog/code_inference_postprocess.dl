@@ -233,6 +233,15 @@ analyzer_missing_reached_function_span(Block,Size):-
     analyzer_flow_target(Block),
     !refined_block(Block).
 
+// Ghidra's function membership plus an identical IDA decode is independent
+// executable evidence even when neither analyzer emitted a direct CFG edge
+// to the block.  The final materializer still rejects partial overlaps.
+analyzer_missing_reached_function_span(Block,Size):-
+    analyzer_code_block(Block,Size),
+    analyzer_consensus_instruction(Block,_),
+    !analyzer_ida_pointer_record_overlap(Block,Size),
+    !refined_block(Block).
+
 /**
 Blocks are either contiguous or separated by data segments
 This assumes there are no remaining overlapping blocks.

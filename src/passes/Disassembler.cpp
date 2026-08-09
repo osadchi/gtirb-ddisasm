@@ -966,6 +966,23 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
     const auto ClassRanges =
         findDelphiClassPropertyRanges(Module, Reader, RelocationTargets);
+    std::vector<std::pair<uint64_t, uint64_t>> ShortStringRanges;
+    if(IsPeIa32)
+    {
+        for(gtirb::Addr Candidate : ShortStringCandidates)
+        {
+            const uint64_t Begin = static_cast<uint64_t>(Candidate);
+            const auto NameSize = Reader.read(Begin, 1);
+            // Six- and seven-character opcode sequences still collide with
+            // real code in Delphi images.  From eight characters onward the
+            // complete printable DB record is unambiguous analyzer evidence.
+            if(NameSize && 8 <= *NameSize && *NameSize <= 80
+               && Reader.printable(Begin + 1, *NameSize))
+            {
+                ShortStringRanges.emplace_back(Begin, Begin + 1 + *NameSize);
+            }
+        }
+    }
     size_t ClassBlockCount = 0;
     size_t ShortStringBlockCount = 0;
     size_t NumericDwordBlockCount = 0;
@@ -977,23 +994,13 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
         const uint64_t End = Begin + Block.getSize();
-        if(IsPeIa32 && Block.getSize() >= 6
-           && ShortStringCandidates.count(*Block.getAddress()) != 0)
+        auto ShortStringRange = std::upper_bound(
+            ShortStringRanges.begin(), ShortStringRanges.end(), Begin,
+            [](uint64_t Address, const auto &Item) { return Address < Item.first; });
+        if(ShortStringRange != ShortStringRanges.begin())
         {
-            const auto NameSize = Reader.read(Begin, 1);
-            const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
-            const uint64_t LastOffset = Block.getOffset() + Block.getSize() - 1;
-            bool HasExpressionAtLastByte = false;
-            if(ByteInterval)
-            {
-                auto Expressions = ByteInterval->findSymbolicExpressionsAtOffset(
-                    LastOffset, LastOffset + 1);
-                HasExpressionAtLastByte = Expressions.begin() != Expressions.end();
-            }
-            if(NameSize && Block.getSize() <= *NameSize && *NameSize <= 80
-               && Reader.printable(Begin + 1, Block.getSize() - 1)
-               && HasExpressionAtLastByte
-               && HighlowRelocations.count(gtirb::Addr(End - 1)) == 0
+            --ShortStringRange;
+            if(ShortStringRange->first <= Begin && End <= ShortStringRange->second
                && RetypedBlocks.insert(*Block.getAddress()).second)
             {
                 ++ShortStringBlockCount;
@@ -1091,7 +1098,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     std::cerr << "INFO: Retyped " << RetypedCount
               << " structurally validated Delphi metadata blocks as data ("
               << ClassBlockCount << " from complete tkClass records, "
-              << ShortStringBlockCount << " partial ShortStrings, "
+              << ShortStringBlockCount << " analyzer ShortString blocks, "
               << NumericDwordBlockCount << " split numeric DWORD blocks); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }

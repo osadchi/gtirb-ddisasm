@@ -998,6 +998,22 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t NumericDwordBlockCount = 0;
     size_t NumericRunTailBlockCount = 0;
     size_t StructurePaddingBlockCount = 0;
+    size_t EmbeddedTextBlockCount = 0;
+    std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByBegin;
+    std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByEnd;
+    if(IsPeIa32)
+    {
+        for(const gtirb::DataBlock &DataBlock : Module.data_blocks())
+        {
+            if(DataBlock.getAddress() && DataBlock.getSize() != 0)
+            {
+                const uint64_t DataBegin =
+                    static_cast<uint64_t>(*DataBlock.getAddress());
+                DataBlocksByBegin.emplace(DataBegin, &DataBlock);
+                DataBlocksByEnd.emplace(DataBegin + DataBlock.getSize(), &DataBlock);
+            }
+        }
+    }
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -1069,6 +1085,53 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             {
                 ++StructurePaddingBlockCount;
             }
+
+            // A final code block made entirely from printable bytes cannot be
+            // an instruction island when it is embedded in one continuous,
+            // sufficiently long text object represented as data on both
+            // sides.  Requiring both neighbours and sixteen printable bytes
+            // across the combined run avoids treating ordinary immediates or
+            // short accidental opcode spellings as strings.
+            const auto PreviousData = DataBlocksByEnd.find(Begin);
+            const auto NextData = DataBlocksByBegin.find(End);
+            if(Block.getSize() >= 2 && PreviousData != DataBlocksByEnd.end()
+               && NextData != DataBlocksByBegin.end()
+               && Reader.printable(Begin, Block.getSize()))
+            {
+                uint64_t PrintableBefore = 0;
+                const uint64_t PreviousBegin = static_cast<uint64_t>(
+                    *PreviousData->second->getAddress());
+                for(uint64_t Address = Begin; Address > PreviousBegin;)
+                {
+                    --Address;
+                    const auto Byte = Reader.read(Address, 1);
+                    if(!Byte || *Byte < 0x20 || *Byte >= 0x7f)
+                    {
+                        break;
+                    }
+                    ++PrintableBefore;
+                }
+
+                uint64_t PrintableAfter = 0;
+                const uint64_t NextEnd =
+                    End + NextData->second->getSize();
+                for(uint64_t Address = End; Address < NextEnd; ++Address)
+                {
+                    const auto Byte = Reader.read(Address, 1);
+                    if(!Byte || *Byte < 0x20 || *Byte >= 0x7f)
+                    {
+                        break;
+                    }
+                    ++PrintableAfter;
+                }
+
+                if(PrintableBefore != 0 && PrintableAfter != 0
+                   && PrintableBefore + Block.getSize() + PrintableAfter >= 16
+                   && RetypedBlocks.insert(*Block.getAddress()).second)
+                {
+                    ++EmbeddedTextBlockCount;
+                }
+            }
         }
         auto Range = std::upper_bound(
             ClassRanges.begin(), ClassRanges.end(), Begin,
@@ -1139,7 +1202,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << ShortStringBlockCount << " analyzer ShortString blocks, "
               << NumericDwordBlockCount << " split numeric DWORD blocks, "
               << NumericRunTailBlockCount << " numeric data-run tail blocks, "
-              << StructurePaddingBlockCount << " structure-padding blocks); removed "
+              << StructurePaddingBlockCount << " structure-padding blocks, "
+              << EmbeddedTextBlockCount << " embedded text blocks); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

@@ -1006,29 +1006,39 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 ++ShortStringBlockCount;
             }
         }
-        if(IsPeIa32 && Block.getSize() == 2
-           && NumericDwordCandidates.count(*Block.getAddress()) != 0)
+        if(IsPeIa32 && NumericDwordCandidates.count(*Block.getAddress()) != 0)
         {
-            const uint64_t LastOffset = Block.getOffset() + 1;
-            const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
-            bool HasExpressionAtLastByte = false;
-            if(ByteInterval)
-            {
-                auto Expressions = ByteInterval->findSymbolicExpressionsAtOffset(
-                    LastOffset, LastOffset + 1);
-                HasExpressionAtLastByte = Expressions.begin() != Expressions.end();
-            }
-            auto TailBlocks = Module.findCodeBlocksAt(gtirb::Addr(Begin + 2));
-            if(HasExpressionAtLastByte && !TailBlocks.empty()
-               && TailBlocks.begin()->getSize() == 2)
+            if(Block.getSize() == 4)
             {
                 if(RetypedBlocks.insert(*Block.getAddress()).second)
                 {
                     ++NumericDwordBlockCount;
                 }
-                if(RetypedBlocks.insert(gtirb::Addr(Begin + 2)).second)
+            }
+            else if(Block.getSize() == 2)
+            {
+                const uint64_t LastOffset = Block.getOffset() + 1;
+                const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
+                bool HasExpressionAtLastByte = false;
+                if(ByteInterval)
                 {
-                    ++NumericDwordBlockCount;
+                    auto Expressions = ByteInterval->findSymbolicExpressionsAtOffset(
+                        LastOffset, LastOffset + 1);
+                    HasExpressionAtLastByte =
+                        Expressions.begin() != Expressions.end();
+                }
+                auto TailBlocks = Module.findCodeBlocksAt(gtirb::Addr(Begin + 2));
+                if(HasExpressionAtLastByte && !TailBlocks.empty()
+                   && TailBlocks.begin()->getSize() == 2)
+                {
+                    if(RetypedBlocks.insert(*Block.getAddress()).second)
+                    {
+                        ++NumericDwordBlockCount;
+                    }
+                    if(RetypedBlocks.insert(gtirb::Addr(Begin + 2)).second)
+                    {
+                        ++NumericDwordBlockCount;
+                    }
                 }
             }
         }

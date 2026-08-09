@@ -61,6 +61,13 @@
 .decl analyzer_partial_short_string_candidate(Block:address)
 .output analyzer_partial_short_string_candidate
 
+// A small numeric DD immediately before analyzer-confirmed code can be split
+// into two two-byte instruction blocks when its second byte is mistaken for an
+// address operand.  Keep only bounded byte-sized scalars; final GTIRB shape and
+// the accidental expression are validated by the C++ post-pass.
+.decl analyzer_partial_numeric_dword_candidate(Block:address)
+.output analyzer_partial_numeric_dword_candidate
+
 .decl analyzer_missing_reached_function_span(Block:address,Size:unsigned)
 .output analyzer_missing_reached_function_span
 
@@ -111,7 +118,6 @@ delphi_property_info_range(EA,27+NameSize):-
 
 analyzer_partial_short_string_candidate(Block):-
     binary_format("PE"),
-    binary_isa("X86"),
     analyzer_ida_db(Block),
     !analyzer_ghidra_instruction(Block,_),
     data_byte(Block,NameSize),
@@ -122,6 +128,14 @@ analyzer_partial_short_string_candidate(Block):-
     data_byte(Block+3,B3), 0x20 <= B3, B3 < 0x7f,
     data_byte(Block+4,B4), 0x20 <= B4, B4 < 0x7f,
     data_byte(Block+5,B5), 0x20 <= B5, B5 < 0x7f.
+
+analyzer_partial_numeric_dword_candidate(Block):-
+    binary_format("PE"),
+    analyzer_ida_numeric(Block,Value,4),
+    Value <= 0x7f,
+    !analyzer_ghidra_instruction(Block,_),
+    analyzer_ghidra_instruction(Block+4,_),
+    !relocation(Block,_,_,_,_,_,_).
 
 // Last instruction of refined block:
 //   In existence of branch with a delay-slot, the delay-slot is the last

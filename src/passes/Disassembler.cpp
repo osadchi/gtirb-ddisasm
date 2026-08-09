@@ -940,6 +940,10 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_retyped_delphi_property_block", Program);
     auto ShortStringCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_partial_short_string_candidate", Program);
+    auto NumericDwordCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
+        "analyzer_partial_numeric_dword_candidate", Program);
+    const bool IsPeIa32 = Module.getFileFormat() == gtirb::FileFormat::PE
+                          && Module.getISA() == gtirb::ISA::IA32;
     const ModuleByteReader Reader(Module);
     std::set<gtirb::Addr> HighlowRelocations;
     std::set<gtirb::Addr> RelocationTargets;
@@ -964,6 +968,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         findDelphiClassPropertyRanges(Module, Reader, RelocationTargets);
     size_t ClassBlockCount = 0;
     size_t ShortStringBlockCount = 0;
+    size_t NumericDwordBlockCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -972,7 +977,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
         const uint64_t End = Begin + Block.getSize();
-        if(Block.getSize() >= 6 && ShortStringCandidates.count(*Block.getAddress()) != 0)
+        if(IsPeIa32 && Block.getSize() >= 6
+           && ShortStringCandidates.count(*Block.getAddress()) != 0)
         {
             const auto NameSize = Reader.read(Begin, 1);
             const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
@@ -991,6 +997,32 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                && RetypedBlocks.insert(*Block.getAddress()).second)
             {
                 ++ShortStringBlockCount;
+            }
+        }
+        if(IsPeIa32 && Block.getSize() == 2
+           && NumericDwordCandidates.count(*Block.getAddress()) != 0)
+        {
+            const uint64_t LastOffset = Block.getOffset() + 1;
+            const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
+            bool HasExpressionAtLastByte = false;
+            if(ByteInterval)
+            {
+                auto Expressions = ByteInterval->findSymbolicExpressionsAtOffset(
+                    LastOffset, LastOffset + 1);
+                HasExpressionAtLastByte = Expressions.begin() != Expressions.end();
+            }
+            auto TailBlocks = Module.findCodeBlocksAt(gtirb::Addr(Begin + 2));
+            if(HasExpressionAtLastByte && !TailBlocks.empty()
+               && TailBlocks.begin()->getSize() == 2)
+            {
+                if(RetypedBlocks.insert(*Block.getAddress()).second)
+                {
+                    ++NumericDwordBlockCount;
+                }
+                if(RetypedBlocks.insert(gtirb::Addr(Begin + 2)).second)
+                {
+                    ++NumericDwordBlockCount;
+                }
             }
         }
         auto Range = std::upper_bound(
@@ -1059,7 +1091,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     std::cerr << "INFO: Retyped " << RetypedCount
               << " structurally validated Delphi metadata blocks as data ("
               << ClassBlockCount << " from complete tkClass records, "
-              << ShortStringBlockCount << " partial ShortStrings); removed "
+              << ShortStringBlockCount << " partial ShortStrings, "
+              << NumericDwordBlockCount << " split numeric DWORD blocks); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

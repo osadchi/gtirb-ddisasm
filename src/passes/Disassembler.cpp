@@ -944,6 +944,14 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_partial_numeric_dword_candidate", Program);
     auto NumericRunTailCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_numeric_run_tail_candidate", Program);
+    std::map<gtirb::Addr, uint64_t> StructurePaddingCandidates;
+    for(auto &Tuple : *Program.getRelation("analyzer_structure_padding_candidate"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        StructurePaddingCandidates.emplace(Address, Size);
+    }
     const bool IsPeIa32 = Module.getFileFormat() == gtirb::FileFormat::PE
                           && Module.getISA() == gtirb::ISA::IA32;
     const ModuleByteReader Reader(Module);
@@ -989,6 +997,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t ShortStringBlockCount = 0;
     size_t NumericDwordBlockCount = 0;
     size_t NumericRunTailBlockCount = 0;
+    size_t StructurePaddingBlockCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -1050,6 +1059,16 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
            && RetypedBlocks.insert(*Block.getAddress()).second)
         {
             ++NumericRunTailBlockCount;
+        }
+        if(IsPeIa32)
+        {
+            const auto Padding = StructurePaddingCandidates.find(*Block.getAddress());
+            if(Padding != StructurePaddingCandidates.end()
+               && Block.getSize() == Padding->second
+               && RetypedBlocks.insert(*Block.getAddress()).second)
+            {
+                ++StructurePaddingBlockCount;
+            }
         }
         auto Range = std::upper_bound(
             ClassRanges.begin(), ClassRanges.end(), Begin,
@@ -1119,7 +1138,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << ClassBlockCount << " from complete tkClass records, "
               << ShortStringBlockCount << " analyzer ShortString blocks, "
               << NumericDwordBlockCount << " split numeric DWORD blocks, "
-              << NumericRunTailBlockCount << " numeric data-run tail blocks); removed "
+              << NumericRunTailBlockCount << " numeric data-run tail blocks, "
+              << StructurePaddingBlockCount << " structure-padding blocks); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

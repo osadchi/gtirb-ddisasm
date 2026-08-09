@@ -67,6 +67,9 @@ struct IdaListingItem
     uint32_t Line = 0;
     IdaListingKind Kind = IdaListingKind::Barrier;
     bool IsOffsetDword = false;
+    bool IsStructure = false;
+    bool IsAlignment = false;
+    uint64_t Size = 0;
 };
 
 std::vector<std::string> splitTab(const std::string &Line)
@@ -626,6 +629,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaAsciiStringCount = 0;
     uint64_t IdaCollapsedFunctionCount = 0;
     uint64_t IdaNumericRunTailCount = 0;
+    uint64_t IdaStructurePaddingCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -784,6 +788,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         if(IsIdaStructureStart)
                         {
                             Item.Kind = IdaListingKind::Data;
+                            Item.IsStructure = true;
                         }
                         else if(DirectiveIndex != ListingTokens.size())
                         {
@@ -839,6 +844,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                 {
                                     IdaDataDirectives.push_back(
                                         {DataVa, Size, LineNumber, false, false, ""});
+                                    if(!IdaListingItems.empty()
+                                       && IdaListingItems.back().Va == DataVa)
+                                    {
+                                        IdaListingItems.back().IsAlignment = true;
+                                        IdaListingItems.back().Size = Size;
+                                    }
                                 }
                             }
                             break;
@@ -1144,6 +1155,31 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     }
     std::sort(AnalyzerInstructionVas.begin(), AnalyzerInstructionVas.end());
 
+    // IDA structure instances are explicit data objects.  Preserve only the
+    // immediately following ALIGN bytes as structure padding; unrelated code
+    // alignment remains untouched.
+    for(size_t I = 0; I < IdaListingItems.size(); ++I)
+    {
+        if(!IdaListingItems[I].IsStructure)
+        {
+            continue;
+        }
+        size_t J = I + 1;
+        while(J < IdaListingItems.size() && IdaListingItems[J].Kind == IdaListingKind::Label)
+        {
+            ++J;
+        }
+        if(J < IdaListingItems.size() && IdaListingItems[J].IsAlignment
+           && IdaListingItems[J].Size != 0)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_ida_structure_padding",
+                     IdaListingItems[J].Line,
+                     std::to_string(IdaListingItems[J].Va) + "\t"
+                         + std::to_string(IdaListingItems[J].Size));
+            ++IdaStructurePaddingCount;
+        }
+    }
+
     // A numeric DD run immediately followed by one final numeric DWORD and a
     // procedure boundary is a complete analyzer-described data record.  Keep
     // the tail as data even when its four bytes happen to decode as x86.  This
@@ -1385,6 +1421,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
     std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
+    std::cerr << "Loaded IDA structure padding ranges: " << IdaStructurePaddingCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
     std::cerr << "Loaded IDA numeric-table scalar candidates: "
               << IdaNumericTableScalarCount << "\n";

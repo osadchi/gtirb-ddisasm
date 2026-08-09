@@ -71,6 +71,9 @@
 .decl analyzer_numeric_run_tail_candidate(Block:address)
 .output analyzer_numeric_run_tail_candidate
 
+.decl analyzer_structure_padding_candidate(Block:address,Size:unsigned)
+.output analyzer_structure_padding_candidate
+
 .decl analyzer_missing_reached_function_span(Block:address,Size:unsigned)
 .output analyzer_missing_reached_function_span
 
@@ -144,6 +147,12 @@ analyzer_numeric_run_tail_candidate(Block):-
     binary_format("PE"),
     binary_isa("X86"),
     analyzer_ida_numeric_run_tail(Block),
+    !relocation(Block,_,_,_,_,_,_).
+
+analyzer_structure_padding_candidate(Block,Size):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_structure_padding(Block,Size),
     !relocation(Block,_,_,_,_,_,_).
 
 // Last instruction of refined block:

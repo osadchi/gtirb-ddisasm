@@ -623,6 +623,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaOffsetDwordCount = 0;
     uint64_t IdaByteCount = 0;
     uint64_t IdaAsciiStringCount = 0;
+    uint64_t IdaCollapsedFunctionCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -641,6 +642,35 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
+        constexpr std::string_view CollapsedMarker = " BYTES: COLLAPSED FUNCTION";
+        const size_t CollapsedPos = Line.find(CollapsedMarker);
+        if(CollapsedPos != std::string::npos && Line.rfind(".text:", 0) == 0
+           && Line.size() >= 14)
+        {
+            const size_t OpenBracket = Line.rfind('[', CollapsedPos);
+            try
+            {
+                size_t AddressLength = 0;
+                size_t SizeLength = 0;
+                const uint64_t Address = std::stoull(Line.substr(6, 8), &AddressLength, 16);
+                const uint64_t Size =
+                    OpenBracket == std::string::npos
+                        ? 0
+                        : std::stoull(Line.substr(OpenBracket + 1,
+                                                  CollapsedPos - OpenBracket - 1),
+                                     &SizeLength, 16);
+                if(AddressLength == 8 && SizeLength != 0 && Size != 0)
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_ida_collapsed_function",
+                             LineNumber,
+                             std::to_string(Address) + "\t" + std::to_string(Size));
+                    ++IdaCollapsedFunctionCount;
+                }
+            }
+            catch(const std::exception &)
+            {
+            }
+        }
         if(containsCaseInsensitive(Line, " proc near")
            || containsCaseInsensitive(Line, " proc far"))
         {
@@ -1312,6 +1342,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
+    std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
     std::cerr << "Loaded IDA numeric-table scalar candidates: "
               << IdaNumericTableScalarCount << "\n";

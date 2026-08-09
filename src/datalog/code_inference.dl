@@ -1124,6 +1124,15 @@ known_block(Block,"code",Size,"IDA procedure span over data"):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg.
 
+// IDA's collapsed-function marker is an explicit procedure boundary rather
+// than a guessed instruction.  Require Ghidra to report the identical span
+// before making it structural code evidence.
+known_block(Block,"code",Size,"analyzer collapsed function"):-
+    analyzer_ida_collapsed_function(Block,AnalyzerSize),
+    analyzer_code_block(Block,AnalyzerSize),
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg.
+
 known_block(Block,"code",Size,"fde-entry"):-
     fde_addresses(Block,_),
     !misaligned_fde_start(Block,_),

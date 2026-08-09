@@ -813,12 +813,29 @@ class ModuleByteReader
 // printable ShortString name.  These constraints make the bounds intrinsic
 // to PE contents rather than project-specific symbols or addresses.
 std::vector<std::pair<uint64_t, uint64_t>>
-findDelphiClassPropertyRanges(const gtirb::Module &Module, const ModuleByteReader &Reader)
+findDelphiClassPropertyRanges(const gtirb::Module &Module, const ModuleByteReader &Reader,
+                              const std::set<gtirb::Addr> &RelocationTargets)
 {
     std::set<std::pair<uint64_t, uint64_t>> Ranges;
     if(Module.getFileFormat() != gtirb::FileFormat::PE || Module.getISA() != gtirb::ISA::IA32)
     {
         return {};
+    }
+
+    // Every Delphi TTypeInfo record begins with a bounded, self-describing
+    // header: TypeKind followed by a ShortString name.  Restrict recognition
+    // to addresses stored in real PE HIGHLOW relocation slots so instruction
+    // bytes that happen to look printable cannot become metadata candidates.
+    for(gtirb::Addr Target : RelocationTargets)
+    {
+        const uint64_t Address = static_cast<uint64_t>(Target);
+        const auto Kind = Reader.read(Address, 1);
+        const auto NameSize = Reader.read(Address + 1, 1);
+        if(Kind && NameSize && *Kind <= 22 && 1 <= *NameSize && *NameSize <= 80
+           && Reader.printable(Address + 2, *NameSize))
+        {
+            Ranges.insert({Address, Address + 2 + *NameSize});
+        }
     }
 
     for(const gtirb::Section &Section : Module.sections())
@@ -896,7 +913,19 @@ findDelphiClassPropertyRanges(const gtirb::Module &Module, const ModuleByteReade
             }
         }
     }
-    return {Ranges.begin(), Ranges.end()};
+    std::vector<std::pair<uint64_t, uint64_t>> Merged;
+    for(const auto &Range : Ranges)
+    {
+        if(Merged.empty() || Merged.back().second < Range.first)
+        {
+            Merged.push_back(Range);
+        }
+        else
+        {
+            Merged.back().second = std::max(Merged.back().second, Range.second);
+        }
+    }
+    return Merged;
 }
 
 // Retype only final, already-sized CodeBlocks that are fully contained in a
@@ -910,7 +939,27 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto RetypedBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_retyped_delphi_property_block", Program);
     const ModuleByteReader Reader(Module);
-    const auto ClassRanges = findDelphiClassPropertyRanges(Module, Reader);
+    std::set<gtirb::Addr> HighlowRelocations;
+    std::set<gtirb::Addr> RelocationTargets;
+    if(const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>())
+    {
+        for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
+            *Relocations)
+        {
+            if(Type == "HIGHLOW")
+            {
+                const gtirb::Addr EA(RawAddress);
+                HighlowRelocations.insert(EA);
+                if(const auto Target = Reader.read(RawAddress, 4);
+                   Target && Reader.mapped(*Target))
+                {
+                    RelocationTargets.insert(gtirb::Addr(*Target));
+                }
+            }
+        }
+    }
+    const auto ClassRanges =
+        findDelphiClassPropertyRanges(Module, Reader, RelocationTargets);
     size_t ClassBlockCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
@@ -938,20 +987,6 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         return;
     }
 
-    std::set<gtirb::Addr> HighlowRelocations;
-    for(auto &Tuple : *Program.getRelation("relocation"))
-    {
-        gtirb::Addr EA;
-        std::string Type, Name, Section, RelType;
-        int64_t Addend;
-        uint64_t SymbolIndex;
-        Tuple >> EA >> Type >> Name >> Addend >> SymbolIndex >> Section >> RelType;
-        if(Type == "HIGHLOW")
-        {
-            HighlowRelocations.insert(EA);
-        }
-    }
-
     size_t RetypedCount = 0;
     size_t RemovedExpressionCount = 0;
     for(gtirb::Addr Address : RetypedBlocks)
@@ -972,12 +1007,12 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         const uint64_t Size = CodeBlock->getSize();
         const uint64_t BlockOffset = CodeBlock->getOffset();
         std::vector<uint64_t> RemoveExpressions;
-        for(auto Expression : ByteInterval->symbolic_expressions())
+        for(auto Expression : ByteInterval->findSymbolicExpressionsAtOffset(
+                BlockOffset, BlockOffset + Size))
         {
             const uint64_t Offset = Expression.getOffset();
             const gtirb::Addr ExpressionAddress = *ByteInterval->getAddress() + Offset;
-            if(Address <= ExpressionAddress && ExpressionAddress < Address + Size
-               && !HighlowRelocations.count(ExpressionAddress))
+            if(!HighlowRelocations.count(ExpressionAddress))
             {
                 RemoveExpressions.push_back(Offset);
             }

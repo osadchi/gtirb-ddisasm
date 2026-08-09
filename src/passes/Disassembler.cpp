@@ -1393,6 +1393,141 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
     }
 }
 
+// Recover a run that recursive descent left as data even though every
+// instruction in the run was independently decoded by Ghidra and IDA inside
+// an IDA procedure.  The data must form a complete island between two existing
+// code blocks; this prevents the recovery from consuming an adjacent table.
+void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Module,
+                                    souffle::SouffleProgram &Program)
+{
+    std::map<gtirb::Addr, uint64_t> ExactProcedureInstructions;
+    for(auto &Tuple : *Program.getRelation("analyzer_missing_procedure_instruction"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            ExactProcedureInstructions.emplace(Address, Size);
+        }
+    }
+
+    std::map<gtirb::Addr, gtirb::DataBlock *> DataByBegin;
+    std::set<gtirb::Addr> CodeBegins;
+    std::set<gtirb::Addr> CodeEnds;
+    for(gtirb::Section &Section : Module.sections())
+    {
+        for(gtirb::ByteInterval &ByteInterval : Section.byte_intervals())
+        {
+            for(gtirb::DataBlock &Block : ByteInterval.data_blocks())
+            {
+                if(Block.getAddress())
+                {
+                    DataByBegin.emplace(*Block.getAddress(), &Block);
+                }
+            }
+            for(gtirb::CodeBlock &Block : ByteInterval.code_blocks())
+            {
+                if(Block.getAddress())
+                {
+                    CodeBegins.insert(*Block.getAddress());
+                    CodeEnds.insert(*Block.getAddress() + Block.getSize());
+                }
+            }
+        }
+    }
+
+    struct Candidate
+    {
+        gtirb::Addr Begin;
+        gtirb::Addr End;
+        gtirb::ByteInterval *ByteInterval;
+        std::vector<gtirb::DataBlock *> Blocks;
+    };
+    std::vector<Candidate> Candidates;
+    for(const auto &[Begin, FirstBlock] : DataByBegin)
+    {
+        if(CodeEnds.count(Begin) == 0)
+        {
+            continue;
+        }
+
+        gtirb::ByteInterval *ByteInterval = FirstBlock->getByteInterval();
+        gtirb::Addr End = Begin;
+        std::vector<gtirb::DataBlock *> Blocks;
+        while(true)
+        {
+            auto It = DataByBegin.find(End);
+            if(It == DataByBegin.end() || It->second->getByteInterval() != ByteInterval)
+            {
+                break;
+            }
+            Blocks.push_back(It->second);
+            End += It->second->getSize();
+        }
+        if(Blocks.empty() || CodeBegins.count(End) == 0)
+        {
+            continue;
+        }
+
+        gtirb::Addr Cursor = Begin;
+        while(Cursor < End)
+        {
+            auto Instruction = ExactProcedureInstructions.find(Cursor);
+            if(Instruction == ExactProcedureInstructions.end()
+               || Cursor + Instruction->second > End)
+            {
+                break;
+            }
+            Cursor += Instruction->second;
+        }
+        if(Cursor == End)
+        {
+            Candidates.push_back({Begin, End, ByteInterval, std::move(Blocks)});
+        }
+    }
+
+    auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+    auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+    size_t Recovered = 0;
+    for(const Candidate &Item : Candidates)
+    {
+        std::optional<uint64_t> Alignment;
+        for(gtirb::DataBlock *Block : Item.Blocks)
+        {
+            if(Encodings)
+            {
+                Encodings->erase(Block->getUUID());
+            }
+            if(Alignments)
+            {
+                if(auto It = Alignments->find(Block->getUUID()); It != Alignments->end())
+                {
+                    if(*Block->getAddress() == Item.Begin)
+                    {
+                        Alignment = It->second;
+                    }
+                    Alignments->erase(It);
+                }
+            }
+            Item.ByteInterval->removeBlock(Block);
+        }
+        const uint64_t Offset = Item.Begin - *Item.ByteInterval->getAddress();
+        gtirb::CodeBlock *Block = Item.ByteInterval->addBlock<gtirb::CodeBlock>(
+            Context, Offset, Item.End - Item.Begin, gtirb::DecodeMode::Default);
+        if(Alignment && Alignments)
+        {
+            (*Alignments)[Block->getUUID()] = *Alignment;
+        }
+        ++Recovered;
+    }
+    if(Recovered != 0)
+    {
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " analyzer-confirmed data islands as code\n";
+    }
+}
+
 // An absolute address stored in writable PE32 data must be covered by a
 // HIGHLOW base relocation when the image has a relocation table.  Pointer
 // inference can otherwise mistake ordinary integer fields for addresses.
@@ -2774,6 +2909,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildCodeSymbolicInformation(Module, Program);
     retypeDelphiMetadataBlocks(Context, Module, Program);
     recoverAnalyzerMissingFunctions(Context, Module, Program);
+    recoverAnalyzerCodeDataIslands(Context, Module, Program);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus

@@ -77,6 +77,9 @@
 .decl analyzer_missing_reached_function_span(Block:address,Size:unsigned)
 .output analyzer_missing_reached_function_span
 
+.decl analyzer_missing_procedure_instruction(EA:address,Size:unsigned)
+.output analyzer_missing_procedure_instruction
+
 delphi_property_info_candidate(EA,NameSize):-
     binary_format("PE"),
     binary_isa("X86"),
@@ -296,6 +299,13 @@ analyzer_missing_reached_function_span(Block,Size):-
     analyzer_consensus_instruction(Block,_),
     !analyzer_ida_pointer_record_overlap(Block,Size),
     !refined_block(Block).
+
+// Preserve the exact analyzer instruction stream at addresses which did not
+// survive as final code-block starts.  The C++ postprocess uses these facts
+// only when the instructions cover a complete data island between code blocks.
+analyzer_missing_procedure_instruction(EA,Size):-
+    analyzer_ida_function_instruction(EA,Size),
+    !refined_block(EA).
 
 /**
 Blocks are either contiguous or separated by data segments

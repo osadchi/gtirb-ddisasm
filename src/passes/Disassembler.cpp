@@ -999,8 +999,10 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t NumericRunTailBlockCount = 0;
     size_t StructurePaddingBlockCount = 0;
     size_t EmbeddedTextBlockCount = 0;
+    size_t ShortStringFragmentBlockCount = 0;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByBegin;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByEnd;
+    std::set<gtirb::Addr> IncomingCfgTargets;
     if(IsPeIa32)
     {
         for(const gtirb::DataBlock &DataBlock : Module.data_blocks())
@@ -1012,6 +1014,13 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 DataBlocksByBegin.emplace(DataBegin, &DataBlock);
                 DataBlocksByEnd.emplace(DataBegin + DataBlock.getSize(), &DataBlock);
             }
+        }
+        for(auto &Tuple : *Program.getRelation("cfg_edge"))
+        {
+            gtirb::Addr Source, Target;
+            std::string Conditional, Indirect, Type;
+            Tuple >> Source >> Target >> Conditional >> Indirect >> Type;
+            IncomingCfgTargets.insert(Target);
         }
     }
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
@@ -1132,6 +1141,48 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                     ++EmbeddedTextBlockCount;
                 }
             }
+
+            // Delphi ShortStrings carry their complete byte length immediately
+            // before the printable payload.  If that prefix is already inside
+            // a final data block, a code island fully contained by a complete
+            // long payload is a false decode.  An incoming CFG edge still wins
+            // so genuine code whose bytes merely resemble a string is kept.
+            if(Block.getSize() >= 2
+               && IncomingCfgTargets.count(*Block.getAddress()) == 0)
+            {
+                const uint64_t SearchBegin = Begin > 81 ? Begin - 81 : 0;
+                for(uint64_t Prefix = SearchBegin; Prefix < Begin; ++Prefix)
+                {
+                    const auto NameSize = Reader.read(Prefix, 1);
+                    if(!NameSize || *NameSize < 12 || *NameSize > 80)
+                    {
+                        continue;
+                    }
+                    const uint64_t NameBegin = Prefix + 1;
+                    const uint64_t NameEnd = NameBegin + *NameSize;
+                    if(NameBegin > Begin || End > NameEnd
+                       || !Reader.printable(NameBegin, *NameSize))
+                    {
+                        continue;
+                    }
+
+                    auto PrefixBlock = DataBlocksByBegin.upper_bound(Prefix);
+                    if(PrefixBlock == DataBlocksByBegin.begin())
+                    {
+                        continue;
+                    }
+                    --PrefixBlock;
+                    const uint64_t PrefixBlockBegin = PrefixBlock->first;
+                    const uint64_t PrefixBlockEnd =
+                        PrefixBlockBegin + PrefixBlock->second->getSize();
+                    if(PrefixBlockBegin <= Prefix && Prefix < PrefixBlockEnd
+                       && RetypedBlocks.insert(*Block.getAddress()).second)
+                    {
+                        ++ShortStringFragmentBlockCount;
+                        break;
+                    }
+                }
+            }
         }
         auto Range = std::upper_bound(
             ClassRanges.begin(), ClassRanges.end(), Begin,
@@ -1203,7 +1254,9 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << NumericDwordBlockCount << " split numeric DWORD blocks, "
               << NumericRunTailBlockCount << " numeric data-run tail blocks, "
               << StructurePaddingBlockCount << " structure-padding blocks, "
-              << EmbeddedTextBlockCount << " embedded text blocks); removed "
+              << EmbeddedTextBlockCount << " embedded text blocks, "
+              << ShortStringFragmentBlockCount
+              << " complete ShortString fragment blocks); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

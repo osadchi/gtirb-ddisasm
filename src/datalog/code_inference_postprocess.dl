@@ -54,6 +54,13 @@
 .decl analyzer_retyped_delphi_property_block(Block:address)
 .output analyzer_retyped_delphi_property_block
 
+// Candidate starts for partial Delphi ShortStrings.  Final block sizes do not
+// exist until GTIRB construction, so Datalog only applies analyzer agreement
+// and a five-character printable prefix.  The C++ post-pass validates the full
+// final block and the accidental expression at its last byte.
+.decl analyzer_partial_short_string_candidate(Block:address)
+.output analyzer_partial_short_string_candidate
+
 .decl analyzer_missing_reached_function_span(Block:address,Size:unsigned)
 .output analyzer_missing_reached_function_span
 
@@ -101,6 +108,20 @@ delphi_property_printable_prefix(EA,NameSize,Count+1):-
 
 delphi_property_info_range(EA,27+NameSize):-
     delphi_property_printable_prefix(EA,NameSize,NameSize).
+
+analyzer_partial_short_string_candidate(Block):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_db(Block),
+    !analyzer_ghidra_instruction(Block,_),
+    data_byte(Block,NameSize),
+    6 <= NameSize,
+    NameSize <= 80,
+    data_byte(Block+1,B1), 0x20 <= B1, B1 < 0x7f,
+    data_byte(Block+2,B2), 0x20 <= B2, B2 < 0x7f,
+    data_byte(Block+3,B3), 0x20 <= B3, B3 < 0x7f,
+    data_byte(Block+4,B4), 0x20 <= B4, B4 < 0x7f,
+    data_byte(Block+5,B5), 0x20 <= B5, B5 < 0x7f.
 
 // Last instruction of refined block:
 //   In existence of branch with a delay-slot, the delay-slot is the last

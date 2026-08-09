@@ -622,6 +622,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaDataRangeCount = 0;
     uint64_t IdaOffsetDwordCount = 0;
     uint64_t IdaByteCount = 0;
+    uint64_t IdaDbCount = 0;
     uint64_t IdaAsciiStringCount = 0;
     uint64_t IdaCollapsedFunctionCount = 0;
     bool HavePreviousOffsetDword = false;
@@ -836,6 +837,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
 
                         if(UpperToken == "DB")
                         {
+                            addTuple(AnalyzerNamespace, "analyzer_ida_db", LineNumber,
+                                     std::to_string(DataVa));
+                            ++IdaDbCount;
                             std::string Operands;
                             std::getline(Tokens, Operands);
                             const std::string Operand = trimWhitespace(Operands);
@@ -1350,6 +1354,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded IDA numeric bytes: " << IdaByteCount << "\n";
     std::cerr << "Loaded IDA terminated ASCII strings: " << IdaAsciiStringCount << "\n";
     std::cerr << "Loaded IDA data directive ranges: " << IdaDataRangeCount << "\n";
+    std::cerr << "Loaded IDA DB directives: " << IdaDbCount << "\n";
     std::cerr << "Loaded bounded IDA/Ghidra-disputed code islands: "
               << IdaBoundedCodeIslandCount << "\n";
     std::cerr << "Loaded IDA data runs: " << IdaDataRunCount << "\n";

@@ -938,6 +938,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
 {
     auto RetypedBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_retyped_delphi_property_block", Program);
+    auto ShortStringCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
+        "analyzer_partial_short_string_candidate", Program);
     const ModuleByteReader Reader(Module);
     std::set<gtirb::Addr> HighlowRelocations;
     std::set<gtirb::Addr> RelocationTargets;
@@ -961,6 +963,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     const auto ClassRanges =
         findDelphiClassPropertyRanges(Module, Reader, RelocationTargets);
     size_t ClassBlockCount = 0;
+    size_t ShortStringBlockCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -969,6 +972,27 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
         const uint64_t End = Begin + Block.getSize();
+        if(Block.getSize() >= 6 && ShortStringCandidates.count(*Block.getAddress()) != 0)
+        {
+            const auto NameSize = Reader.read(Begin, 1);
+            const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
+            const uint64_t LastOffset = Block.getOffset() + Block.getSize() - 1;
+            bool HasExpressionAtLastByte = false;
+            if(ByteInterval)
+            {
+                auto Expressions = ByteInterval->findSymbolicExpressionsAtOffset(
+                    LastOffset, LastOffset + 1);
+                HasExpressionAtLastByte = Expressions.begin() != Expressions.end();
+            }
+            if(NameSize && Block.getSize() <= *NameSize && *NameSize <= 80
+               && Reader.printable(Begin + 1, Block.getSize() - 1)
+               && HasExpressionAtLastByte
+               && HighlowRelocations.count(gtirb::Addr(End - 1)) == 0
+               && RetypedBlocks.insert(*Block.getAddress()).second)
+            {
+                ++ShortStringBlockCount;
+            }
+        }
         auto Range = std::upper_bound(
             ClassRanges.begin(), ClassRanges.end(), Begin,
             [](uint64_t Address, const auto &Item) { return Address < Item.first; });
@@ -1034,7 +1058,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
 
     std::cerr << "INFO: Retyped " << RetypedCount
               << " structurally validated Delphi metadata blocks as data ("
-              << ClassBlockCount << " from complete tkClass records); removed "
+              << ClassBlockCount << " from complete tkClass records, "
+              << ShortStringBlockCount << " partial ShortStrings); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

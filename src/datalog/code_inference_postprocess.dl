@@ -54,6 +54,9 @@
 .decl analyzer_retyped_delphi_property_block(Block:address)
 .output analyzer_retyped_delphi_property_block
 
+.decl analyzer_missing_reached_function_span(Block:address,Size:unsigned)
+.output analyzer_missing_reached_function_span
+
 delphi_property_info_candidate(EA,NameSize):-
     binary_format("PE"),
     binary_isa("X86"),
@@ -220,6 +223,15 @@ analyzer_retyped_delphi_property_block(Block):-
     delphi_property_info_range(Data,DataSize),
     Data <= Block,
     Block + BlockSize <= Data + DataSize.
+
+// Recover only analyzer-confirmed procedure entries that did not survive the
+// final code-block selection.  Restricting this relation to missing refined
+// blocks keeps the materialization pass small even for large Delphi images.
+analyzer_missing_reached_function_span(Block,Size):-
+    analyzer_code_block(Block,Size),
+    analyzer_ida_function_instruction(Block,_),
+    analyzer_flow_target(Block),
+    !refined_block(Block).
 
 /**
 Blocks are either contiguous or separated by data segments

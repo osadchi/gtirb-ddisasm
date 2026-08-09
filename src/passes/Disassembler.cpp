@@ -1003,6 +1003,139 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 
+// Materialize procedure entries independently confirmed by Ghidra, IDA, and
+// an incoming analyzer CFG edge when weighted interval selection retained the
+// same bytes only as data.  The Datalog relation is already restricted to
+// missing final code-block starts, so this pass remains proportional to the
+// handful of actual conflicts rather than to every analyzer function.
+void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Module,
+                                     souffle::SouffleProgram &Program)
+{
+    size_t Recovered = 0;
+    size_t SkippedPartialOverlap = 0;
+    for(auto &Tuple : *Program.getRelation("analyzer_missing_reached_function_span"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size == 0)
+        {
+            continue;
+        }
+
+        auto Intervals = Module.findByteIntervalsOn(Address);
+        if(Intervals.empty())
+        {
+            continue;
+        }
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || Address + Size > *ByteInterval.getAddress() + ByteInterval.getSize())
+        {
+            continue;
+        }
+
+        const gtirb::Addr End = Address + Size;
+        std::vector<gtirb::CodeBlock *> CodeToRemove;
+        std::vector<gtirb::DataBlock *> DataToRemove;
+        bool PartialOverlap = false;
+        for(gtirb::CodeBlock &Block : ByteInterval.code_blocks())
+        {
+            if(!Block.getAddress())
+            {
+                continue;
+            }
+            const gtirb::Addr BlockEnd = *Block.getAddress() + Block.getSize();
+            if(*Block.getAddress() < End && Address < BlockEnd)
+            {
+                if(*Block.getAddress() < Address || End < BlockEnd)
+                {
+                    PartialOverlap = true;
+                    break;
+                }
+                CodeToRemove.push_back(&Block);
+            }
+        }
+        if(!PartialOverlap)
+        {
+            for(gtirb::DataBlock &Block : ByteInterval.data_blocks())
+            {
+                if(!Block.getAddress())
+                {
+                    continue;
+                }
+                const gtirb::Addr BlockEnd = *Block.getAddress() + Block.getSize();
+                if(*Block.getAddress() < End && Address < BlockEnd)
+                {
+                    if(*Block.getAddress() < Address || End < BlockEnd)
+                    {
+                        PartialOverlap = true;
+                        break;
+                    }
+                    DataToRemove.push_back(&Block);
+                }
+            }
+        }
+        if(PartialOverlap || DataToRemove.empty())
+        {
+            SkippedPartialOverlap += PartialOverlap ? 1 : 0;
+            continue;
+        }
+
+        auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+        auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+        std::optional<uint64_t> Alignment;
+        for(gtirb::CodeBlock *Block : CodeToRemove)
+        {
+            if(Alignments)
+            {
+                if(auto It = Alignments->find(Block->getUUID()); It != Alignments->end())
+                {
+                    if(*Block->getAddress() == Address)
+                    {
+                        Alignment = It->second;
+                    }
+                    Alignments->erase(It);
+                }
+            }
+            ByteInterval.removeBlock(Block);
+        }
+        for(gtirb::DataBlock *Block : DataToRemove)
+        {
+            if(Encodings)
+            {
+                Encodings->erase(Block->getUUID());
+            }
+            if(Alignments)
+            {
+                if(auto It = Alignments->find(Block->getUUID()); It != Alignments->end())
+                {
+                    if(*Block->getAddress() == Address)
+                    {
+                        Alignment = It->second;
+                    }
+                    Alignments->erase(It);
+                }
+            }
+            ByteInterval.removeBlock(Block);
+        }
+        const uint64_t Offset = Address - *ByteInterval.getAddress();
+        gtirb::CodeBlock *RecoveredBlock = ByteInterval.addBlock<gtirb::CodeBlock>(
+            Context, Offset, Size, gtirb::DecodeMode::Default);
+        if(Alignment && Alignments)
+        {
+            (*Alignments)[RecoveredBlock->getUUID()] = *Alignment;
+        }
+        ++Recovered;
+    }
+    if(Recovered != 0 || SkippedPartialOverlap != 0)
+    {
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " missing analyzer-reached procedure spans as code; skipped "
+                  << SkippedPartialOverlap << " partial overlaps\n";
+    }
+}
+
 // An absolute address stored in writable PE32 data must be covered by a
 // HIGHLOW base relocation when the image has a relocation table.  Pointer
 // inference can otherwise mistake ordinary integer fields for addresses.
@@ -2356,6 +2489,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildAlignments(Module, Program);
     buildCodeSymbolicInformation(Module, Program);
     retypeDelphiMetadataBlocks(Context, Module, Program);
+    recoverAnalyzerMissingFunctions(Context, Module, Program);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus

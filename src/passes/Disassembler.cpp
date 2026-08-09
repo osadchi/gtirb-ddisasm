@@ -942,6 +942,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_partial_short_string_candidate", Program);
     auto NumericDwordCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_partial_numeric_dword_candidate", Program);
+    auto NumericRunTailCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
+        "analyzer_numeric_run_tail_candidate", Program);
     const bool IsPeIa32 = Module.getFileFormat() == gtirb::FileFormat::PE
                           && Module.getISA() == gtirb::ISA::IA32;
     const ModuleByteReader Reader(Module);
@@ -986,6 +988,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t ClassBlockCount = 0;
     size_t ShortStringBlockCount = 0;
     size_t NumericDwordBlockCount = 0;
+    size_t NumericRunTailBlockCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -1041,6 +1044,12 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                     }
                 }
             }
+        }
+        if(IsPeIa32 && Block.getSize() == 4
+           && NumericRunTailCandidates.count(*Block.getAddress()) != 0
+           && RetypedBlocks.insert(*Block.getAddress()).second)
+        {
+            ++NumericRunTailBlockCount;
         }
         auto Range = std::upper_bound(
             ClassRanges.begin(), ClassRanges.end(), Begin,
@@ -1109,7 +1118,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << " structurally validated Delphi metadata blocks as data ("
               << ClassBlockCount << " from complete tkClass records, "
               << ShortStringBlockCount << " analyzer ShortString blocks, "
-              << NumericDwordBlockCount << " split numeric DWORD blocks); removed "
+              << NumericDwordBlockCount << " split numeric DWORD blocks, "
+              << NumericRunTailBlockCount << " numeric data-run tail blocks); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

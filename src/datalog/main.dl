@@ -279,6 +279,9 @@ binary_isa(ArchName):-
 .decl analyzer_ida_numeric(EA:address,Value:unsigned,Size:unsigned)
 .input analyzer_ida_numeric
 
+.decl analyzer_ida_numeric_run_tail(EA:address)
+.input analyzer_ida_numeric_run_tail
+
 .decl analyzer_ida_numeric_table_scalar_candidate(EA:address,Size:unsigned)
 .input analyzer_ida_numeric_table_scalar_candidate
 

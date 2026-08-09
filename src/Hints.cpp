@@ -625,6 +625,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaDbCount = 0;
     uint64_t IdaAsciiStringCount = 0;
     uint64_t IdaCollapsedFunctionCount = 0;
+    uint64_t IdaNumericRunTailCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -639,7 +640,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::set<uint64_t> Emitted;
     std::vector<IdaPointerRecord> PointerRecords;
     std::vector<IdaDataDirective> IdaDataDirectives;
+    std::vector<IdaDataDirective> IdaNumericDwordDirectives;
     std::vector<IdaListingItem> IdaListingItems;
+    std::set<uint64_t> IdaProcedureStarts;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -662,6 +665,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                      &SizeLength, 16);
                 if(AddressLength == 8 && SizeLength != 0 && Size != 0)
                 {
+                    IdaProcedureStarts.insert(Address);
                     addTuple(AnalyzerNamespace, "analyzer_ida_collapsed_function",
                              LineNumber,
                              std::to_string(Address) + "\t" + std::to_string(Size));
@@ -672,8 +676,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             {
             }
         }
-        if(containsCaseInsensitive(Line, " proc near")
-           || containsCaseInsensitive(Line, " proc far"))
+        const bool IsIdaProcedureStart = containsCaseInsensitive(Line, " proc near")
+                                         || containsCaseInsensitive(Line, " proc far");
+        if(IsIdaProcedureStart)
         {
             InIdaProcedure = true;
         }
@@ -729,6 +734,10 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     }
                     CurrentDataVa = DataVa;
                     CurrentDataLine = LineNumber;
+                    if(IsIdaProcedureStart)
+                    {
+                        IdaProcedureStarts.insert(DataVa);
+                    }
                     std::string Rest = Line.substr(Colon + 1 + 8);
                     auto Comment = Rest.find(';');
                     if(Comment != std::string::npos)
@@ -906,6 +915,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                 break;
                             }
                             Values.push_back(Value);
+                        }
+
+                        if(!Values.empty())
+                        {
+                            IdaNumericDwordDirectives.push_back(
+                                {DataVa, Values.size() * 4, LineNumber, true, false, ""});
                         }
 
                         if(Values.size() > 1)
@@ -1129,6 +1144,28 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     }
     std::sort(AnalyzerInstructionVas.begin(), AnalyzerInstructionVas.end());
 
+    // A numeric DD run immediately followed by one final numeric DWORD and a
+    // procedure boundary is a complete analyzer-described data record.  Keep
+    // the tail as data even when its four bytes happen to decode as x86.  This
+    // uses only IDA's directive and procedure structure; no compiler byte
+    // signature or image address is involved.
+    std::sort(IdaNumericDwordDirectives.begin(), IdaNumericDwordDirectives.end(),
+              [](const IdaDataDirective &Lhs, const IdaDataDirective &Rhs) {
+                  return Lhs.Va < Rhs.Va;
+              });
+    for(size_t I = 0; I + 1 < IdaNumericDwordDirectives.size(); ++I)
+    {
+        const auto &Run = IdaNumericDwordDirectives[I];
+        const auto &Tail = IdaNumericDwordDirectives[I + 1];
+        if(Run.Size >= 8 && Tail.Size == 4 && Run.Va + Run.Size == Tail.Va
+           && IdaProcedureStarts.count(Tail.Va + Tail.Size) != 0)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_ida_numeric_run_tail", Tail.Line,
+                     std::to_string(Tail.Va));
+            ++IdaNumericRunTailCount;
+        }
+    }
+
     // Two adjacent `dd offset` fields followed by an exact numeric byte form
     // the header of a nested/continued data object, not an instruction
     // stream.  Precompute those rare record starts so a single linear scan of
@@ -1347,6 +1384,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
+    std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
     std::cerr << "Loaded IDA numeric-table scalar candidates: "
               << IdaNumericTableScalarCount << "\n";

@@ -68,6 +68,9 @@
 .decl analyzer_partial_numeric_dword_candidate(Block:address)
 .output analyzer_partial_numeric_dword_candidate
 
+.decl analyzer_numeric_run_tail_candidate(Block:address)
+.output analyzer_numeric_run_tail_candidate
+
 .decl analyzer_missing_reached_function_span(Block:address,Size:unsigned)
 .output analyzer_missing_reached_function_span
 
@@ -135,6 +138,12 @@ analyzer_partial_numeric_dword_candidate(Block):-
     Value <= 0x7f,
     !analyzer_ghidra_instruction(Block,_),
     analyzer_ghidra_instruction(Block+4,_),
+    !relocation(Block,_,_,_,_,_,_).
+
+analyzer_numeric_run_tail_candidate(Block):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_numeric_run_tail(Block),
     !relocation(Block,_,_,_,_,_,_).
 
 // Last instruction of refined block:

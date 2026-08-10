@@ -1629,6 +1629,7 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
         gtirb::Symbol *Label;
     };
     std::map<gtirb::UUID, std::vector<LocalLabel>> LocalLabelsByReferent;
+    std::map<std::string, std::vector<LocalLabel>> LocalLabelsBySection;
     const std::regex LocalLabelPattern(R"(^\.L_([0-9a-fA-F]+)$)");
     for(gtirb::Symbol &Symbol : Module.symbols())
     {
@@ -1639,10 +1640,6 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
             continue;
         }
         const uint64_t NamedAddress = std::stoull(Match[1].str(), nullptr, 16);
-        if(static_cast<uint64_t>(*Symbol.getAddress()) != NamedAddress)
-        {
-            continue;
-        }
         std::optional<gtirb::UUID> Referent;
         if(const gtirb::CodeBlock *Block = Symbol.getReferent<gtirb::CodeBlock>())
         {
@@ -1657,6 +1654,22 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
             continue;
         }
         LocalLabelsByReferent[*Referent].push_back(LocalLabel{NamedAddress, &Symbol});
+        for(const gtirb::Section &Section : Module.findSectionsOn(gtirb::Addr(NamedAddress)))
+        {
+            LocalLabelsBySection[Section.getName()].push_back(
+                LocalLabel{NamedAddress, &Symbol});
+        }
+    }
+    for(auto &[Section, Labels] : LocalLabelsBySection)
+    {
+        std::sort(Labels.begin(), Labels.end(),
+                  [](const LocalLabel &Left, const LocalLabel &Right) {
+                      if(Left.Address != Right.Address)
+                      {
+                          return Left.Address < Right.Address;
+                      }
+                      return Left.Label->getName() < Right.Label->getName();
+                  });
     }
 
     const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
@@ -1749,7 +1762,36 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
         CollectCandidates(Module.findDataBlocksOn(gtirb::Addr(Target)));
         if(Candidates.empty())
         {
-            continue;
+            // A numeric local label may intentionally be attached to an
+            // earlier block and used as an anchor for a positive addend.  If
+            // no label belongs to the target's final block, use the nearest
+            // preceding numeric label in the same loaded section.  This
+            // preserves layout-free PE relocation semantics without creating
+            // a synthetic address or depending on project-specific names.
+            for(const gtirb::Section &Section :
+                Module.findSectionsOn(gtirb::Addr(Target)))
+            {
+                auto Labels = LocalLabelsBySection.find(Section.getName());
+                if(Labels == LocalLabelsBySection.end())
+                {
+                    continue;
+                }
+                auto Label = std::upper_bound(
+                    Labels->second.begin(), Labels->second.end(), Target,
+                    [](uint64_t Address, const LocalLabel &Item) {
+                        return Address < Item.Address;
+                    });
+                if(Label != Labels->second.begin())
+                {
+                    --Label;
+                    Candidates.push_back(
+                        ResolvedLabel{Label->Address, 0, Label->Label});
+                }
+            }
+            if(Candidates.empty())
+            {
+                continue;
+            }
         }
         std::sort(Candidates.begin(), Candidates.end(),
                   [](const ResolvedLabel &Left, const ResolvedLabel &Right) {

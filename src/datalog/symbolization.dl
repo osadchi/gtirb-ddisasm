@@ -496,11 +496,21 @@ The address appearing at 'EA' overlaps with a potential
 address_in_data_overlaps_string(EA, EAString):-
     ascii_string(EAString,End),
     address_in_data(EA,_),
-    (
-        EAString <= EA, EA < End;
-        arch.pointer_size(Pt_size),
-        EAString < EA+Pt_size, EA+Pt_size <= End
-    ).
+    EAString <= EA, EA < End.
+
+// Index the other end of each pointer-sized data item so that testing whether
+// it ends inside a string is a range lookup, rather than a Cartesian product
+// between all strings and all addresses found in data.
+.decl address_in_data_pointer_end(EndEA:address, EA:address)
+
+address_in_data_pointer_end(EA+Pt_size,EA):-
+    arch.pointer_size(Pt_size),
+    address_in_data(EA,_).
+
+address_in_data_overlaps_string(EA, EAString):-
+    ascii_string(EAString,End),
+    address_in_data_pointer_end(EndEA,EA),
+    EAString < EndEA, EndEA <= End.
 
 .decl analyzer_addressed_ascii_string(EA:address)
 

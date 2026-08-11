@@ -202,6 +202,18 @@ public:
         return RegisterAccesses;
     }
 
+    void clear()
+    {
+        Instructions.clear();
+        InvalidInstructions.clear();
+        ShiftedOps.clear();
+        ShiftedWithRegOps.clear();
+        InstructionWritebackList.clear();
+        InstructionCondCodeList.clear();
+        InstructionOpAccessList.clear();
+        RegisterAccesses.clear();
+    }
+
 private:
     std::vector<relations::Instruction> Instructions;
     std::vector<gtirb::Addr> InvalidInstructions;
@@ -227,8 +239,10 @@ public:
     void operator()(const gtirb::Module& Module, souffle::SouffleProgram& Program)
     {
         BinaryFacts Facts;
+        StreamingProgram = &Program;
         load(Module, Facts);
         insert(Facts, Program);
+        StreamingProgram = nullptr;
     }
 
 protected:
@@ -242,6 +256,9 @@ protected:
     };
 
     virtual void insert(const BinaryFacts& Facts, souffle::SouffleProgram& Program);
+    void insertInstructionFacts(const InstructionFacts& Instructions,
+                                souffle::SouffleProgram& Program);
+    void flushInstructionFacts(BinaryFacts& Facts);
 
     virtual void load(const gtirb::Module& Module, BinaryFacts& Facts)
     {
@@ -268,14 +285,22 @@ protected:
         uint64_t Addr = static_cast<uint64_t>(*ByteInterval.getAddress());
         uint64_t Size = ByteInterval.getInitializedSize();
         auto Data = ByteInterval.rawBytes<const uint8_t>();
+        uint64_t OffsetsInBatch = 0;
 
         while(Size > 0)
         {
             decode(Facts, Data, Size, Addr);
+            if(++OffsetsInBatch == InstructionBatchSize)
+            {
+                flushInstructionFacts(Facts);
+                OffsetsInBatch = 0;
+            }
             Addr += MinInstructionSize;
             Data += MinInstructionSize;
             Size -= MinInstructionSize;
         }
+
+        flushInstructionFacts(Facts);
     }
 
     // Load register accesses for a cs_insn
@@ -290,6 +315,12 @@ protected:
 
     // We default to decoding instructions at every byte offset.
     uint8_t MinInstructionSize = 1;
+
+    // Keep only a bounded window of decoded instruction objects alive while
+    // the same facts are inserted into Souffle.  Operand dictionaries remain
+    // live for the complete module so their stable numeric IDs are unchanged.
+    static constexpr uint64_t InstructionBatchSize = 1ULL << 18;
+    souffle::SouffleProgram* StreamingProgram = nullptr;
 
     std::shared_ptr<csh> CsHandle;
 };

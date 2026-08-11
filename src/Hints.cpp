@@ -448,6 +448,17 @@ void HintsLoader::addTuple(const std::string &Namespace, const std::string &Rela
     HintsTable[Namespace][RelationName].emplace_back(LineNumber, Tuple);
 }
 
+const HintsLoader::AnalyzerInstruction*
+HintsLoader::findAnalyzerInstruction(uint64_t Va) const
+{
+    const auto It = std::lower_bound(
+        AnalyzerInstructions.begin(), AnalyzerInstructions.end(), Va,
+        [](const AnalyzerInstruction &Instruction, uint64_t Address) {
+            return Instruction.Va < Address;
+        });
+    return It != AnalyzerInstructions.end() && It->Va == Va ? &*It : nullptr;
+}
+
 void HintsLoader::read(const std::string &FileName, const std::set<std::string> &Namespaces)
 {
     std::ifstream Stream(FileName);
@@ -547,6 +558,22 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     uint64_t FunctionInstructionCount = 0;
     uint64_t FunctionEntryCount = 0;
     std::set<uint64_t> FunctionEntries;
+    if(const auto RowsBegin = Stream.tellg(); RowsBegin != std::streampos(-1))
+    {
+        Stream.seekg(0, std::ios::end);
+        if(const auto End = Stream.tellg(); End > RowsBegin)
+        {
+            // Analyzer instruction rows average substantially more than 64
+            // bytes.  A conservative estimate avoids repeated large vector
+            // reallocations without reserving the full input byte size.
+            AnalyzerInstructions.reserve(
+                static_cast<size_t>((End - RowsBegin) / std::streamoff(64)));
+        }
+        Stream.seekg(RowsBegin);
+    }
+    bool InstructionsSorted = true;
+    uint64_t PreviousInstructionVa = 0;
+    bool HavePreviousInstruction = false;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -572,13 +599,21 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
         if(parseUnsigned(VaText, Va) && parseUnsigned(SizeText, Size) && Size != 0
            && !Mnemonic.empty())
         {
-            auto Instruction = std::make_pair(Size, upperCopy(Mnemonic));
-            AnalyzerInstructions[Va] = Instruction;
-            addTuple(AnalyzerNamespace, "analyzer_ghidra_instruction", LineNumber,
-                     std::to_string(Va) + "\t" + std::to_string(Size));
+            const std::string UpperMnemonic = upperCopy(Mnemonic);
+            const uint32_t NextMnemonicId =
+                static_cast<uint32_t>(AnalyzerMnemonicIds.size());
+            const auto [MnemonicIt, Inserted] =
+                AnalyzerMnemonicIds.emplace(UpperMnemonic, NextMnemonicId);
+            AnalyzerInstructions.push_back(
+                {Va, Size, MnemonicIt->second, !FunctionEntry.empty()});
+            if(HavePreviousInstruction && Va < PreviousInstructionVa)
+            {
+                InstructionsSorted = false;
+            }
+            PreviousInstructionVa = Va;
+            HavePreviousInstruction = true;
             if(!FunctionEntry.empty())
             {
-                AnalyzerFunctionInstructions[Va] = Instruction;
                 ++FunctionInstructionCount;
                 uint64_t Entry = 0;
                 if(parseUnsigned(FunctionEntry, Entry) && FunctionEntries.insert(Entry).second)
@@ -598,6 +633,28 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
             ++Count;
         }
     }
+    if(!InstructionsSorted)
+    {
+        std::stable_sort(AnalyzerInstructions.begin(), AnalyzerInstructions.end(),
+                         [](const AnalyzerInstruction &Left,
+                            const AnalyzerInstruction &Right) { return Left.Va < Right.Va; });
+    }
+    // Match the former unordered_map semantics for duplicate addresses: the
+    // final row wins.  Ghidra exports are normally unique and sorted, so this
+    // is a single linear pass.
+    size_t WriteIndex = 0;
+    for(const AnalyzerInstruction &Instruction : AnalyzerInstructions)
+    {
+        if(WriteIndex != 0 && AnalyzerInstructions[WriteIndex - 1].Va == Instruction.Va)
+        {
+            AnalyzerInstructions[WriteIndex - 1] = Instruction;
+        }
+        else
+        {
+            AnalyzerInstructions[WriteIndex++] = Instruction;
+        }
+    }
+    AnalyzerInstructions.resize(WriteIndex);
     std::cerr << "Loaded analyzer call fallthrough targets: " << Count << "\n";
     std::cerr << "Loaded analyzer function instructions: " << FunctionInstructionCount << "\n";
     std::cerr << "Loaded analyzer function entries: " << FunctionEntryCount << "\n";
@@ -1056,8 +1113,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             continue;
         }
 
-        auto It = AnalyzerInstructions.find(Va);
-        if(It == AnalyzerInstructions.end() || Emitted.count(Va) != 0)
+        const AnalyzerInstruction *Instruction = findAnalyzerInstruction(Va);
+        if(Instruction == nullptr || Emitted.count(Va) != 0)
         {
             continue;
         }
@@ -1070,24 +1127,26 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
         auto End = Rest.find_first_of(" \t", Begin);
         std::string Mnemonic = upperCopy(Rest.substr(Begin, End - Begin));
-        if(Mnemonic != It->second.second)
+        const auto MnemonicIt = AnalyzerMnemonicIds.find(Mnemonic);
+        if(MnemonicIt == AnalyzerMnemonicIds.end()
+           || MnemonicIt->second != Instruction->MnemonicId)
         {
             continue;
         }
 
         addTuple(AnalyzerNamespace, "analyzer_exact_instruction", LineNumber,
-                 std::to_string(Va) + "\t" + std::to_string(It->second.first));
+                 std::to_string(Va) + "\t" + std::to_string(Instruction->Size));
         ++ExactCount;
         if(InIdaProcedure)
         {
             addTuple(AnalyzerNamespace, "analyzer_ida_function_instruction", LineNumber,
-                     std::to_string(Va) + "\t" + std::to_string(It->second.first));
+                     std::to_string(Va) + "\t" + std::to_string(Instruction->Size));
             ++IdaFunctionExactCount;
         }
-        if(AnalyzerFunctionInstructions.count(Va) != 0)
+        if(Instruction->InFunction)
         {
             addTuple(AnalyzerNamespace, "analyzer_consensus_instruction", LineNumber,
-                     std::to_string(Va) + "\t" + std::to_string(It->second.first));
+                     std::to_string(Va) + "\t" + std::to_string(Instruction->Size));
             ++Count;
         }
         Emitted.insert(Va);
@@ -1123,7 +1182,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     Begin = Item.Va;
                     SawCode = true;
                 }
-                if(AnalyzerInstructions.count(Item.Va) != 0)
+                if(findAnalyzerInstruction(Item.Va) != nullptr)
                 {
                     AnalyzerDisagrees = false;
                 }
@@ -1151,9 +1210,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     AnalyzerInstructionVas.reserve(AnalyzerInstructions.size());
     for(const auto &Entry : AnalyzerInstructions)
     {
-        AnalyzerInstructionVas.push_back(Entry.first);
+        AnalyzerInstructionVas.push_back(Entry.Va);
     }
-    std::sort(AnalyzerInstructionVas.begin(), AnalyzerInstructionVas.end());
 
     // IDA structure instances are explicit data objects.  Preserve only the
     // immediately following ALIGN bytes as structure padding; unrelated code
@@ -1415,6 +1473,28 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         I = std::max(J, I + 1);
     }
 
+    // analyzer_ghidra_instruction is only queried by rules driven by IDA DB,
+    // numeric-scalar, or offset facts.  Large x64 listings can contain tens of
+    // millions of Ghidra instructions while providing none of those IDA
+    // facts.  In that case materializing the relation cannot affect the fixed
+    // point and only consumes memory.  Preserve the complete relation whenever
+    // any of its driving IDA facts exists.
+    const bool NeedsGhidraInstructions =
+        IdaDbCount != 0 || ScalarCount != 0 || IdaNumericTableScalarCount != 0
+        || IdaOffsetDwordCount != 0;
+    uint64_t GhidraInstructionCount = 0;
+    if(NeedsGhidraInstructions)
+    {
+        for(const AnalyzerInstruction &Instruction : AnalyzerInstructions)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_ghidra_instruction", LineNumber,
+                     std::to_string(Instruction.Va) + "\t"
+                         + std::to_string(Instruction.Size));
+            ++GhidraInstructionCount;
+        }
+    }
+    std::cerr << "Loaded analyzer Ghidra instructions into Datalog: "
+              << GhidraInstructionCount << "\n";
     std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
     std::cerr << "Loaded exact instructions inside IDA procedures: "
@@ -1835,25 +1915,53 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";
 }
 
-void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace)
+void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace,
+                         bool Consume)
 {
-    for(auto &[RelationName, Hints] : HintsTable[Namespace])
+    auto NamespaceIt = HintsTable.find(Namespace);
+    if(NamespaceIt == HintsTable.end())
     {
-        for(auto &[LineNumber, Hint] : Hints)
+        return;
+    }
+
+    for(auto &[RelationName, Hints] : NamespaceIt->second)
+    {
+        souffle::Relation *Relation = Program.getRelation(RelationName);
+        for(const auto &[LineNumber, Hint] : Hints)
         {
-            souffle::Relation *Relation = Program.getRelation(RelationName);
             if(!Relation)
             {
                 std::cerr << "WARNING: ignoring hint in line " << LineNumber
                           << ": unknown relation " << RelationName << std::endl;
-                continue;
             }
-
-            if(!DatalogIO::insertTuple(Hint, Program, Relation))
+            else if(!DatalogIO::insertTuple(Hint, Program, Relation))
             {
                 std::cerr << "WARNING: ignoring hint in line " << LineNumber << ": bad format"
                           << std::endl;
             }
+
+        }
+        if(Consume)
+        {
+            // Release the relation in one operation.  Erasing individual
+            // vector elements would turn loading a large analyzer export into
+            // quadratic work.
+            decltype(Hints)().swap(Hints);
         }
     }
+
+    // For the common single-module case, the tuples have now been copied into
+    // the Souffle relations and keeping their textual representation merely
+    // doubles the peak memory used by large analyzer exports.
+    if(Consume)
+    {
+        HintsTable.erase(NamespaceIt);
+    }
+}
+
+void HintsLoader::releaseAnalyzerScratch()
+{
+    decltype(AnalyzerInstructions)().swap(AnalyzerInstructions);
+    decltype(AnalyzerMnemonicIds)().swap(AnalyzerMnemonicIds);
+    decltype(AnalyzerIdaByteData)().swap(AnalyzerIdaByteData);
 }

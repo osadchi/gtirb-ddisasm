@@ -338,18 +338,22 @@ binary_isa(ArchName):-
 .type access_mode <: symbol
 
 /**
-The register Register is accessed at EA with AccessMode.
+The register Register is read/written at EA.
 
-AccessMode may be "R" or "W"
+Capstone's access mode has only two values here. Keeping it as a third RamDomain
+in a single relation costs eight bytes for every register access, so keep the
+same information in two narrower input relations.
 */
-.decl register_access(EA:address,Register:input_reg,AccessMode:access_mode)
-.input register_access
+.decl register_read(EA:address,Register:input_reg)
+.input register_read
+.decl register_write(EA:address,Register:input_reg)
+.input register_write
 
-/**
-The operand at index Index is accessed at EA with AccessMode
-*/
-.decl instruction_op_access(EA:address,Index:operand_index,AccessMode:access_mode)
-.input instruction_op_access
+/** The operand at index Index is read/written at EA. */
+.decl instruction_op_read(EA:address,Index:operand_index)
+.input instruction_op_read
+.decl instruction_op_write(EA:address,Index:operand_index)
+.input instruction_op_write
 
 /**
 Index: The index of the register in bitfield (starts with 0)
@@ -436,7 +440,8 @@ reg_map_nullable(Reg,as(Reg,reg_nullable)):-
         op_register_bitfield(_,_,Reg);
         op_indirect(_,_,Reg,_,_,_,_);
         op_indirect(_,_,_,Reg,_,_,_);
-        register_access(_,Reg,_);
+        register_read(_,Reg);
+        register_write(_,Reg);
         op_shifted_w_reg(_,_,Reg,_)
     ),
     !arch.reg_map_rule(Reg,_).
@@ -501,7 +506,7 @@ instruction_displacement_offset(EA,Index,DisplacementOffset,DispSize):-
 instruction_get_operation(EA,Operation):-
     instruction(EA,_,_,Operation,_,_,_,_,_,_).
 
-.decl instruction_get_op(ea:address, index:operand_index, operator:operand_code)
+.decl instruction_get_op(ea:address, index:operand_index, operator:operand_code) compact
 
 instruction_get_op(EA,Index,Op):-
     instruction(EA,_,_,_,Op1,Op2,Op3,Op4,_,_),
@@ -524,12 +529,35 @@ instruction_get_op(EA,Index,Op):-
     ).
 
 /**
+Reverse operand lookup used by the few analyses that discover an operand
+before its instruction address.  Keeping this separate lets Souffle release
+the reverse index before the large recursive value analyses while the normal
+EA-indexed operand relation remains live.
+*/
+.decl instruction_get_op_by_operator(operator:operand_code, ea:address, index:operand_index)
+
+instruction_get_op_by_operator(Op,EA,Index):-
+    instruction_get_op(EA,Index,Op).
+
+/**
+Test an operand value after looking up the instruction by address.  The
+bitwise identity deliberately keeps Actual unbound at the relation lookup,
+so a rare membership test scans at most four operands instead of retaining a
+second 80-million-row [EA,operator] index throughout recursive analyses.
+*/
+.decl instruction_has_op(EA:address, Expected:operand_code) inline
+
+instruction_has_op(EA,Expected):-
+    instruction_get_op(EA,_,Actual),
+    Expected = Actual bor 0.
+
+/**
 Source operands
 */
-.decl instruction_get_src_op(EA:address,Index:operand_index,Op:operand_code)
+.decl instruction_get_src_op(EA:address,Index:operand_index,Op:operand_code) compact
 
 instruction_get_src_op(EA,Index,Op):-
-    instruction_op_access(EA,Index,"R"),
+    instruction_op_read(EA,Index),
     !arch.op_access_override(EA,Index,"R",0),
     instruction_get_op(EA,Index,Op).
 
@@ -540,10 +568,10 @@ instruction_get_src_op(EA,Index,Op):-
 /**
 Destination operands
 */
-.decl instruction_get_dest_op(EA:address,Index:operand_index,Op:operand_code)
+.decl instruction_get_dest_op(EA:address,Index:operand_index,Op:operand_code) compact
 
 instruction_get_dest_op(EA,Index,Op):-
-    instruction_op_access(EA,Index,"W"),
+    instruction_op_write(EA,Index),
     !arch.op_access_override(EA,Index,"W",0),
     instruction_get_op(EA,Index,Op).
 

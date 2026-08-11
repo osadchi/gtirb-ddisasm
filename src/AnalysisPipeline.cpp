@@ -131,6 +131,11 @@ void AnalysisPipeline::loadAnalyzerXrefs(const std::string &Path)
     DatalogHints.readAnalyzerXrefs(Path);
 }
 
+void AnalysisPipeline::releaseAnalyzerScratch()
+{
+    DatalogHints.releaseAnalyzerScratch();
+}
+
 void AnalysisPipeline::notifyPassBegin(const AnalysisPass &Name)
 {
     for(auto &Listener : Listeners)
@@ -182,7 +187,8 @@ void AnalysisPipeline::run(gtirb::Context &Context, gtirb::Module &Module)
 
         if(DatalogAnalysisPass *DatalogPass = dynamic_cast<DatalogAnalysisPass *>(Pass.get()))
         {
-            DatalogHints.insert(DatalogPass->getProgram(), DatalogPass->getNameSlug());
+            DatalogHints.insert(DatalogPass->getProgram(), DatalogPass->getNameSlug(),
+                                ConsumeDatalogHintsAfterInsert);
         }
 
         notifyPassPhase(AnalysisPassPhase::ANALYZE);

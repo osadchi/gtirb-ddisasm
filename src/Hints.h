@@ -23,11 +23,11 @@
 #ifndef _HINTS_H_
 #define _HINTS_H_
 #include <cstdint>
-#include <list>
 #include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "gtirb-decoder/DatalogIO.h"
 
@@ -51,18 +51,43 @@ public:
 
     Has no effect if read() was never called.
     */
-    void insert(souffle::SouffleProgram& Program, const std::string& Namespace);
+    void insert(souffle::SouffleProgram& Program, const std::string& Namespace,
+                bool Consume = false);
+
+    /**
+    Releases analyzer-only lookup tables after all analyzer files have been read.
+
+    These tables are used to correlate the input files while loading hints and
+    are not consulted by the analysis passes themselves.
+    */
+    void releaseAnalyzerScratch();
 
 private:
+    struct AnalyzerInstruction
+    {
+        uint64_t Va;
+        uint64_t Size;
+        uint32_t MnemonicId;
+        bool InFunction;
+    };
+
     void addTuple(const std::string& Namespace, const std::string& RelationName,
                   uint32_t LineNumber, const std::string& Tuple);
+    const AnalyzerInstruction* findAnalyzerInstruction(uint64_t Va) const;
 
-    // map of (namespace -> map(relation name -> list(pair(lineno, tuple text))))
+    // map of (namespace -> map(relation name -> vector(pair(lineno, tuple text))))
+    // Analyzer exports routinely contribute millions of tuples.  Contiguous
+    // storage avoids one allocator node per textual tuple while the hints are
+    // waiting to be copied into Souffle relations.
     std::unordered_map<std::string,
-                       std::unordered_map<std::string, std::list<std::pair<uint32_t, std::string>>>>
+                       std::unordered_map<std::string,
+                                          std::vector<std::pair<uint32_t, std::string>>>>
         HintsTable;
-    std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> AnalyzerFunctionInstructions;
-    std::unordered_map<uint64_t, std::pair<uint64_t, std::string>> AnalyzerInstructions;
+    // Analyzer exports can contain tens of millions of instructions.  Keep
+    // their fixed-width lookup data contiguous instead of allocating one
+    // unordered_map node (and a duplicate function-membership node) per row.
+    std::vector<AnalyzerInstruction> AnalyzerInstructions;
+    std::unordered_map<std::string, uint32_t> AnalyzerMnemonicIds;
     // Addresses that IDA rendered as individual numeric DB directives.  A
     // later Ghidra data-unit pass uses contiguous runs as strong anti-pointer
     // evidence without relying on program-specific addresses.

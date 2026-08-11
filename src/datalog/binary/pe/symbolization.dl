@@ -388,6 +388,34 @@ labeled_data_candidate(ImageBase+Dest):-
     base_address(ImageBase),
     base_relative_symbolic_operand(_,_,Dest).
 
+// Collect the few PE analyses that require reverse operand lookup into one
+// filtered relation. The large reverse lookup then has one consumer and can
+// be released before recursive value analyses.
+.decl pe_reverse_operand_match(kind:symbol, EA:address, Index:operand_index,
+                               Op:operand_code, Value:number, Size:unsigned)
+
+pe_reverse_operand_match("JUMP",EA,Index,Op,Offset,Size):-
+    binary_format("PE"),
+    instruction_get_op_by_operator(Op,EA,Index),
+    arch.jump(EA),
+    op_indirect(Op,_,_,_,_,Offset,Size).
+
+pe_reverse_operand_match("DOS_INDIRECT",EA,Index,Op,Offset,Size):-
+    binary_format("PE"),
+    base_address(ImageBase),
+    instruction_get_op_by_operator(Op,EA,Index),
+    op_indirect(Op,_,_,_,1,Offset,Size),
+    as(Offset,address) >= ImageBase,
+    as(Offset,address) <= ImageBase + 64.
+
+pe_reverse_operand_match("DOS_IMMEDIATE",EA,Index,Op,Offset,1):-
+    binary_format("PE"),
+    base_address(ImageBase),
+    instruction_get_op_by_operator(Op,EA,Index),
+    op_immediate(Op,Offset,_),
+    as(Offset,address) >= ImageBase,
+    as(Offset,address) <= ImageBase + 64.
+
 .decl dos_header_symbolic_operand(EA:address,Dest:unsigned)
 
 symbolic_expr_from_relocation(EA+Disp_offset,Size,ImageBaseSymbol,as(Dest-ImageBase,number),Dest),
@@ -407,8 +435,7 @@ dos_header_symbolic_operand(EA+Disp_offset,Dest):-
     binary_format("PE"),
     pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase),
-    op_indirect(Op,_,_,_,1,Offset,Size),
-    instruction_get_op(EA,Op_index,Op),
+    pe_reverse_operand_match("DOS_INDIRECT",EA,Op_index,_,Offset,Size),
     instruction_displacement_offset(EA,Op_index,Disp_offset,_),
     Dest = as(Offset,address),
     Dest >= ImageBase,
@@ -419,8 +446,7 @@ dos_header_symbolic_operand(EA+Disp_offset,Dest):-
     binary_format("PE"),
     pe_image_base_symbol(ImageBaseSymbol),
     base_address(ImageBase),
-    op_immediate(Op,Offset,_),
-    instruction_get_op(EA,Op_index,Op),
+    pe_reverse_operand_match("DOS_IMMEDIATE",EA,Op_index,_,Offset,_),
     instruction_immediate_offset(EA,Op_index,Disp_offset,_),
     Size = 8,
     Dest = as(Offset,address),

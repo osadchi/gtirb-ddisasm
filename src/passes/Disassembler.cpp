@@ -24,6 +24,7 @@
 #include "Disassembler.h"
 
 #include <boost/uuid/uuid_generators.hpp>
+#include <initializer_list>
 #include <regex>
 
 #include "../AuxDataSchema.h"
@@ -287,6 +288,18 @@ std::string stripSymbolVersion(const std::string Name)
         return Name.substr(0, I);
     }
     return Name;
+}
+
+void purgeRelations(souffle::SouffleProgram &Program,
+                    std::initializer_list<const char *> Names)
+{
+    for(const char *Name : Names)
+    {
+        if(souffle::Relation *Relation = Program.getRelation(Name))
+        {
+            Relation->purge();
+        }
+    }
 }
 
 void removeEntryPoint(gtirb::Module &Module)
@@ -697,20 +710,21 @@ void buildCodeSymbolicInformation(gtirb::Module &Module, souffle::SouffleProgram
 }
 
 void buildCodeBlocks(gtirb::Context &Context, gtirb::Module &Module,
-                     souffle::SouffleProgram &Program)
+                      souffle::SouffleProgram &Program)
 {
-    auto BlockInfo =
-        convertSortedRelation<VectorByEA<BlockInformation>>("block_information", Program);
-
-    for(auto &Tuple : *Program.getRelation("refined_block"))
+    // block_information has exactly one tuple for each final refined block and
+    // already carries its size.  Stream it directly instead of duplicating the
+    // complete relation in a boost::multi_index while refined_block is walked.
+    for(auto &Tuple : *Program.getRelation("block_information"))
     {
         gtirb::Addr BlockAddress;
-        Tuple >> BlockAddress;
+        uint64_t BlockSize;
+        gtirb::Addr FirstAddress, EndAddress;
+        Tuple >> BlockAddress >> BlockSize >> FirstAddress >> EndAddress;
 
         if(auto Sections = Module.findSectionsOn(BlockAddress); !Sections.empty())
         {
             gtirb::Section &Section = *Sections.begin();
-            uint64_t BlockSize = BlockInfo.find(BlockAddress)->size;
             if(auto It = Section.findByteIntervalsOn(BlockAddress); !It.empty())
             {
                 if(gtirb::ByteInterval &ByteInterval = *It.begin(); ByteInterval.getAddress())
@@ -2944,11 +2958,25 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     removeEntryPoint(Module);
     removePreviousModuleContent(Module);
     buildInferredSymbols(Context, Module, Program);
+    purgeRelations(Program, {"inferred_symbol", "abi_intrinsic", "got_reference"});
     buildSymbolForwarding(Context, Module, Program);
+    purgeRelations(Program, {"copy_relocated_symbol"});
+    purgeRelations(Program, {"refined_block"});
     buildCodeBlocks(Context, Module, Program);
+    purgeRelations(Program, {"block_information"});
     buildDataBlocks(Context, Module, Program);
+    purgeRelations(Program,
+                   {"analyzer_image_base_offset_symbolic_expr",
+                    "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
+                    "string", "symbol_special_encoding", "data_object_boundary",
+                    "initialized_data_segment", "bss_data", "bss_section"});
     buildAlignments(Module, Program);
+    purgeRelations(Program, {"alignment"});
     buildCodeSymbolicInformation(Module, Program);
+    purgeRelations(Program,
+                   {"code_in_refined_block", "symbolic_expr",
+                    "symbolic_expr_symbol_minus_symbol", "symbolic_expr_attribute", "op_immediate",
+                    "op_indirect", "instruction"});
     retypeDelphiMetadataBlocks(Context, Module, Program);
     recoverAnalyzerMissingFunctions(Context, Module, Program);
     recoverAnalyzerCodeDataIslands(Context, Module, Program);

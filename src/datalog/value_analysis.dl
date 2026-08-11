@@ -78,7 +78,7 @@ bshru_wrapper(Lhs,Rhs,Res):-
 
 // Connect values that are stored to and then loaded from the stack.
 value_reg_edge(EALoad,Reg2,EAPrev,Reg1,1,0):-
-    stack_def_use.def_used(EAStore,[RegBaseStore,StackPosStore],EALoad,[RegBaseLoad,StackPosLoad],_),
+    stack_def_use.def_used(EAStore,[RegBaseStore,StackPosStore],EALoad,[[RegBaseLoad,StackPosLoad],_]),
     arch.store(EAStore,_,_,Reg1,RegBaseStore,"NONE",_,StackPosStore),
     arch.load(EALoad,_,_,Reg2,RegBaseLoad,"NONE",_,StackPosLoad),
     reg_def_use.def_used(EAPrev,Reg1,EAStore,_).
@@ -147,7 +147,7 @@ value_reg(EA,Reg,EA,"NONE",0,Immediate,1):-
 // load immediate from stack
 value_reg(EALoad,Reg2,EALoad,"NONE",0,Immediate,1):-
     arch.store_immediate(EAStore,_,_,Immediate,RegBaseStore,"NONE",_,StackPosStore),
-    stack_def_use.def_used(EAStore,[RegBaseStore,StackPosStore],EALoad,[RegBaseLoad,StackPosLoad],_),
+    stack_def_use.def_used(EAStore,[RegBaseStore,StackPosStore],EALoad,[[RegBaseLoad,StackPosLoad],_]),
     arch.load(EALoad,_,_,Reg2,RegBaseLoad,"NONE",_,StackPosLoad),
     def_used_for_address(EALoad,Reg2,_).
 
@@ -272,8 +272,12 @@ step_limit(12).
 
 // subsumption for value_reg:
 // for two value_reg that differ only by step count, the lower step count subsumes the other.
+// All seed facts have one step and every recursive rule only increases the step count.  A
+// one-step fact therefore cannot be dominated.  Keep that lower bound explicit so the
+// generated subsumption pass does not perform a prefix range lookup for every seed tuple.
 value_reg(EA,Reg,EA_reg1,Reg1,Multiplier,Offset,Steps1) <= value_reg(EA,Reg,EA_reg1,Reg1,Multiplier,Offset,Steps2):-
-    Steps2 <= Steps1.
+    Steps1 > 1,
+    Steps2 < Steps1.
 
 value_reg(EA,Reg,EA,Reg,1,0,1):-
     def_used_for_address(EA,Reg,_),

@@ -296,6 +296,11 @@ if(${CMAKE_CXX_COMPILER_ID} STREQUAL GNU)
   set(OPENMP_FLAGS -fopenmp)
 elseif(${CMAKE_CXX_COMPILER_ID} STREQUAL Clang)
   set(OPENMP_FLAGS -fopenmp=libgomp)
+elseif(${CMAKE_CXX_COMPILER_ID} STREQUAL MSVC)
+  # Generated Souffle code contains OpenMP regions, but without an explicit
+  # MSVC flag the pragmas are ignored and --threads silently remains
+  # single-threaded. Use the LLVM runtime shipped with current VS 2022.
+  set(OPENMP_FLAGS /openmp:llvm)
 endif()
 
 if(DDISASM_ARM_32)

@@ -74,6 +74,11 @@ public:
     void loadAnalyzerStructuredData(const std::string& Path);
     void loadAnalyzerPtrSlots(const std::string& Path);
     void loadAnalyzerXrefs(const std::string& Path);
+    void releaseAnalyzerScratch();
+    void setConsumeDatalogHintsAfterInsert(bool Enabled)
+    {
+        ConsumeDatalogHintsAfterInsert = Enabled;
+    }
 
     void run(gtirb::Context& Context, gtirb::Module& Module);
 
@@ -87,5 +92,6 @@ private:
     std::list<std::shared_ptr<AnalysisPipelineListener>> Listeners;
     std::list<std::unique_ptr<AnalysisPass>> Passes;
     HintsLoader DatalogHints;
+    bool ConsumeDatalogHintsAfterInsert = false;
 };
 #endif /* _ANALYSIS_PIPELINE_H_ */

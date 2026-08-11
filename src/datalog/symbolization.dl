@@ -812,8 +812,8 @@ analyzer_scalar_adjacent_code_pointer(EA,Val):-
 // addresses participate in this rule.
 .decl analyzer_scalar_enclosed_record_pointer(EA:address,Val:address)
 .decl analyzer_record_pointer_anchor(EA:address)
-.decl analyzer_pointer_slot_before(EA:address,Distance:unsigned)
-.decl analyzer_pointer_slot_after(EA:address,Distance:unsigned)
+.decl analyzer_pointer_slot_before_candidate(EA:address,Distance:unsigned)
+.decl analyzer_pointer_slot_after_candidate(EA:address,Distance:unsigned)
 
 analyzer_record_pointer_anchor(EA):-
     analyzer_pointer_slot(EA,_,_).
@@ -824,20 +824,23 @@ analyzer_record_pointer_anchor(EA):-
 analyzer_record_pointer_anchor(EA):-
     analyzer_pointer_to_string(EA,_).
 
-// Materialize the small neighborhood of each actual pointer slot once.  This
-// keeps the record rule indexable by EA and avoids a quadratic pair of range
-// scans for every numeric DB run in a large image.
-analyzer_pointer_slot_before(EA,Distance):-
+// Drive the bounded lookup from the much smaller set of untyped scalar
+// candidates.  Expanding every known pointer slot creates tens of millions of
+// dead neighborhood tuples in analyzer-heavy images; keeping the candidate EA
+// in the key lets Souffle probe the anchor relation at exact addresses.
+analyzer_pointer_slot_before_candidate(EA,Distance):-
     arch.pointer_size(PtSize),
-    analyzer_record_pointer_anchor(Slot),
+    analyzer_ida_numeric_byte_run(EA,PtSize),
     Distance = range(PtSize,PtSize * 16 + 1,PtSize),
-    EA = Slot + Distance.
+    Before = EA - Distance,
+    analyzer_record_pointer_anchor(Before).
 
-analyzer_pointer_slot_after(EA,Distance):-
+analyzer_pointer_slot_after_candidate(EA,Distance):-
     arch.pointer_size(PtSize),
-    analyzer_record_pointer_anchor(Slot),
+    analyzer_ida_numeric_byte_run(EA,PtSize),
     Distance = range(PtSize,PtSize * 16 + 1,PtSize),
-    EA = Slot - Distance.
+    After = EA + Distance,
+    analyzer_record_pointer_anchor(After).
 
 analyzer_scalar_enclosed_record_pointer(EA,Val):-
     binary_format("PE"),
@@ -847,11 +850,13 @@ analyzer_scalar_enclosed_record_pointer(EA,Val):-
     EA % PtSize = 0,
     data_uword(EA,PtSize,Val),
     Val % PtSize = 0,
-    analyzer_pointer_slot_before(EA,BeforeOffset),
-    analyzer_pointer_slot_after(EA,AfterOffset),
+    analyzer_pointer_slot_before_candidate(EA,BeforeOffset),
+    analyzer_pointer_slot_after_candidate(EA,AfterOffset),
     BeforeOffset + AfterOffset <= PtSize * 16,
     Before = EA - BeforeOffset,
     After = EA + AfterOffset,
+    analyzer_record_pointer_anchor(Before),
+    analyzer_record_pointer_anchor(After),
     data_segment(SegmentBegin,SegmentEnd),
     data_segment(TargetBegin,TargetEnd),
     SegmentBegin <= Before,

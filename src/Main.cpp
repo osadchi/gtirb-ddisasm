@@ -358,6 +358,13 @@ int main(int argc, char **argv)
         Pipeline.loadAnalyzerXrefs(vm["analyzer-xrefs"].as<std::string>());
     }
 
+    // Analyzer loaders use large lookup tables to correlate their TSV inputs.
+    // They are dead once all inputs are loaded.  A single-module pipeline also
+    // needs each namespace only once, so release its textual hint tuples as soon
+    // as they have been inserted into Souffle.
+    Pipeline.releaseAnalyzerScratch();
+    Pipeline.setConsumeDatalogHintsAfterInsert(ModuleCount == 1);
+
     if(vm.count("with-souffle-relations"))
     {
         Pipeline.enableSouffleOutputs();

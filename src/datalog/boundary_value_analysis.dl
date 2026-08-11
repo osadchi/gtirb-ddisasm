@@ -76,7 +76,7 @@ compare_and_jump_immediate(EA,EA,CC,Reg,0):-
         op_regdirect_contains_reg(Op,Reg)
         ;
         // Implicit register (e.g., Intel "JECXZ")
-        register_access(EA,RegIn,"R"),
+        register_read(EA,RegIn),
         reg_map(RegIn,Reg),
         !op_regdirect_contains_reg(Op,Reg)
     ).
@@ -253,7 +253,7 @@ value_reg_limit(EA_target,EA_limited,Reg,Value,LimitType):-
     code(EA_target),
     arch.load(EA_target,_,_,Reg,_,_,_,_),
     track_register(Reg),
-    instruction_get_op(EA_target,_,IndirectOp),
+    instruction_has_op(EA_target,IndirectOp),
     may_fallthrough(EA_target,EA_limited),
     code(EA_limited).
 

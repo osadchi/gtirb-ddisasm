@@ -176,7 +176,7 @@ hi_load_prop(EA,EA,Reg,Upper,"direct"):-
 hi_load_prop(RegLoadEA,EA,Reg2,Upper,"stack-restore"):-
     hi_load(EA,Reg,Upper),
     reg_def_use.def_used(EA,Reg,RegStoreEA,_),
-    stack_def_use.def_used(RegStoreEA,_,RegLoadEA,_,_),
+    stack_def_use.def_used(RegStoreEA,_,RegLoadEA,[_,_]),
     arch.load(RegLoadEA,_,_,Reg2,_,_,_,_).
 
 // Simple data-flow (e.g., move reg1, reg2)
@@ -476,7 +476,7 @@ base_addr_load(EA,NextEA,Reg,Reg2,Got_entry,as(BaseAddr,address)):-
         // ...
         // addiu $a3,$v1,%got_ofst(L)
         reg_def_use.def_used(EA,Reg,StoreEA,_),
-        stack_def_use.def_used(StoreEA,_,LoadEA,_,_),
+        stack_def_use.def_used(StoreEA,_,LoadEA,[_,_]),
         value_reg(LoadEA,Reg2,_,"NONE",_,BaseAddr,_),
         reg_def_use.def_used(LoadEA,Reg2,NextEA,_)
     ).

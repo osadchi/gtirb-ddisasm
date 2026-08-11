@@ -540,7 +540,13 @@ write portable rules.
 Maps all instructions in the instruction input relation, regardless of
 invalid(), etc.
 */
+#ifdef ARCH_ARM32
 .decl instruction_at(EA:address,Instruction:address) overridable
+#else
+// For fixed-width/non-Thumb decoders this relation is strictly diagonal.
+// Keep its binary interface but store only one address per (EA,EA) tuple.
+.decl instruction_at(EA:address,Instruction:address) overridable diagonal
+#endif
 
 instruction_at(Instruction,Instruction):-
     instruction(Instruction,_,_,_,_,_,_,_,_,_).

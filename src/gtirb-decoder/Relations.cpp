@@ -210,13 +210,13 @@ namespace souffle
 
     souffle::tuple& operator<<(souffle::tuple& T, const relations::RegisterAccess& Access)
     {
-        T << Access.Addr << Access.Register << Access.Mode;
+        T << Access.Addr << Access.Register;
         return T;
     }
 
     souffle::tuple& operator<<(souffle::tuple& T, const relations::InstructionOpAccess& Access)
     {
-        T << Access.Addr << Access.Index << Access.Mode;
+        T << Access.Addr << Access.Index;
         return T;
     }
 

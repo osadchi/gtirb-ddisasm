@@ -117,6 +117,12 @@ analysis for both registers and stack variables.
 */
 .comp AdvancedDefUsed<T> {
 
+    // BlockUsed and Var travel together through backward/forward live-use
+    // propagation. Interning the pair keeps the recursive main/delta/new
+    // relations compact. The stack analysis adds one indexed projection at
+    // its expensive def-use join instead of expanding every propagation copy.
+    .type live_use = [BlockUsed:address, Var:T]
+
     /**
     A <T> is implicitly defined by being compared to a constant and then jumping
     this definition only takes place in between the jump and the target that implies equality
@@ -147,7 +153,7 @@ analysis for both registers and stack variables.
     /**
     A Var <T> is used in the Block
     */
-    .decl used_in_block(Block:address,EA_used:address,Var:T,Index:operand_index)
+    .decl used_in_block(Block:address,EA_used:address,Var:T,Index:operand_index) inline
 
     used_in_block(Block,EA_used,Var,Index):-
         used(EA_used,Var,Index),
@@ -274,17 +280,17 @@ analysis for both registers and stack variables.
     propagate any further. Later, the relation live_var_at_prior_used() propagates
     defs forward through adjacent uses.
     */
-    .decl live_var_at_block_end(Block:address,BlockUsed:address,Var:T)
+    .decl live_var_at_block_end(Block:address,Use:live_use)
 
     // Base case
-    live_var_at_block_end(PrevBlock,Block,Var):-
+    live_var_at_block_end(PrevBlock,[Block,Var]):-
         block_next(PrevBlock,PrevBlockEnd,Block),
         live_var_used(Block,Var,_,_,_,_),
         !flow_def(PrevBlockEnd,Var,Block,_).
 
     // Recursive case
-    live_var_at_block_end(PrevBlock,BlockUsed,Var):-
-        live_var_at_block_end(Block,BlockUsed,Var),
+    live_var_at_block_end(PrevBlock,[BlockUsed,Var]):-
+        live_var_at_block_end(Block,[BlockUsed,Var]),
         !ref_in_block(Block,Var), // !flow_def is implied by !ref_in_block
         block_propagates_def(Block,Var),
         block_next(PrevBlock,_,Block).
@@ -301,11 +307,17 @@ analysis for both registers and stack variables.
 
     Forms an edge between two used() that depend on the same def.
     */
-    .decl live_var_at_prior_used(EA_used:address,BlockUsed:address,Var:T)
+    .decl live_var_at_prior_used(EA_used:address,Use:live_use)
 
-    live_var_at_prior_used(EA_used,BlockUsed,Var):-
-        live_var_at_block_end(Block,BlockUsed,Var),
-        used_in_block(Block,EA_used,Var,_),
+    live_var_at_prior_used(EA_used,[BlockUsed,Var]):-
+        live_var_at_block_end(Block,[BlockUsed,Var]),
+        // Block is bound by live_var_at_block_end.  Enumerate the few
+        // instructions in that block before looking up uses at an exact EA;
+        // looking up uses by Var first scans millions of uses in large
+        // binaries.  Keep used_in_block's global join order unchanged because
+        // its non-recursive consumers are faster when driven from used().
+        block_instruction_next(Block,EA_used,_),
+        used(EA_used,Var,_),
         // The definition must be propagated for us to connect the two uses
         // with live_var_at_prior_used. If the definition is not propagated,
         // e.g. because there is a stack adjustment, the two uses might refer
@@ -318,6 +330,7 @@ analysis for both registers and stack variables.
         // need to do used-used chaining if for a used in the same block as the
         // def).
         !defined_in_block(Block,Var).
+
 }
 
 .comp RegisterDefUse : AdvancedDefUsed<register>, BasicRegDefUse {
@@ -396,7 +409,7 @@ analysis for both registers and stack variables.
 
     // Inter-blocks def-use (explicit def)
     def_used(EA_def,VarIdentity,EA_used,Index):-
-        live_var_at_block_end(Block,BlockUsed,Var),
+        live_var_at_block_end(Block,[BlockUsed,Var]),
         live_var_def(Block,VarIdentity,Var,EA_def),
         live_var_used(BlockUsed,Var,Var,EA_used,Index,_).
 
@@ -404,7 +417,7 @@ analysis for both registers and stack variables.
 
     // Forward propagate def_used to downstream used
     def_used(EA_def,Var,Next_EA_used,NextIndex):-
-        live_var_at_prior_used(EA_used,NextUsedBlock,Var),
+        live_var_at_prior_used(EA_used,[NextUsedBlock,Var]),
         def_used(EA_def,Var,EA_used,_),
         live_var_used(NextUsedBlock,Var,Var,Next_EA_used,NextIndex,_).
 
@@ -418,6 +431,7 @@ analysis for both registers and stack variables.
 .init reg_def_use = RegisterDefUse
 
 .type stack_var = [BaseReg:register,StackPos:number]
+.type stack_use = [Var:stack_var,Index:operand_index]
 
 /**
 An offset is added to a stack pointer register at EA.
@@ -506,23 +520,32 @@ stack_base_reg_move(Block,EA,Src,Dst):-
     /**
     A stack is defined in 'EA_def' and used in 'EA_used' in the operand with index 'Index_used'
     */
-    .decl def_used(EA_def:address,VarDef:stack_var,EA_used:address,VarUsed:stack_var,Index_used:operand_index)
+    // VarUsed and Index always travel together and Index is never used to
+    // drive a lookup. Intern that pair so recursive main/delta/new tuples use
+    // four domains instead of five, while keeping both instruction addresses
+    // independently indexable for consumers.
+    .decl def_used(EA_def:address,VarDef:stack_var,EA_used:address,Use:stack_use)
 
     // Intra-block def-use
-    def_used(EA_def,Var,EA_used,Var,Index):-
+    def_used(EA_def,Var,EA_used,[Var,Index]):-
         used(EA_used,Var,Index),
         block_last_def(EA_used,EA_def,Var).
 
     // Inter-blocks def-use (explicit def)
-    def_used(EA_def,VarDef,EA_used,VarUsed,Index):-
-        live_var_at_block_end(Block,BlockUsed,Var),
+    def_used(EA_def,VarDef,EA_used,[VarUsed,Index]):-
+        live_var_at_block_end(Block,[BlockUsed,Var]),
         live_var_def(Block,VarDef,Var,EA_def),
         live_var_used(BlockUsed,Var,VarUsed,EA_used,Index,_).
 
-    .plan 1: (3, 1, 2)
+    // In the live_var_used-delta version, scan the compact propagation
+    // relation once in parallel. Unpacking its interned Use record binds
+    // BlockUsed and Var, so the delta live_var_used lookup is exact. Driving
+    // from the delta first would scan the propagation relation once per new
+    // tuple because record components are not independently indexable.
+    .plan 1: (1, 3, 2)
 
     // def in block with moves/adjustments (used may be in the same block, or propagated to this block).
-    def_used(EA_def,DefVar,EA_used,UsedVar,Index):-
+    def_used(EA_def,DefVar,EA_used,[UsedVar,Index]):-
         live_var_used_in_block(_,EA,DefVar,UsedVar,EA_used,Index,_),
         may_fallthrough(EA_def,EA),
         code_in_block(EA_def,Block),
@@ -530,9 +553,9 @@ stack_base_reg_move(Block,EA,Src,Dst):-
         def(EA_def,DefVar).
 
     // Forward propagate def_used to downstream used
-    def_used(EA_def,VarDef,Next_EA_used,VarUsed,NextIndex):-
-        live_var_at_prior_used(EA_used,NextUsedBlock,Var),
-        def_used(EA_def,VarDef,EA_used,Var,_),
+    def_used(EA_def,VarDef,Next_EA_used,[VarUsed,NextIndex]):-
+        live_var_at_prior_used(EA_used,[NextUsedBlock,Var]),
+        def_used(EA_def,VarDef,EA_used,[Var,_]),
         live_var_used(NextUsedBlock,Var,VarUsed,Next_EA_used,NextIndex,_).
 
     /**
@@ -560,7 +583,7 @@ stack_base_reg_move(Block,EA,Src,Dst):-
             adjusts_stack_in_block(Block,_,BaseReg,_);
             stack_base_reg_move(Block,_,_,BaseReg)
         ),
-        live_var_at_block_end(Block,BlockUsed,[BaseReg,StackPos]),
+        live_var_at_block_end(Block,[BlockUsed,[BaseReg,StackPos]]),
         live_var_used(BlockUsed,[BaseReg,StackPos],VarUsed,EA_used,Index,Moves),
         moves_limit(MovesLimit),
         Moves <= MovesLimit,
@@ -609,7 +632,7 @@ stack_base_reg_move(Block,EA,Src,Dst):-
 /**
  * The register 'Reg' used as an address at address 'EA'.
  */
-.decl reg_used_for(EA:address,Reg:register,Type:symbol)
+.decl reg_used_for(EA:address,Reg:register,Type:symbol) inline
 
 reg_used_for(EA,Reg,"Memory"):-
     reg_def_use.used(EA,Reg,Index),
@@ -656,6 +679,6 @@ was defined from another register %rax, then %rax was also used as an address.
 def_used_for_address(EA_def,Reg1,Type):-
     def_used_for_address(EALoad,Reg2,Type),
     arch.load(EALoad,_,_,Reg2,RegBaseLoad,"NONE",_,StackPosLoad),
-    stack_def_use.def_used(EAStore,[RegBaseStore,StackPosStore],EALoad,[RegBaseLoad,StackPosLoad],_),
+    stack_def_use.def_used(EAStore,[RegBaseStore,StackPosStore],EALoad,[[RegBaseLoad,StackPosLoad],_]),
     arch.store(EAStore,_,_,Reg1,RegBaseStore,"NONE",_,StackPosStore),
     reg_def_use.def_used(EA_def,Reg1,EAStore,_).

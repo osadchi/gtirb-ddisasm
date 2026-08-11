@@ -22,6 +22,35 @@
 //===----------------------------------------------------------------------===//
 #include "InstructionLoader.h"
 
+namespace
+{
+template <typename Access>
+void insertAccessFacts(souffle::SouffleProgram& Program, const std::string& ReadName,
+                       const std::string& WriteName, const std::vector<Access>& Data)
+{
+    auto* Read = Program.getRelation(ReadName);
+    auto* Write = Program.getRelation(WriteName);
+    for(const auto& Element : Data)
+    {
+        souffle::Relation* Relation = nullptr;
+        if(Element.Mode == "R")
+        {
+            Relation = Read;
+        }
+        else if(Element.Mode == "W")
+        {
+            Relation = Write;
+        }
+        if(Relation != nullptr)
+        {
+            souffle::tuple Row(Relation);
+            Row << Element;
+            Relation->insert(Row);
+        }
+    }
+}
+} // namespace
+
 std::string uppercase(std::string S)
 {
     std::transform(S.begin(), S.end(), S.begin(),
@@ -59,19 +88,39 @@ const std::vector<relations::RegBitFieldOp> OperandFacts::reg_bitfields() const
 }
 
 /**
-Insert BinaryFacts into the Datalog program.
+Insert instruction facts into the Datalog program.
+*/
+void InstructionLoader::insertInstructionFacts(const InstructionFacts& Instructions,
+                                               souffle::SouffleProgram& Program)
+{
+    relations::insert(Program, "instruction", Instructions.instructions());
+    relations::insert(Program, "instruction_writeback", Instructions.writeback());
+    relations::insert(Program, "instruction_cond_code", Instructions.conditionCode());
+    insertAccessFacts(Program, "instruction_op_read", "instruction_op_write",
+                      Instructions.opAccess());
+    relations::insert(Program, "invalid_op_code", Instructions.invalid());
+    relations::insert(Program, "op_shifted", Instructions.shiftedOps());
+    relations::insert(Program, "op_shifted_w_reg", Instructions.shiftedWithRegOps());
+    insertAccessFacts(Program, "register_read", "register_write",
+                      Instructions.registerAccesses());
+}
+
+void InstructionLoader::flushInstructionFacts(BinaryFacts& Facts)
+{
+    if(StreamingProgram != nullptr)
+    {
+        insertInstructionFacts(Facts.Instructions, *StreamingProgram);
+        Facts.Instructions.clear();
+    }
+}
+
+/**
+Insert the final instruction batch and module-wide operand dictionaries.
 */
 void InstructionLoader::insert(const BinaryFacts& Facts, souffle::SouffleProgram& Program)
 {
     auto& [Instructions, Operands] = Facts;
-    relations::insert(Program, "instruction", Instructions.instructions());
-    relations::insert(Program, "instruction_writeback", Instructions.writeback());
-    relations::insert(Program, "instruction_cond_code", Instructions.conditionCode());
-    relations::insert(Program, "instruction_op_access", Instructions.opAccess());
-    relations::insert(Program, "invalid_op_code", Instructions.invalid());
-    relations::insert(Program, "op_shifted", Instructions.shiftedOps());
-    relations::insert(Program, "op_shifted_w_reg", Instructions.shiftedWithRegOps());
-    relations::insert(Program, "register_access", Instructions.registerAccesses());
+    insertInstructionFacts(Instructions, Program);
     relations::insert(Program, "op_immediate", Operands.imm());
     relations::insert(Program, "op_regdirect", Operands.reg());
     relations::insert(Program, "op_fp_immediate", Operands.fp_imm());

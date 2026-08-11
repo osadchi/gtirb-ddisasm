@@ -94,8 +94,7 @@ relative_address_start(IndexTableStart,1,TableStart,Dest,"first"):-
     // Existing address table,
     relative_address_start(TableStart,Pt_size,_,_,_),
     op_indirect(Op_jmp,_,_,_,Mult,as(TableStart,number),_),
-    instruction_get_op(EA_jmp,_,Op_jmp),
-    arch.jump(EA_jmp),
+    pe_reverse_operand_match("JUMP",EA_jmp,_,Op_jmp,_,_),
     // Offset by an index loaded in a previous instruction.
     // TODO: Sometimes arguments are pushed before the JMP.
     (

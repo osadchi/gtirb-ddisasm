@@ -37,7 +37,6 @@ track_register(Reg):-
     arch.return_reg(Reg);
     arch.condition_flags_reg(Reg).
 
-
 .comp BasicDefUse<T> {
     /**
     Var is defined in this location
@@ -47,7 +46,7 @@ track_register(Reg):-
     /**
     Instruction at address 'EA' uses Var at operand index 'Index'.
     */
-    .decl used(EA:address,Var:T,Index:operand_index)
+    .decl used(EA:address,Var:T,Index:operand_index) inline
 
     /**
     A <T> is unconditionally defined at EA.
@@ -65,7 +64,7 @@ track_register(Reg):-
     // subsequent rules.
     def(EA,Reg):-
         (
-            register_access(EA,RegIn,"W"),
+            register_write(EA,RegIn),
             reg_map(RegIn,Reg),
             !arch.register_access_override(EA,Reg,"W",0)
             ;
@@ -106,9 +105,11 @@ track_register(Reg):-
         track_register(Reg).
 
     /**
-    Register name explicitly appears in an instruction operand
+    Register name explicitly appears in an instruction operand. Keep this
+    component-local so its large temporary index can be purged as soon as the
+    component's used relation has been materialised.
     */
-    .decl used_explicit(EA:address,Reg:register,Index:operand_index)
+    .decl used_explicit(EA:address,Reg:register,Index:operand_index) compact
 
     used_explicit(EA,Reg,Index):-
         instruction_get_src_op(EA,Index,Op),
@@ -127,7 +128,7 @@ track_register(Reg):-
     // Implicitly-used registers use an operand index of zero.
     used(EA,Reg,0):-
         (
-            register_access(EA,RegIn,"R"),
+            register_read(EA,RegIn),
             reg_map(RegIn,Reg),
             !arch.register_access_override(EA,Reg,"R",0)
             ;

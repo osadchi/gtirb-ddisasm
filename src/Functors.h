@@ -24,6 +24,8 @@
 #define SRC_FUNCTORS_H_
 #include <gtirb/gtirb.hpp>
 
+#include <vector>
+
 #include "souffle/SouffleInterface.h"
 
 #ifndef __has_declspec_attribute
@@ -63,6 +65,39 @@ extern "C"
 
     EXPORT uint64_t functor_choose_max(int64_t Val1, int64_t Val2, uint64_t Id1, uint64_t Id2);
 
+    // Stateful accelerator for the weighted interval scheduler in
+    // code_inference.dl.  The original Datalog implementation advanced one
+    // interval per fixed-point iteration, making large binaries require
+    // hundreds of thousands of global iterations.  These functors implement
+    // the same sorted dynamic program in one native pass.
+    EXPORT souffle::RamDomain functor_wis_register(
+        souffle::SymbolTable* SymbolTable, souffle::RecordTable* RecordTable,
+        souffle::RamDomain Start, souffle::RamDomain End,
+        souffle::RamDomain Type, souffle::RamDomain Weight);
+    EXPORT souffle::RamDomain functor_wis_finalize(
+        souffle::SymbolTable* SymbolTable, souffle::RecordTable* RecordTable,
+        souffle::RamDomain Count);
+    EXPORT souffle::RamDomain functor_wis_is_selected(
+        souffle::SymbolTable* SymbolTable, souffle::RecordTable* RecordTable,
+        souffle::RamDomain Start, souffle::RamDomain End,
+        souffle::RamDomain Type);
+    EXPORT souffle::RamDomain functor_wis_is_tie(
+        souffle::SymbolTable* SymbolTable, souffle::RecordTable* RecordTable,
+        souffle::RamDomain Start, souffle::RamDomain End,
+        souffle::RamDomain Type);
+    EXPORT souffle::RamDomain functor_wis_tie_prev_start(
+        souffle::SymbolTable* SymbolTable, souffle::RecordTable* RecordTable,
+        souffle::RamDomain Start, souffle::RamDomain End,
+        souffle::RamDomain Type);
+    EXPORT souffle::RamDomain functor_wis_tie_prev_end(
+        souffle::SymbolTable* SymbolTable, souffle::RecordTable* RecordTable,
+        souffle::RamDomain Start, souffle::RamDomain End,
+        souffle::RamDomain Type);
+    EXPORT souffle::RamDomain functor_wis_tie_prev_type(
+        souffle::SymbolTable* SymbolTable, souffle::RecordTable* RecordTable,
+        souffle::RamDomain Start, souffle::RamDomain End,
+        souffle::RamDomain Type);
+
     EXPORT int64_t functor_thumb32_branch_offset(uint32_t Instruction);
 
     /**
@@ -95,7 +130,6 @@ public:
 
 private:
     const gtirb::Module* Module = nullptr;
-
 #ifndef __EMBEDDED_SOUFFLE__
     void loadGtirb(void);
     std::unique_ptr<gtirb::Context> GtirbContext;

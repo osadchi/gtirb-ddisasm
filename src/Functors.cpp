@@ -22,9 +22,13 @@
 //===----------------------------------------------------------------------===//
 #include "Functors.h"
 
+#include <algorithm>
 #include <cassert>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "Endian.h"
 
@@ -48,6 +52,149 @@ namespace
         }
         return Signed;
     }
+
+    struct WisKey
+    {
+        uint64_t Start;
+        uint64_t End;
+        uint64_t Type;
+
+        bool operator==(const WisKey& Other) const
+        {
+            return Start == Other.Start && End == Other.End && Type == Other.Type;
+        }
+    };
+
+    struct WisKeyHash
+    {
+        std::size_t operator()(const WisKey& Key) const
+        {
+            std::size_t H = std::hash<uint64_t>{}(Key.Start);
+            H ^= std::hash<uint64_t>{}(Key.End) + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
+            H ^= std::hash<uint64_t>{}(Key.Type) + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
+            return H;
+        }
+    };
+
+    struct WisInterval
+    {
+        WisKey Key;
+        int64_t Weight;
+    };
+
+    class WeightedIntervalScheduler
+    {
+    public:
+        void reset()
+        {
+            std::lock_guard<std::mutex> Lock(Mutex);
+            Intervals.clear();
+            Selected.clear();
+            TiePrevious.clear();
+            Finalized = false;
+        }
+
+        uint64_t add(uint64_t Start, uint64_t End, uint64_t Type, int64_t Weight)
+        {
+            std::lock_guard<std::mutex> Lock(Mutex);
+            assert(!Finalized && "weighted interval registered after finalization");
+            Intervals.push_back({{Start, End, Type}, Weight});
+            return 1;
+        }
+
+        uint64_t finalize(uint64_t ExpectedCount)
+        {
+            std::lock_guard<std::mutex> Lock(Mutex);
+            if(Finalized)
+            {
+                return 1;
+            }
+
+            std::sort(Intervals.begin(), Intervals.end(), [](const auto& A, const auto& B) {
+                if(A.Key.End != B.Key.End) return A.Key.End < B.Key.End;
+                if(A.Key.Start != B.Key.Start) return A.Key.Start < B.Key.Start;
+                if(A.Key.Type != B.Key.Type) return A.Key.Type < B.Key.Type;
+                return A.Weight < B.Weight;
+            });
+            Intervals.erase(std::unique(Intervals.begin(), Intervals.end(), [](const auto& A, const auto& B) {
+                return A.Key == B.Key && A.Weight == B.Weight;
+            }), Intervals.end());
+            assert(Intervals.size() == ExpectedCount && "weighted interval registration count mismatch");
+
+            const std::size_t N = Intervals.size();
+            std::vector<int64_t> Memo(N + 1, 0);
+            std::vector<std::size_t> Prior(N + 1, 0);
+            std::vector<std::size_t> Pred(N + 1, 0);
+            std::vector<bool> IsTie(N + 1, false);
+
+            // Intervals are sorted by <end,start,type>. upper_bound over the
+            // already sorted prefix returns the last interval whose end is at
+            // most the current start, exactly matching wis_prior.
+            for(std::size_t I = 1; I <= N; ++I)
+            {
+                const uint64_t Start = Intervals[I - 1].Key.Start;
+                const auto It = std::upper_bound(
+                    Intervals.begin(), Intervals.begin() + static_cast<std::ptrdiff_t>(I - 1), Start,
+                    [](uint64_t Address, const WisInterval& Interval) {
+                        return Address < Interval.Key.End;
+                    });
+                const std::size_t P = static_cast<std::size_t>(It - Intervals.begin());
+                Prior[I] = P;
+                const int64_t LeaveWeight = Memo[I - 1];
+                const int64_t TakeWeight = Memo[P] + Intervals[I - 1].Weight;
+                IsTie[I] = LeaveWeight == TakeWeight;
+                Memo[I] = std::max(LeaveWeight, TakeWeight);
+                // Match functor_choose_max: ties choose the interval.
+                Pred[I] = LeaveWeight <= TakeWeight ? P : I - 1;
+            }
+
+            for(std::size_t I = N; I != 0; I = Pred[I])
+            {
+                // The Datalog reconstruction considers an interval selected
+                // when its predecessor equals wis_prior.  Preserve that detail
+                // even when Prior == I-1 and both alternatives share an ID.
+                if(Pred[I] == Prior[I])
+                {
+                    const WisKey& Key = Intervals[I - 1].Key;
+                    Selected.insert(Key);
+                    if(IsTie[I] && I > 1)
+                    {
+                        TiePrevious.emplace(Key, Intervals[I - 2].Key);
+                    }
+                }
+                if(Pred[I] == I)
+                {
+                    assert(!"weighted interval predecessor did not advance");
+                    break;
+                }
+            }
+
+            Finalized = true;
+            return 1;
+        }
+
+        bool isSelected(const WisKey& Key) const
+        {
+            assert(Finalized && "weighted interval queried before finalization");
+            return Selected.find(Key) != Selected.end();
+        }
+
+        const WisKey* tiePrevious(const WisKey& Key) const
+        {
+            assert(Finalized && "weighted interval queried before finalization");
+            auto It = TiePrevious.find(Key);
+            return It == TiePrevious.end() ? nullptr : &It->second;
+        }
+
+    private:
+        std::mutex Mutex;
+        std::vector<WisInterval> Intervals;
+        std::unordered_set<WisKey, WisKeyHash> Selected;
+        std::unordered_map<WisKey, WisKey, WisKeyHash> TiePrevious;
+        bool Finalized = false;
+    };
+
+    WeightedIntervalScheduler WisScheduler;
 
 } // namespace
 
@@ -211,6 +358,74 @@ uint64_t functor_choose_max(int64_t Val1, int64_t Val2, uint64_t Id1, uint64_t I
     }
 }
 
+souffle::RamDomain functor_wis_register(
+    [[maybe_unused]] souffle::SymbolTable* SymbolTable,
+    [[maybe_unused]] souffle::RecordTable* RecordTable,
+    souffle::RamDomain Start, souffle::RamDomain End,
+    souffle::RamDomain Type, souffle::RamDomain Weight)
+{
+    return static_cast<souffle::RamDomain>(WisScheduler.add(
+        static_cast<uint64_t>(Start), static_cast<uint64_t>(End),
+        static_cast<uint64_t>(Type), static_cast<int64_t>(Weight)));
+}
+
+souffle::RamDomain functor_wis_finalize(
+    [[maybe_unused]] souffle::SymbolTable* SymbolTable,
+    [[maybe_unused]] souffle::RecordTable* RecordTable,
+    souffle::RamDomain Count)
+{
+    return static_cast<souffle::RamDomain>(
+        WisScheduler.finalize(static_cast<uint64_t>(Count)));
+}
+
+souffle::RamDomain functor_wis_is_selected(
+    [[maybe_unused]] souffle::SymbolTable* SymbolTable,
+    [[maybe_unused]] souffle::RecordTable* RecordTable,
+    souffle::RamDomain Start, souffle::RamDomain End, souffle::RamDomain Type)
+{
+    return WisScheduler.isSelected({static_cast<uint64_t>(Start),
+               static_cast<uint64_t>(End), static_cast<uint64_t>(Type)}) ? 1 : 0;
+}
+
+souffle::RamDomain functor_wis_is_tie(
+    [[maybe_unused]] souffle::SymbolTable* SymbolTable,
+    [[maybe_unused]] souffle::RecordTable* RecordTable,
+    souffle::RamDomain Start, souffle::RamDomain End, souffle::RamDomain Type)
+{
+    return WisScheduler.tiePrevious({static_cast<uint64_t>(Start),
+               static_cast<uint64_t>(End), static_cast<uint64_t>(Type)}) ? 1 : 0;
+}
+
+souffle::RamDomain functor_wis_tie_prev_start(
+    [[maybe_unused]] souffle::SymbolTable* SymbolTable,
+    [[maybe_unused]] souffle::RecordTable* RecordTable,
+    souffle::RamDomain Start, souffle::RamDomain End, souffle::RamDomain Type)
+{
+    const WisKey* Prev = WisScheduler.tiePrevious({static_cast<uint64_t>(Start),
+        static_cast<uint64_t>(End), static_cast<uint64_t>(Type)});
+    return static_cast<souffle::RamDomain>(Prev ? Prev->Start : 0);
+}
+
+souffle::RamDomain functor_wis_tie_prev_end(
+    [[maybe_unused]] souffle::SymbolTable* SymbolTable,
+    [[maybe_unused]] souffle::RecordTable* RecordTable,
+    souffle::RamDomain Start, souffle::RamDomain End, souffle::RamDomain Type)
+{
+    const WisKey* Prev = WisScheduler.tiePrevious({static_cast<uint64_t>(Start),
+        static_cast<uint64_t>(End), static_cast<uint64_t>(Type)});
+    return static_cast<souffle::RamDomain>(Prev ? Prev->End : 0);
+}
+
+souffle::RamDomain functor_wis_tie_prev_type(
+    [[maybe_unused]] souffle::SymbolTable* SymbolTable,
+    [[maybe_unused]] souffle::RecordTable* RecordTable,
+    souffle::RamDomain Start, souffle::RamDomain End, souffle::RamDomain Type)
+{
+    const WisKey* Prev = WisScheduler.tiePrevious({static_cast<uint64_t>(Start),
+        static_cast<uint64_t>(End), static_cast<uint64_t>(Type)});
+    return static_cast<souffle::RamDomain>(Prev ? Prev->Type : 0);
+}
+
 // Decode the branch offset of a 32-bit THUMB branch instruction. Used to find
 // REL relocation addends. Backward compatible with THUMB-1 encoding.
 int64_t functor_thumb32_branch_offset(uint32_t Instruction)
@@ -240,6 +455,7 @@ souffle::RamDomain to_string_hex(souffle::SymbolTable* symbolTable,
 
 void FunctorContextManager::useModule(const gtirb::Module* M)
 {
+    WisScheduler.reset();
     Module = M;
 
     // Check module's byte order

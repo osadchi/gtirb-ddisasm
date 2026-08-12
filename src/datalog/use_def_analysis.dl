@@ -563,6 +563,51 @@ stack_base_reg_move(Block,EA,Src,Dst):-
     */
     .decl live_var_used_in_block(Block:address,EA:address,LiveVar:stack_var,UsedVar:stack_var,EA_used:address,Index:operand_index,Moves:unsigned)
 
+    // Walking a large basic block one instruction per fixed-point iteration
+    // makes convergence depend on the byte length of the block.  Only a
+    // definition of a stack/frame base register or of a stack slot can stop
+    // or transform this backward walk.  Materialize those events and jump to
+    // the nearest one; unrelated stack-slot events are crossed explicitly by
+    // the rule below.  This is the transitive execution of the ordinary
+    // instruction-by-instruction rule and uses only ddisasm's own facts.
+    .decl stack_event(Block:address,EA:address)
+    .decl stack_query(Block:address,EA:address)
+    .decl nearest_stack_event(Block:address,Before:address,EA:address)
+
+    stack_event(Block,EA):-
+        (
+            arch.frame_pointer(BaseReg);
+            arch.stack_pointer(BaseReg)
+        ),
+        reg_def_use.def(EA,BaseReg),
+        code_in_block(EA,Block).
+
+    stack_event(Block,EA):-
+        def(EA,[BaseReg,StackPos]),
+        code_in_block(EA,Block),
+        UNUSED(BaseReg), UNUSED(StackPos).
+
+    // Recursive propagation can begin at an original use, at an event, or
+    // immediately after an event.  Precomputing all three sets keeps the
+    // aggregate outside the recursive relation.
+    stack_query(Block,EA):-
+        used_in_block(Block,EA,[BaseReg,StackPos],_),
+        UNUSED(BaseReg), UNUSED(StackPos).
+
+    stack_query(Block,EA):-
+        stack_event(Block,EA).
+
+    stack_query(Block,AfterEvent):-
+        stack_event(Block,Event),
+        block_instruction_next(Block,Event,AfterEvent).
+
+    nearest_stack_event(Block,Before,EA):-
+        stack_query(Block,Before),
+        EA = max Candidate : {
+            stack_event(Block,Candidate),
+            Candidate < Before
+        }.
+
     /**
     Specify the number of moves of the stack register (the stack pointer or the frame pointer)
     that are tracked in the def-use stack analysis. This parameters is used to ensure rapid
@@ -593,9 +638,28 @@ stack_base_reg_move(Block,EA,Src,Dst):-
     // Propagate
     live_var_used_in_block(Block,EA,[BaseReg,StackPos],[FinalBaseReg,FinalStackPos],EA_used,Index,Moves):-
         live_var_used_in_block(Block,Next,[BaseReg,StackPos],[FinalBaseReg,FinalStackPos],EA_used,Index,Moves),
-        block_instruction_next(Block,EA,Next),
-        !reg_def_use.def(EA,BaseReg),
-        !def(EA,[BaseReg,StackPos]).
+        Next > Block,
+        !nearest_stack_event(Block,Next,_),
+        EA = Block.
+
+    // Stop immediately after the nearest event.  The existing adjustment,
+    // base-move, and definition rules process the event on the next
+    // iteration with their original semantics.
+    live_var_used_in_block(Block,AfterEvent,[BaseReg,StackPos],[FinalBaseReg,FinalStackPos],EA_used,Index,Moves):-
+        live_var_used_in_block(Block,Next,[BaseReg,StackPos],[FinalBaseReg,FinalStackPos],EA_used,Index,Moves),
+        nearest_stack_event(Block,Next,Event),
+        block_instruction_next(Block,Event,AfterEvent),
+        AfterEvent < Next.
+
+    // A definition of another stack slot is irrelevant to this live value.
+    // Cross it in one event step, exactly as the ordinary propagation rule
+    // would have done.
+    live_var_used_in_block(Block,Event,[BaseReg,StackPos],[FinalBaseReg,FinalStackPos],EA_used,Index,Moves):-
+        live_var_used_in_block(Block,AfterEvent,[BaseReg,StackPos],[FinalBaseReg,FinalStackPos],EA_used,Index,Moves),
+        stack_event(Block,Event),
+        block_instruction_next(Block,Event,AfterEvent),
+        !reg_def_use.def(Event,BaseReg),
+        !def(Event,[BaseReg,StackPos]).
 
     // Instruction adjusts the stack pointer
     live_var_used_in_block(Block,EA,[BaseReg,StackPos+Offset],UsedVar,EA_used,Index,Moves):-

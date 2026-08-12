@@ -367,34 +367,93 @@ To: the address at which the limit is active
 last_value_reg_limit(From,To,Reg,Value,LimitType,0):-
     value_reg_limit(From,To,Reg,Value,LimitType).
 
-// Simple propagation
-last_value_reg_limit(BlockEnd,BlockNext,PropagatedReg,PropagatedVal,PropagatedType,Steps+1):-
+// Compute the CFG edge reached by a propagated limit once per iteration.  The
+// conditions below used to repeat this four-way join for every alternative in
+// the disjunction.  More importantly, the block_next-delta versions joined a
+// new edge against every last_value_reg_limit tuple before checking its block.
+// Explicit plans make each semi-naive version start from its delta and follow
+// the indexed CFG path.
+.decl propagated_value_reg_limit_edge(
+    BlockEnd:address,
+    BlockNext:address,
+    Reg:register,
+    Value:number,
+    LimitType:limit_type,
+    Steps:unsigned
+)
+
+propagated_value_reg_limit_edge(
+    BlockEnd,BlockNext,PropagatedReg,PropagatedVal,PropagatedType,Steps
+):-
     step_limit_small(StepLimit),
     last_value_reg_limit(_,EA,PropagatedReg,PropagatedVal,PropagatedType,Steps),
     Steps <= StepLimit,
     code_in_block(EA,Block),
     block_next(Block,BlockEnd,BlockNext),
-    !reg_def_use.defined_in_block(Block,PropagatedReg),
-    (
-        // If there is no conditional jump at this CFG edge, then there is no new value_reg_limit.
-        !conditional_jump(BlockEnd);
-        // The conditional branch does not support generating value_reg_limit.
-        no_value_reg_limit(BlockEnd);
-        // comparison defines a different register
-        cmp_defines(BlockEnd,BlockNext,Reg), Reg != PropagatedReg;
-        // comparison defines this register, but not for this path.
-        cmp_defines(BlockEnd,DefinedNext,PropagatedReg), BlockNext != DefinedNext;
-        // A compatible value_reg_limit exists
-        value_reg_limit(BlockEnd,BlockNext,Reg,Val,Type),
-        (
-            // Different registers.
-            Reg != PropagatedReg, UNUSED(Val), UNUSED(Type);
+    !reg_def_use.defined_in_block(Block,PropagatedReg).
 
-            // The new limit is a less restrictive min or max.
-            Reg = PropagatedReg, PropagatedType = "MAX", Type = "MAX", PropagatedVal < Val;
-            Reg = PropagatedReg, PropagatedType = "MIN", Type = "MIN", PropagatedVal > Val
-        )
-    ).
+.plan 0: (2,3,4,1), 1: (4,3,2,1)
+
+// If there is no conditional jump at this CFG edge, then there is no new
+// value_reg_limit.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(BlockEnd,BlockNext,Reg,Val,Type,Steps),
+    !conditional_jump(BlockEnd).
+
+// The conditional branch does not support generating value_reg_limit.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(BlockEnd,BlockNext,Reg,Val,Type,Steps),
+    no_value_reg_limit(BlockEnd).
+
+.plan 0: (1,2), 1: (2,1)
+
+// The comparison defines a different register.
+last_value_reg_limit(BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps
+    ),
+    cmp_defines(BlockEnd,BlockNext,Reg),
+    Reg != PropagatedReg.
+
+.plan 0: (1,2), 1: (2,1)
+
+// The comparison defines this register, but not for this path.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(BlockEnd,BlockNext,Reg,Val,Type,Steps),
+    cmp_defines(BlockEnd,DefinedNext,Reg),
+    BlockNext != DefinedNext.
+
+.plan 0: (1,2), 1: (2,1)
+
+// A compatible value_reg_limit exists for a different register.
+last_value_reg_limit(BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps
+    ),
+    value_reg_limit(BlockEnd,BlockNext,Reg,_,_),
+    Reg != PropagatedReg.
+
+.plan 0: (1,2), 1: (2,1)
+
+// A compatible value_reg_limit is a less restrictive maximum.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,PropagatedVal,"MAX",Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,Reg,PropagatedVal,"MAX",Steps
+    ),
+    value_reg_limit(BlockEnd,BlockNext,Reg,Val,"MAX"),
+    PropagatedVal < Val.
+
+.plan 0: (1,2), 1: (2,1)
+
+// A compatible value_reg_limit is a less restrictive minimum.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,PropagatedVal,"MIN",Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,Reg,PropagatedVal,"MIN",Steps
+    ),
+    value_reg_limit(BlockEnd,BlockNext,Reg,Val,"MIN"),
+    PropagatedVal > Val.
+
+.plan 0: (1,2), 1: (2,1)
 
 /**
 Move or arithmetic operation on a limited register

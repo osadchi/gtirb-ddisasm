@@ -1389,8 +1389,16 @@ interval_schedule_tie(BlockA,TypeA,SizeA,BlockB,TypeB,SizeB):-
 ///
 .decl block_total_points(Block:address,Type:block_type,Size:unsigned,Points:number)
 
-block_total_points(Block,Type,Size,Points + Proportional_points):-
+// "basic point" and "size" apply exactly once to every unresolved block.
+// Fold these dense base terms directly into the total instead of materializing
+// four wide tuples per block through block_heuristic and block_points.  Keep
+// looking the values up through heuristic_weight so user overrides retain the
+// exact same semantics.
+block_total_points(Block,Type,Size,Points + Basic_points + Proportional_points + Size_points):-
     unresolved_block(Block,Type,Size),
+    heuristic_weight("basic point",SIMPLE_WEIGHT,Basic_points),
+    heuristic_weight("size",PROPORTIONAL_WEIGHT,Size_weight),
+    Size_points = as(Size,number) * Size_weight,
     Points = sum X:{block_points(Block,Type,Size,_,X,_)},
     Proportional_points = sum X:{block_points_proportional(Block,Type,Size,Mult,_), X = as(Size,number)*Mult}.
 
@@ -1532,6 +1540,12 @@ unresolved_block without causing cyclic negation.
 */
 .decl negative_block_heuristic(Block:address,Type:block_type,Size:unsigned,Instance:address,HeuristicName:symbol)
 
+// High-cardinality analyzer facts all apply once to a code block.  Store the
+// repeated block address once and encode (size,name) as a record state instead
+// of materializing five- and six-domain heuristic/point tuples.
+.type dense_block_heuristic = [Size:unsigned,HeuristicName:symbol]
+.decl dense_code_block_heuristic(Block:address,Heuristic:dense_block_heuristic) compact
+
 /**
  A block defined by its address 'Block', 'Type', and 'Size' has been assigned a heuristic 'HeuristicName'
  with weight 'Weight'. The 'Instance' field can be used to assign a single heuristic to a block multiple times,
@@ -1547,7 +1561,6 @@ A block defined by its address 'Block', 'Type', and 'Size' has been assigned a h
 */
 .decl block_points_proportional(Block:address,Type:block_type,Size:unsigned,WeightMult:number,HeuristicName:symbol)
 
-
 block_points(Block,Type,Size,Instance,Weight,HeuristicName):-
     block_heuristic(Block,Type,Size,Instance,HeuristicName),
     heuristic_weight(HeuristicName,SIMPLE_WEIGHT,Weight).
@@ -1556,13 +1569,13 @@ block_points(Block,Type,Size,Instance,Weight,HeuristicName):-
     negative_block_heuristic(Block,Type,Size,Instance,HeuristicName),
     heuristic_weight(HeuristicName,SIMPLE_WEIGHT,Weight).
 
+block_points(Block,"code",Size,0,Weight,HeuristicName):-
+    dense_code_block_heuristic(Block,[Size,HeuristicName]),
+    heuristic_weight(HeuristicName,SIMPLE_WEIGHT,Weight).
+
 block_points_proportional(Block,Type,Size,Weight,HeuristicName):-
     block_heuristic(Block,Type,Size,_,HeuristicName),
     heuristic_weight(HeuristicName,PROPORTIONAL_WEIGHT,Weight).
-
-block_heuristic(Block,Type,Size,0,"size"):-
-    unresolved_block(Block,Type,Size).
-
 
 //////////////////////////////////////////////////////////////////////
 // data block candidate heuristics
@@ -1601,30 +1614,27 @@ block_heuristic(Block,"code",BlockSize,0,"overlaps with relocation"):-
     block_candidate_boundaries(Block,"code",Start,End),
     BlockSize = End - Start.
 
-block_heuristic(Block,Type,Size,0,"basic point"):-
-    unresolved_block(Block,Type,Size).
-
 block_heuristic(Block,"code",Size,0,"code section start"):-
     unresolved_block(Block,"code",Size),
     code_section(Section),
     loaded_section(Block,_,Section).
 
-block_heuristic(Block,"code",Size,0,"analyzer code"):-
+dense_code_block_heuristic(Block,[Size,"analyzer code"]):-
     unresolved_block(Block,"code",Size),
     analyzer_code_block(Block,_).
 
-block_heuristic(Block,"code",Size,0,"analyzer flow target"):-
+dense_code_block_heuristic(Block,[Size,"analyzer flow target"]):-
     unresolved_block(Block,"code",Size),
     analyzer_flow_target(Block).
 
-block_heuristic(Block,"code",Size,0,"analyzer strong flow target"):-
+dense_code_block_heuristic(Block,[Size,"analyzer strong flow target"]):-
     unresolved_block(Block,"code",Size),
     analyzer_strong_flow_target(Block).
 
 // Both analyzers decoded the same instruction at this address, and Ghidra
 // places it in a function body.  Apply this only to unresolved code/data
 // overlaps so already-resolved code is not repartitioned into instructions.
-block_heuristic(Block,"code",Size,0,"analyzer instruction consensus"):-
+dense_code_block_heuristic(Block,[Size,"analyzer instruction consensus"]):-
     unresolved_block(Block,"code",Size),
     analyzer_consensus_instruction(Block,_).
 

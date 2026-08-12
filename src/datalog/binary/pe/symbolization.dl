@@ -247,6 +247,15 @@ base_relative_operand(EA_def1,Op_index,as(Value,address)):-
     instruction_get_operation(EA_def1,"LEA"),
     op_indirect(Op,_,_,_,_,Value,_), Value > 0.
 
+// reg_has_base_image and both def-use links are recursive in the surrounding
+// SCC.  In the two def-use delta versions the default plan starts from every
+// image-base definition, postponing the small delta until the middle/end of
+// the join.  Drive each version from its recursive delta and follow the data
+// access chain in the connected direction.
+.plan 0: (1,2,3,4,6,5,7),
+      1: (2,1,3,4,6,5,7),
+      2: (4,3,2,1,6,5,7)
+
 // Chained indirect access:
 // lea         r15,[0000000180000000h]
 //    ... Some logic that uses r15 to calculate an offset.

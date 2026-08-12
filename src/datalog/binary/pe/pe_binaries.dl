@@ -42,6 +42,12 @@
 .input pe_load_config
 .output pe_load_config
 
+// PE32+ native unwind ranges decoded from IMAGE_RUNTIME_FUNCTION_ENTRY
+// records in the exception data directory.  The loader validates the table
+// bounds and converts its RVAs to VAs directly from the input binary bytes.
+.decl pe_runtime_function(Begin:address,End:address)
+.input pe_runtime_function
+
 /**
 Table maps PE section attribute names to a bitflag.
 */

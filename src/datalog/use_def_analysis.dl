@@ -300,6 +300,27 @@ analysis for both registers and stack variables.
     // live_var_at_block_end (1).
     .plan 1: (2,1)
 
+    // Seminaive evaluation normally crosses one CFG edge per global fixed-
+    // point iteration.  Long straight-line predecessor chains therefore hold
+    // the entire analysis SCC open for hundreds or thousands of iterations.
+    // Execute four applications of the rule above at once.  The one-edge rule
+    // remains present and materializes every intermediate tuple, so this only
+    // shortens convergence; the least fixed point is unchanged.
+    live_var_at_block_end(Prev4,[BlockUsed,Var]):-
+        live_var_at_block_end(Block,[BlockUsed,Var]),
+        !ref_in_block(Block,Var),
+        block_propagates_def(Block,Var),
+        block_next(Prev1,_,Block),
+        !ref_in_block(Prev1,Var),
+        block_propagates_def(Prev1,Var),
+        block_next(Prev2,_,Prev1),
+        !ref_in_block(Prev2,Var),
+        block_propagates_def(Prev2,Var),
+        block_next(Prev3,_,Prev2),
+        !ref_in_block(Prev3,Var),
+        block_propagates_def(Prev3,Var),
+        block_next(Prev4,_,Prev3).
+
     /**
     The <T> is live at EA_used and at the beginning of BlockUsed, and
     holds the same value from the same definition. The <T> is used in

@@ -513,6 +513,10 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
 
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
+    uint64_t FunctionFallthroughCount = 0;
+    uint64_t PreviousFallthrough = 0;
+    std::string PreviousFunctionEntry;
+    bool HavePreviousFallthrough = false;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -523,6 +527,8 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         auto Row = splitTab(Line);
         std::string StartText;
         std::string SizeText;
+        std::string FunctionEntry;
+        std::string FallthroughText;
         uint64_t Start = 0;
         uint64_t Size = 0;
         if(!getField(Header, Row, "start_va", StartText) || !getField(Header, Row, "size", SizeText)
@@ -533,8 +539,23 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         addTuple(AnalyzerNamespace, "analyzer_code_block", LineNumber,
                  std::to_string(Start) + "\t" + std::to_string(Size));
         ++Count;
+
+        getField(Header, Row, "function_entry", FunctionEntry);
+        getField(Header, Row, "fallthrough", FallthroughText);
+        if(HavePreviousFallthrough && PreviousFallthrough == Start
+           && !FunctionEntry.empty() && FunctionEntry == PreviousFunctionEntry)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_function_fallthrough_block",
+                     LineNumber,
+                     std::to_string(Start) + "\t" + std::to_string(Size));
+            ++FunctionFallthroughCount;
+        }
+        HavePreviousFallthrough = parseUnsigned(FallthroughText, PreviousFallthrough);
+        PreviousFunctionEntry = FunctionEntry;
     }
     std::cerr << "Loaded analyzer code blocks: " << Count << "\n";
+    std::cerr << "Loaded analyzer intra-function fallthrough blocks: "
+              << FunctionFallthroughCount << "\n";
 }
 
 void HintsLoader::readAnalyzerInstructions(const std::string &FileName)

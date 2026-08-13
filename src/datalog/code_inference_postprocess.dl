@@ -328,6 +328,13 @@ analyzer_missing_reached_function_span(Block,Size):-
     !analyzer_ida_pointer_record_overlap(Block,Size),
     !refined_block(Block).
 
+.decl analyzer_missing_function_fallthrough_block(Block:address,Size:unsigned)
+.output analyzer_missing_function_fallthrough_block
+
+analyzer_missing_function_fallthrough_block(Block,Size):-
+    analyzer_function_fallthrough_block(Block,Size),
+    !refined_block(Block).
+
 // Preserve the exact analyzer instruction stream at addresses which did not
 // survive as final code-block starts.  The C++ postprocess uses these facts
 // only when the instructions cover a complete data island between code blocks.

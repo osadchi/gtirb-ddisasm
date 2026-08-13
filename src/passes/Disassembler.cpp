@@ -1551,6 +1551,67 @@ void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Modu
     }
 }
 
+// A Ghidra block reached by fallthrough from the preceding block in the same
+// function is executable even when interval selection retained its bytes as
+// data.  Restore only an exact whole-DataBlock match; partial carving remains
+// forbidden.
+void recoverAnalyzerFunctionFallthroughBlocks(gtirb::Context &Context,
+                                               gtirb::Module &Module,
+                                               souffle::SouffleProgram &Program)
+{
+    size_t Recovered = 0;
+    for(auto &Tuple : *Program.getRelation("analyzer_missing_function_fallthrough_block"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size == 0)
+            continue;
+        if(!Module.findCodeBlocksOn(Address).empty())
+            continue;
+
+        gtirb::DataBlock *Data = nullptr;
+        for(gtirb::DataBlock &Block : Module.findDataBlocksOn(Address))
+        {
+            if(Block.getAddress() && *Block.getAddress() == Address
+               && Block.getSize() == Size)
+            {
+                Data = &Block;
+                break;
+            }
+        }
+        if(!Data)
+            continue;
+
+        gtirb::ByteInterval *ByteInterval = Data->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress())
+            continue;
+        const uint64_t Offset = Address - *ByteInterval->getAddress();
+        auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+        auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+        std::optional<uint64_t> Alignment;
+        if(Encodings)
+            Encodings->erase(Data->getUUID());
+        if(Alignments)
+        {
+            if(auto It = Alignments->find(Data->getUUID()); It != Alignments->end())
+            {
+                Alignment = It->second;
+                Alignments->erase(It);
+            }
+        }
+        ByteInterval->removeBlock(Data);
+        gtirb::CodeBlock *Code = ByteInterval->addBlock<gtirb::CodeBlock>(
+            Context, Offset, Size, gtirb::DecodeMode::Default);
+        if(Alignment && Alignments)
+            (*Alignments)[Code->getUUID()] = *Alignment;
+        ++Recovered;
+    }
+    if(Recovered != 0)
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " analyzer intra-function fallthrough blocks as code\n";
+}
+
 // Materialize exact two-byte UD2 instructions which both analyzers decoded but
 // recursive descent retained as data.  The full-block equality requirement is
 // important: it prevents carving the byte pair out of a larger data object.
@@ -3248,6 +3309,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     retypeDelphiMetadataBlocks(Context, Module, Program);
     recoverAnalyzerMissingFunctions(Context, Module, Program);
     recoverAnalyzerCodeDataIslands(Context, Module, Program);
+    recoverAnalyzerFunctionFallthroughBlocks(Context, Module, Program);
     recoverAnalyzerUd2Blocks(Context, Module, Program);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM

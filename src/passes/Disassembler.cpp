@@ -808,7 +808,20 @@ class ModuleByteReader
 
     bool mapped(uint64_t Address, uint64_t Size = 1) const
     {
-        return read(Address, Size).has_value();
+        if(Size == 0)
+        {
+            return false;
+        }
+        auto It = std::upper_bound(
+            Intervals.begin(), Intervals.end(), Address,
+            [](uint64_t Value, const View &Interval) { return Value < Interval.Begin; });
+        if(It == Intervals.begin())
+        {
+            return false;
+        }
+        --It;
+        return It->Begin <= Address && Address < It->End
+               && Size <= It->End - Address;
     }
 
   private:
@@ -942,6 +955,57 @@ findDelphiClassPropertyRanges(const gtirb::Module &Module, const ModuleByteReade
     return Merged;
 }
 
+// Recover complete Delphi TFieldTable records.  A VMT points at the table via
+// a PE HIGHLOW relocation.  The table carries its field count and a class-type
+// table; every field then supplies a byte offset, an index into that type
+// table, and a complete ShortString name.  Validating the entire chain makes
+// the extent intrinsic to the image and rejects accidental instruction bytes.
+std::vector<std::pair<uint64_t, uint64_t>>
+findDelphiFieldTableRanges(const ModuleByteReader &Reader,
+                           const std::set<gtirb::Addr> &RelocationTargets)
+{
+    std::vector<std::pair<uint64_t, uint64_t>> Ranges;
+    for(gtirb::Addr Target : RelocationTargets)
+    {
+        const uint64_t Address = static_cast<uint64_t>(Target);
+        const auto Count = Reader.read(Address, 2);
+        const auto ClassTable = Reader.read(Address + 2, 4);
+        if(!Count || *Count == 0 || !ClassTable || !Reader.mapped(*ClassTable, 2)
+           || !Reader.mapped(Address + 6, *Count * 8))
+        {
+            continue;
+        }
+        const auto TypeCount = Reader.read(*ClassTable, 2);
+        if(!TypeCount || *TypeCount == 0
+           || !Reader.mapped(*ClassTable + 2, *TypeCount * 4))
+        {
+            continue;
+        }
+
+        uint64_t Cursor = Address + 6;
+        bool Valid = true;
+        for(uint64_t I = 0; I < *Count; ++I)
+        {
+            const auto FieldOffset = Reader.read(Cursor, 4);
+            const auto TypeIndex = Reader.read(Cursor + 4, 2);
+            const auto NameSize = Reader.read(Cursor + 6, 1);
+            if(!FieldOffset || !TypeIndex || *TypeIndex >= *TypeCount || !NameSize
+               || *NameSize == 0 || !Reader.printable(Cursor + 7, *NameSize))
+            {
+                Valid = false;
+                break;
+            }
+            Cursor += 7 + *NameSize;
+        }
+        if(Valid)
+        {
+            Ranges.emplace_back(Address, Cursor);
+        }
+    }
+    std::sort(Ranges.begin(), Ranges.end());
+    return Ranges;
+}
+
 // Retype only final, already-sized CodeBlocks that are fully contained in a
 // structurally validated Delphi metadata record.  This runs after code
 // symbolic information has been emitted so true HIGHLOW pointer expressions
@@ -1033,6 +1097,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
     const auto ClassRanges =
         findDelphiClassPropertyRanges(Module, Reader, RelocationTargets);
+    const auto FieldTableRanges =
+        findDelphiFieldTableRanges(Reader, RelocationTargets);
     std::vector<std::pair<uint64_t, uint64_t>> ShortStringRanges;
     if(IsPeIa32)
     {
@@ -1051,6 +1117,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
     }
     size_t ClassBlockCount = 0;
+    size_t FieldTableBlockCount = 0;
     size_t ShortStringBlockCount = 0;
     size_t NumericDwordBlockCount = 0;
     size_t NumericRunTailBlockCount = 0;
@@ -1277,6 +1344,19 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
 
+        auto FieldRange = std::upper_bound(
+            FieldTableRanges.begin(), FieldTableRanges.end(), Begin,
+            [](uint64_t Address, const auto &Item) { return Address < Item.first; });
+        if(FieldRange != FieldTableRanges.begin())
+        {
+            --FieldRange;
+            if(FieldRange->first <= Begin && End <= FieldRange->second
+               && RetypedBlocks.insert(*Block.getAddress()).second)
+            {
+                ++FieldTableBlockCount;
+            }
+        }
+
         // The last accidental instruction in a Delphi metadata table may
         // straddle the record's self-described end and adjacent alignment.
         // Preserve the whole final block as data only when a complete,
@@ -1498,6 +1578,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     std::cerr << "INFO: Retyped " << RetypedCount
               << " structurally validated Delphi metadata blocks as data ("
               << ClassBlockCount << " from complete tkClass records, "
+              << FieldTableBlockCount << " from complete TFieldTable records, "
               << ShortStringBlockCount << " analyzer ShortString blocks, "
               << NumericDwordBlockCount << " split numeric DWORD blocks, "
               << NumericRunTailBlockCount << " numeric data-run tail blocks, "

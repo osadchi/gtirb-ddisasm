@@ -386,6 +386,19 @@ analyzer_missing_reached_function_span(Block,Size):-
     !analyzer_ida_pointer_record_overlap(Block,Size),
     !refined_block(Block).
 
+// Delphi adjustor/dispatch thunks are sometimes embedded in RTTI-like data
+// islands.  Ghidra supplies their exact block extent, while the decoded final
+// rel32 jump independently proves both the end boundary and a real function
+// destination.  Recover the whole span when ddisasm retained only fragments.
+analyzer_missing_reached_function_span(Block,Size):-
+    analyzer_code_block(Block,Size),
+    analyzer_rel32_operand(Operand,Target,"jump"),
+    Block < Operand,
+    Operand + 4 = Block + Size,
+    analyzer_function_entry(Target),
+    !analyzer_ida_pointer_record_overlap(Block,Size),
+    !block_information(Block,Size,_,_).
+
 .decl analyzer_missing_function_fallthrough_block(Block:address,Size:unsigned)
 .output analyzer_missing_function_fallthrough_block
 

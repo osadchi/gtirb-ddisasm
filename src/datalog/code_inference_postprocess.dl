@@ -187,6 +187,18 @@ analyzer_partial_numeric_dword_candidate(Block):-
     analyzer_ghidra_instruction(Block+4,_),
     !relocation(Block,_,_,_,_,_,_).
 
+analyzer_partial_numeric_dword_candidate(Block):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    block_information(Block,4,_,_),
+    analyzer_ida_numeric(Block,Value,4),
+    Value <= 0x7f,
+    analyzer_data_xref(_,Block),
+    !analyzer_ghidra_instruction_overlaps_final_block(Block,4),
+    !analyzer_flow_target(Block),
+    !analyzer_function_entry(Block),
+    !relocation(Block,_,_,_,_,_,_).
+
 analyzer_numeric_run_tail_candidate(Block):-
     binary_format("PE"),
     binary_isa("X86"),

@@ -1816,6 +1816,13 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
         const gtirb::Addr End = Address + Size;
         std::vector<gtirb::CodeBlock *> CodeToRemove;
         std::vector<gtirb::DataBlock *> DataToRemove;
+        struct PendingDataFragment
+        {
+            gtirb::DataBlock *Source;
+            gtirb::Addr Begin;
+            uint64_t Size;
+        };
+        std::vector<PendingDataFragment> PendingDataFragments;
         bool PartialOverlap = false;
         for(gtirb::CodeBlock &Block : ByteInterval.code_blocks())
         {
@@ -1845,12 +1852,18 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
                 const gtirb::Addr BlockEnd = *Block.getAddress() + Block.getSize();
                 if(*Block.getAddress() < End && Address < BlockEnd)
                 {
-                    if(*Block.getAddress() < Address || End < BlockEnd)
-                    {
-                        PartialOverlap = true;
-                        break;
-                    }
                     DataToRemove.push_back(&Block);
+                    if(*Block.getAddress() < Address)
+                    {
+                        PendingDataFragments.push_back(
+                            {&Block, *Block.getAddress(),
+                             static_cast<uint64_t>(Address - *Block.getAddress())});
+                    }
+                    if(End < BlockEnd)
+                    {
+                        PendingDataFragments.push_back(
+                            {&Block, End, static_cast<uint64_t>(BlockEnd - End)});
+                    }
                 }
             }
         }
@@ -1862,6 +1875,34 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
 
         auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
         auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+        struct DataFragment
+        {
+            gtirb::Addr Begin;
+            uint64_t Size;
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> Alignment;
+        };
+        std::vector<DataFragment> DataFragments;
+        DataFragments.reserve(PendingDataFragments.size());
+        for(const PendingDataFragment &Pending : PendingDataFragments)
+        {
+            DataFragment Fragment{Pending.Begin, Pending.Size, std::nullopt, std::nullopt};
+            if(Encodings)
+            {
+                if(auto It = Encodings->find(Pending.Source->getUUID()); It != Encodings->end())
+                {
+                    Fragment.Encoding = It->second;
+                }
+            }
+            if(Alignments && Pending.Begin == *Pending.Source->getAddress())
+            {
+                if(auto It = Alignments->find(Pending.Source->getUUID()); It != Alignments->end())
+                {
+                    Fragment.Alignment = It->second;
+                }
+            }
+            DataFragments.push_back(std::move(Fragment));
+        }
         std::optional<uint64_t> Alignment;
         for(gtirb::CodeBlock *Block : CodeToRemove)
         {
@@ -1896,6 +1937,20 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
                 }
             }
             ByteInterval.removeBlock(Block);
+        }
+        for(const DataFragment &Fragment : DataFragments)
+        {
+            const uint64_t FragmentOffset = Fragment.Begin - *ByteInterval.getAddress();
+            gtirb::DataBlock *PreservedBlock = ByteInterval.addBlock<gtirb::DataBlock>(
+                Context, FragmentOffset, Fragment.Size);
+            if(Fragment.Encoding && Encodings)
+            {
+                (*Encodings)[PreservedBlock->getUUID()] = *Fragment.Encoding;
+            }
+            if(Fragment.Alignment && Alignments)
+            {
+                (*Alignments)[PreservedBlock->getUUID()] = *Fragment.Alignment;
+            }
         }
         const uint64_t Offset = Address - *ByteInterval.getAddress();
         gtirb::CodeBlock *RecoveredBlock = ByteInterval.addBlock<gtirb::CodeBlock>(

@@ -375,6 +375,17 @@ analyzer_missing_reached_function_span(Block,Size):-
     !analyzer_ida_pointer_record_overlap(Block,Size),
     !refined_block(Block).
 
+// IDA may collapse a small import thunk instead of printing its instruction.
+// Recover it when Ghidra reports the identical code span and an independent
+// analyzer control-flow reference reaches its entry.  Exact span agreement
+// avoids treating adjacent Delphi metadata as executable bytes.
+analyzer_missing_reached_function_span(Block,Size):-
+    analyzer_code_block(Block,Size),
+    analyzer_ida_collapsed_function(Block,Size),
+    analyzer_strong_flow_target(Block),
+    !analyzer_ida_pointer_record_overlap(Block,Size),
+    !refined_block(Block).
+
 .decl analyzer_missing_function_fallthrough_block(Block:address,Size:unsigned)
 .output analyzer_missing_function_fallthrough_block
 

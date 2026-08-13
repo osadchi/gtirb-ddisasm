@@ -1017,6 +1017,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t EmbeddedTextBlockCount = 0;
     size_t ShortStringFragmentBlockCount = 0;
     size_t PrintableWideScalarBlockCount = 0;
+    std::map<gtirb::Addr, std::vector<std::pair<uint64_t, uint64_t>>>
+        PartialShortStringCuts;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByBegin;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByEnd;
     std::set<gtirb::Addr> IncomingCfgTargets;
@@ -1053,17 +1055,31 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         {
             ++PrintableWideScalarBlockCount;
         }
-        auto ShortStringRange = std::upper_bound(
+        auto ShortStringRange = std::lower_bound(
             ShortStringRanges.begin(), ShortStringRanges.end(), Begin,
-            [](uint64_t Address, const auto &Item) { return Address < Item.first; });
+            [](const auto &Item, uint64_t Address) { return Item.first < Address; });
         if(ShortStringRange != ShortStringRanges.begin())
         {
             --ShortStringRange;
-            if(ShortStringRange->first <= Begin && End <= ShortStringRange->second
-               && RetypedBlocks.insert(*Block.getAddress()).second)
+        }
+        for(; ShortStringRange != ShortStringRanges.end() && ShortStringRange->first < End;
+            ++ShortStringRange)
+        {
+            if(ShortStringRange->second <= Begin)
             {
-                ++ShortStringBlockCount;
+                continue;
             }
+            if(ShortStringRange->first <= Begin && End <= ShortStringRange->second)
+            {
+                if(RetypedBlocks.insert(*Block.getAddress()).second)
+                {
+                    ++ShortStringBlockCount;
+                }
+                break;
+            }
+            PartialShortStringCuts[*Block.getAddress()].emplace_back(
+                std::max(Begin, ShortStringRange->first),
+                std::min(End, ShortStringRange->second));
         }
         if(IsPeIa32 && NumericDwordCandidates.count(*Block.getAddress()) != 0)
         {
@@ -1269,6 +1285,140 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         ++RetypedCount;
     }
 
+    // A validated ShortString can begin or end in the middle of an accidental
+    // x86 CodeBlock.  Partition such a block after selection, while symbols,
+    // functions, and CFG edges are still address-based Datalog facts and have
+    // not yet been attached to GTIRB nodes.  This keeps the genuine code bytes
+    // on either side as code instead of masking the entire block as data.
+    size_t SplitShortStringBlockCount = 0;
+    for(auto &[Address, Cuts] : PartialShortStringCuts)
+    {
+        auto Blocks = Module.findCodeBlocksAt(Address);
+        if(Blocks.empty())
+        {
+            continue;
+        }
+        gtirb::CodeBlock *Block = &*Blocks.begin();
+        gtirb::ByteInterval *ByteInterval = Block->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress() || Block->getSize() == 0)
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*Block->getAddress());
+        const uint64_t End = Begin + Block->getSize();
+        std::sort(Cuts.begin(), Cuts.end());
+        std::vector<std::pair<uint64_t, uint64_t>> MergedCuts;
+        for(auto [CutBegin, CutEnd] : Cuts)
+        {
+            CutBegin = std::max(CutBegin, Begin);
+            CutEnd = std::min(CutEnd, End);
+            if(CutBegin >= CutEnd)
+            {
+                continue;
+            }
+            if(MergedCuts.empty() || MergedCuts.back().second < CutBegin)
+            {
+                MergedCuts.emplace_back(CutBegin, CutEnd);
+            }
+            else
+            {
+                MergedCuts.back().second = std::max(MergedCuts.back().second, CutEnd);
+            }
+        }
+        if(MergedCuts.empty())
+        {
+            continue;
+        }
+        bool HasHighlow = false;
+        for(const auto &[CutBegin, CutEnd] : MergedCuts)
+        {
+            auto Relocation = HighlowRelocations.lower_bound(gtirb::Addr(CutBegin));
+            if(Relocation != HighlowRelocations.end() && *Relocation < gtirb::Addr(CutEnd))
+            {
+                HasHighlow = true;
+                break;
+            }
+        }
+        if(HasHighlow)
+        {
+            continue;
+        }
+
+        const uint64_t ByteIntervalAddress =
+            static_cast<uint64_t>(*ByteInterval->getAddress());
+        std::vector<uint64_t> RemoveExpressions;
+        for(const auto &[CutBegin, CutEnd] : MergedCuts)
+        {
+            const uint64_t CutOffset = CutBegin - ByteIntervalAddress;
+            const uint64_t CutEndOffset = CutEnd - ByteIntervalAddress;
+            for(auto Expression :
+                ByteInterval->findSymbolicExpressionsAtOffset(CutOffset, CutEndOffset))
+            {
+                RemoveExpressions.push_back(Expression.getOffset());
+            }
+        }
+        for(uint64_t Offset : RemoveExpressions)
+        {
+            if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+            {
+                Sizes->erase(gtirb::Offset(ByteInterval->getUUID(), Offset));
+            }
+            ByteInterval->removeSymbolicExpression(Offset);
+            ++RemovedExpressionCount;
+        }
+
+        auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+        std::optional<uint64_t> Alignment;
+        if(Alignments)
+        {
+            if(auto It = Alignments->find(Block->getUUID()); It != Alignments->end())
+            {
+                Alignment = It->second;
+                Alignments->erase(It);
+            }
+        }
+        const gtirb::DecodeMode DecodeMode = Block->getDecodeMode();
+        ByteInterval->removeBlock(Block);
+
+        uint64_t Cursor = Begin;
+        bool FirstSegment = true;
+        auto AddCode = [&](uint64_t SegmentBegin, uint64_t SegmentEnd) {
+            if(SegmentBegin >= SegmentEnd)
+            {
+                return;
+            }
+            auto *NewBlock = ByteInterval->addBlock<gtirb::CodeBlock>(
+                Context, SegmentBegin - ByteIntervalAddress, SegmentEnd - SegmentBegin,
+                DecodeMode);
+            if(FirstSegment && Alignment && Alignments)
+            {
+                (*Alignments)[NewBlock->getUUID()] = *Alignment;
+            }
+            FirstSegment = false;
+        };
+        auto AddData = [&](uint64_t SegmentBegin, uint64_t SegmentEnd) {
+            if(SegmentBegin >= SegmentEnd)
+            {
+                return;
+            }
+            auto *NewBlock = ByteInterval->addBlock<gtirb::DataBlock>(
+                Context, SegmentBegin - ByteIntervalAddress, SegmentEnd - SegmentBegin);
+            if(FirstSegment && Alignment && Alignments)
+            {
+                (*Alignments)[NewBlock->getUUID()] = *Alignment;
+            }
+            FirstSegment = false;
+        };
+        for(const auto &[CutBegin, CutEnd] : MergedCuts)
+        {
+            AddCode(Cursor, CutBegin);
+            AddData(CutBegin, CutEnd);
+            Cursor = CutEnd;
+        }
+        AddCode(Cursor, End);
+        ++SplitShortStringBlockCount;
+    }
+
     std::cerr << "INFO: Retyped " << RetypedCount
               << " structurally validated Delphi metadata blocks as data ("
               << ClassBlockCount << " from complete tkClass records, "
@@ -1279,7 +1429,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << EmbeddedTextBlockCount << " embedded text blocks, "
               << ShortStringFragmentBlockCount << " complete ShortString fragment blocks, "
               << PrintableWideScalarBlockCount
-              << " printable low-byte scalar blocks); removed "
+              << " printable low-byte scalar blocks, " << SplitShortStringBlockCount
+              << " split ShortString overlaps); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

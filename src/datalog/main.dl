@@ -234,6 +234,15 @@ binary_isa(ArchName):-
 .decl analyzer_ida_function_instruction(EA:address,Size:unsigned)
 .input analyzer_ida_function_instruction
 
+.decl analyzer_ida_procedure_start(EA:address)
+.input analyzer_ida_procedure_start
+
+.decl analyzer_ida_procedure_candidate(EA:address)
+.output analyzer_ida_procedure_candidate
+
+analyzer_ida_procedure_candidate(EA):-
+    analyzer_ida_procedure_start(EA).
+
 .decl analyzer_ida_linear_instruction(EA:address,Size:unsigned)
 .input analyzer_ida_linear_instruction
 

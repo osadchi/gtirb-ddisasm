@@ -1216,6 +1216,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByBegin;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByEnd;
     std::set<gtirb::Addr> IncomingCfgTargets;
+    std::set<gtirb::Addr> AnalyzerCodeStarts;
+    std::set<gtirb::Addr> IdaProcedureStarts;
     if(IsPeIa32)
     {
         for(const gtirb::DataBlock &DataBlock : Module.data_blocks())
@@ -1235,7 +1237,24 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             Tuple >> Source >> Target >> Conditional >> Indirect >> Type;
             IncomingCfgTargets.insert(Target);
         }
+        for(auto &Tuple : *Program.getRelation("analyzer_missing_reached_function_span"))
+        {
+            gtirb::Addr Address;
+            uint64_t Size;
+            Tuple >> Address >> Size;
+            if(Size != 0)
+            {
+                AnalyzerCodeStarts.insert(Address);
+            }
+        }
+        for(auto &Tuple : *Program.getRelation("analyzer_ida_procedure_candidate"))
+        {
+            gtirb::Addr Address;
+            Tuple >> Address;
+            IdaProcedureStarts.insert(Address);
+        }
     }
+    size_t FalsePointerRecordPrefixSplitCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -1319,6 +1338,27 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         if(IsPeIa32)
         {
+            // Delphi can place a two-DWORD metadata record immediately before
+            // a function without alignment.  IDA may print its first scalar as
+            // `dd offset` merely because its value falls inside the image, but
+            // the PE relocation table proves that neither DWORD is a pointer.
+            // Split it from following code only when both analyzers independently
+            // place executable code immediately after the complete record.
+            if(Block.getSize() > 8
+               && HighlowRelocations.count(*Block.getAddress()) == 0
+               && HighlowRelocations.count(gtirb::Addr(Begin + 4)) == 0
+               && AnalyzerCodeStarts.count(gtirb::Addr(Begin + 8)) != 0
+               && IdaProcedureStarts.count(gtirb::Addr(Begin + 8)) != 0
+               && RetypedBlocks.count(*Block.getAddress()) == 0)
+            {
+                const auto ApparentPointer = Reader.read(Begin, 4);
+                if(ApparentPointer && Reader.mapped(*ApparentPointer))
+                {
+                    PartialShortStringCuts[*Block.getAddress()].emplace_back(Begin, Begin + 8);
+                    ++FalsePointerRecordPrefixSplitCount;
+                }
+            }
+
             const auto Padding = StructurePaddingCandidates.find(*Block.getAddress());
             if(Padding != StructurePaddingCandidates.end()
                && Block.getSize() == Padding->second
@@ -1688,7 +1728,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << PrintableWideScalarBlockCount
               << " printable low-byte scalar blocks, " << PartialMetadataBlockCount
               << " complete partial-metadata blocks, " << SplitShortStringBlockCount
-              << " split ShortString overlaps); removed "
+              << " split string/metadata overlaps, " << FalsePointerRecordPrefixSplitCount
+              << " analyzer-confirmed false-pointer record prefixes); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

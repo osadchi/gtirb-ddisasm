@@ -848,6 +848,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     {
                         IdaProcedureStarts.insert(DataVa);
                         ActiveIdaProcedure = DataVa;
+                        addTuple(AnalyzerNamespace, "analyzer_ida_procedure_start",
+                                 LineNumber, std::to_string(DataVa));
                     }
                     std::string Rest = Line.substr(Colon + 1 + 8);
                     auto Comment = Rest.find(';');

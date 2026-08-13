@@ -306,6 +306,15 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_ida_structure_padding(EA:address,Size:unsigned)
 .input analyzer_ida_structure_padding
 
+.decl analyzer_ida_aligned_double_block(EA:address)
+.input analyzer_ida_aligned_double_block
+
+.decl analyzer_ida_aligned_double_candidate(EA:address)
+.output analyzer_ida_aligned_double_candidate
+
+analyzer_ida_aligned_double_candidate(EA):-
+    analyzer_ida_aligned_double_block(EA).
+
 .decl analyzer_ida_numeric_table_scalar_candidate(EA:address,Size:unsigned)
 .input analyzer_ida_numeric_table_scalar_candidate
 

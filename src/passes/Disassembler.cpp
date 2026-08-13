@@ -1118,6 +1118,9 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto IdaFloatBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_ida_float_block", Program);
     RetypedBlocks.insert(IdaFloatBlocks.begin(), IdaFloatBlocks.end());
+    auto IdaAlignedDoubleBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
+        "analyzer_ida_aligned_double_candidate", Program);
+    RetypedBlocks.insert(IdaAlignedDoubleBlocks.begin(), IdaAlignedDoubleBlocks.end());
     std::vector<std::pair<uint64_t, uint64_t>> PropertyRanges;
     for(auto &Tuple : *Program.getRelation("delphi_property_info_range"))
     {
@@ -1769,7 +1772,9 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << PrintableWideScalarBlockCount
               << " printable low-byte scalar blocks, " << WideStringBlockCount
               << " analyzer-confirmed UTF-16 blocks, " << IdaFloatBlocks.size()
-              << " analyzer-confirmed floating-point blocks, " << PartialMetadataBlockCount
+              << " analyzer-confirmed floating-point blocks, "
+              << IdaAlignedDoubleBlocks.size() << " aligned double blocks, "
+              << PartialMetadataBlockCount
               << " complete partial-metadata blocks, " << SplitShortStringBlockCount
               << " split string/metadata overlaps, " << FalsePointerRecordPrefixSplitCount
               << " analyzer-confirmed false-pointer record prefixes); removed "

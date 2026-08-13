@@ -1366,6 +1366,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     }
 
     uint64_t IdaFloatRunCount = 0;
+    uint64_t IdaAlignedFloatIslandCount = 0;
     for(size_t I = 0; I < IdaListingItems.size();)
     {
         if(!IdaListingItems[I].IsFloat)
@@ -1403,6 +1404,48 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                      std::to_string(Begin) + "\t"
                          + std::to_string(End - Begin));
             ++IdaFloatRunCount;
+
+            // IDA may place alignment bytes directly before a floating-point
+            // constant pool.  Preserve the combined island only when the two
+            // analyzers also agree that one function ends immediately before
+            // it and the next function begins immediately after it.
+            size_t PreviousIndex = I;
+            while(PreviousIndex != 0
+                  && IdaListingItems[PreviousIndex - 1].Kind == IdaListingKind::Label)
+            {
+                --PreviousIndex;
+            }
+            if(PreviousIndex != 0)
+            {
+                const auto &Alignment = IdaListingItems[PreviousIndex - 1];
+                const uint64_t IslandBegin = Alignment.Va;
+                if(Alignment.IsAlignment && Alignment.Size != 0
+                   && IslandBegin + Alignment.Size == Begin
+                   && IdaProcedureStarts.count(End) != 0)
+                {
+                    const auto FirstInside = std::lower_bound(
+                        AnalyzerInstructions.begin(), AnalyzerInstructions.end(), IslandBegin,
+                        [](const AnalyzerInstruction &Instruction, uint64_t Address) {
+                            return Instruction.Va < Address;
+                        });
+                    const bool NoInstructionInside =
+                        FirstInside == AnalyzerInstructions.end() || FirstInside->Va >= End;
+                    const bool PreviousFunctionEnds =
+                        FirstInside != AnalyzerInstructions.begin()
+                        && std::prev(FirstInside)->InFunction
+                        && std::prev(FirstInside)->Va + std::prev(FirstInside)->Size
+                               == IslandBegin;
+                    const auto *NextFunction = findAnalyzerInstruction(End);
+                    if(NoInstructionInside && PreviousFunctionEnds && NextFunction != nullptr
+                       && NextFunction->InFunction && Alignment.Size == 1
+                       && End - Begin == 8)
+                    {
+                        addTuple(AnalyzerNamespace, "analyzer_ida_aligned_double_block",
+                                 SourceLine, std::to_string(IslandBegin));
+                        ++IdaAlignedFloatIslandCount;
+                    }
+                }
+            }
         }
         I = std::max(J, I + 1);
     }
@@ -1710,6 +1753,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaBoundedCodeIslandCount << "\n";
     std::cerr << "Loaded IDA data runs: " << IdaDataRunCount << "\n";
     std::cerr << "Loaded IDA floating-point runs: " << IdaFloatRunCount << "\n";
+    std::cerr << "Loaded analyzer-bounded aligned floating-point islands: "
+              << IdaAlignedFloatIslandCount << "\n";
     std::cerr << "Loaded explicit IDA data runs: " << IdaExplicitDataRunCount << "\n";
     std::cerr << "Loaded IDA/Ghidra consensus data runs: " << IdaConsensusDataRunCount
               << "\n";

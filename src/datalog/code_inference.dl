@@ -816,6 +816,8 @@ known_block(EA,"data",Size,"IDA data directive in code"):-
 .decl analyzer_flow_in_ida_explicit_data_run(EA:address,Size:unsigned)
 .decl analyzer_function_in_ida_explicit_data_run(EA:address,Size:unsigned)
 .decl trusted_analyzer_ida_explicit_data_run(EA:address,Size:unsigned)
+.decl analyzer_ghidra_instruction_in_ida_explicit_data_run(EA:address,Size:unsigned)
+.decl analyzer_ida_data_run_between_functions(EA:address,Size:unsigned)
 
 analyzer_flow_in_ida_explicit_data_run(EA,Size):-
     analyzer_ida_explicit_data_run(EA,Size),
@@ -828,6 +830,30 @@ analyzer_function_in_ida_explicit_data_run(EA,Size):-
     analyzer_function_entry(Target),
     EA <= Target,
     Target < EA + Size.
+
+analyzer_ghidra_instruction_in_ida_explicit_data_run(EA,Size):-
+    analyzer_ida_explicit_data_run(EA,Size),
+    analyzer_ghidra_instruction(Instruction,InstructionSize),
+    EA < Instruction + InstructionSize,
+    Instruction < EA + Size.
+
+// A complete explicit IDA data run is a compiler-emitted data island when
+// both analyzers agree on the instruction ending immediately before it and
+// on the function entry immediately after it.  Requiring the exact two-sided
+// boundary avoids treating ordinary listing barriers as data evidence.
+analyzer_ida_data_run_between_functions(EA,Size):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_ida_explicit_data_run(EA,Size),
+    analyzer_ida_function_instruction(Previous,PreviousSize),
+    Previous + PreviousSize = EA,
+    analyzer_ida_procedure_start(EA + Size),
+    analyzer_function_entry(EA + Size),
+    !analyzer_ghidra_instruction_in_ida_explicit_data_run(EA,Size),
+    loaded_section(Begin,End,Section),
+    code_section(Section),
+    Begin <= EA,
+    EA + Size <= End.
 
 trusted_analyzer_ida_explicit_data_run(EA,Size):-
     binary_format("PE"),
@@ -845,6 +871,10 @@ trusted_analyzer_ida_explicit_data_run(EA,Size):-
 data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"analyzer-anchored IDA data run"):-
     trusted_analyzer_ida_explicit_data_run(EA,Size).
+
+data_block_candidate(EA,Size),
+known_block(EA,"data",Size,"analyzer-bounded IDA data island"):-
+    analyzer_ida_data_run_between_functions(EA,Size).
 
 // IDA's `dd offset` and a PE base-relocation independently prove that these
 // four bytes are a pointer, even when their byte pattern decodes as x86 code.
@@ -1464,6 +1494,13 @@ discarded_block(Block,"code",Size,"analyzer-anchored IDA data run",0):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg,
     trusted_analyzer_ida_explicit_data_run(Data,DataSize),
+    Beg < Data + DataSize,
+    Data < End.
+
+discarded_block(Block,"code",Size,"analyzer-bounded IDA data island",0):-
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg,
+    analyzer_ida_data_run_between_functions(Data,DataSize),
     Beg < Data + DataSize,
     Data < End.
 

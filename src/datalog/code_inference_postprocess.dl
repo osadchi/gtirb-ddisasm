@@ -88,8 +88,14 @@
 .decl analyzer_absolute_operand_final(EA:address,Target:address)
 .output analyzer_absolute_operand_final
 
+.decl analyzer_rel32_operand_final(EA:address,Target:address,Kind:symbol)
+.output analyzer_rel32_operand_final
+
 analyzer_absolute_operand_final(EA,Target):-
     analyzer_absolute_operand(EA,Target).
+
+analyzer_rel32_operand_final(EA,Target,Kind):-
+    analyzer_rel32_operand(EA,Target,Kind).
 
 delphi_property_info_candidate(EA,NameSize):-
     binary_format("PE"),

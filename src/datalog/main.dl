@@ -267,6 +267,9 @@ binary_isa(ArchName):-
 .decl analyzer_absolute_operand(EA:address,Target:address)
 .input analyzer_absolute_operand
 
+.decl analyzer_rel32_operand(EA:address,Target:address,Kind:symbol)
+.input analyzer_rel32_operand
+
 .decl analyzer_immediate_address(EA:address)
 .input analyzer_immediate_address
 

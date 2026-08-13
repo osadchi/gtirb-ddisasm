@@ -1828,6 +1828,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t DataObjectAddressCount = 0;
     uint64_t ComputedJumpCount = 0;
     uint64_t AbsoluteOperandCount = 0;
+    uint64_t Rel32OperandCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -1912,6 +1913,32 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                 ++AbsoluteOperandCount;
             }
         }
+        if(FromKind == "code" && ToSection == ".text"
+           && getField(Header, Row, "instr_size", InstructionSizeText)
+           && getField(Header, Row, "instr_bytes", InstructionBytes)
+           && parseUnsigned(InstructionSizeText, InstructionSize) && InstructionSize == 5
+           && InstructionBytes.size() == 10
+           && (InstructionBytes.substr(0, 2) == "E8"
+               || InstructionBytes.substr(0, 2) == "E9"))
+        {
+            uint64_t RawDisplacement = 0;
+            if(parseLittleEndianHexValue(InstructionBytes.substr(2), 4, RawDisplacement))
+            {
+                const int64_t Displacement =
+                    static_cast<int64_t>(static_cast<int32_t>(RawDisplacement));
+                const uint64_t DecodedTarget =
+                    static_cast<uint64_t>(static_cast<int64_t>(From + 5) + Displacement);
+                if(DecodedTarget == Target)
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_rel32_operand", LineNumber,
+                             std::to_string(From + 1) + "\t" + std::to_string(Target)
+                                 + "\t"
+                                 + (InstructionBytes.substr(0, 2) == "E8" ? "call"
+                                                                            : "jump"));
+                    ++Rel32OperandCount;
+                }
+            }
+        }
         if(FromKind == "code" && ToSection == ".text" && RefType == "COMPUTED_JUMP")
         {
             addTuple(AnalyzerNamespace, "analyzer_computed_jump_target", LineNumber,
@@ -1940,6 +1967,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer data object addresses: " << DataObjectAddressCount << "\n";
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";
     std::cerr << "Loaded analyzer absolute operands: " << AbsoluteOperandCount << "\n";
+    std::cerr << "Loaded analyzer rel32 operands: " << Rel32OperandCount << "\n";
 }
 
 void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace,

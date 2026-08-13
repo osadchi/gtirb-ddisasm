@@ -91,11 +91,22 @@
 .decl analyzer_rel32_operand_final(EA:address,Target:address,Kind:symbol)
 .output analyzer_rel32_operand_final
 
+.decl analyzer_missing_exact_ud2(EA:address)
+.output analyzer_missing_exact_ud2
+
 analyzer_absolute_operand_final(EA,Target):-
     analyzer_absolute_operand(EA,Target).
 
 analyzer_rel32_operand_final(EA,Target,Kind):-
     analyzer_rel32_operand(EA,Target,Kind).
+
+// UD2 is an intentional, architecturally defined trap instruction frequently
+// used for unreachable paths.  Exact agreement by Ghidra and IDA distinguishes
+// it from an accidental 0F 0B byte pair in data.
+analyzer_missing_exact_ud2(EA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_exact_instruction(EA,2).
 
 delphi_property_info_candidate(EA,NameSize):-
     binary_format("PE"),

@@ -1551,6 +1551,57 @@ void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Modu
     }
 }
 
+// Materialize exact two-byte UD2 instructions which both analyzers decoded but
+// recursive descent retained as data.  The full-block equality requirement is
+// important: it prevents carving the byte pair out of a larger data object.
+void recoverAnalyzerUd2Blocks(gtirb::Context &Context, gtirb::Module &Module,
+                              souffle::SouffleProgram &Program)
+{
+    size_t Recovered = 0;
+    for(auto &Tuple : *Program.getRelation("analyzer_missing_exact_ud2"))
+    {
+        gtirb::Addr Address;
+        Tuple >> Address;
+        if(!Module.findCodeBlocksOn(Address).empty())
+            continue;
+
+        gtirb::DataBlock *Data = nullptr;
+        for(gtirb::DataBlock &Block : Module.findDataBlocksOn(Address))
+        {
+            if(Block.getAddress() && *Block.getAddress() == Address && Block.getSize() == 2)
+            {
+                Data = &Block;
+                break;
+            }
+        }
+        if(!Data)
+            continue;
+        gtirb::ByteInterval *ByteInterval = Data->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress())
+            continue;
+        const uint64_t Offset = Address - *ByteInterval->getAddress();
+        if(Offset + 2 > ByteInterval->getInitializedSize())
+            continue;
+        const uint8_t *Bytes = ByteInterval->rawBytes<const uint8_t>();
+        if(Bytes[Offset] != 0x0f || Bytes[Offset + 1] != 0x0b)
+            continue;
+
+        auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+        auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+        if(Encodings)
+            Encodings->erase(Data->getUUID());
+        if(Alignments)
+            Alignments->erase(Data->getUUID());
+        ByteInterval->removeBlock(Data);
+        ByteInterval->addBlock<gtirb::CodeBlock>(Context, Offset, 2,
+                                                 gtirb::DecodeMode::Default);
+        ++Recovered;
+    }
+    if(Recovered != 0)
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " analyzer-confirmed UD2 blocks as code\n";
+}
+
 // An absolute address stored in PE32 data must be covered by a HIGHLOW base
 // relocation when the image has a relocation table.  This remains true for
 // Delphi metadata and literal pools placed in executable sections: the loader
@@ -3197,6 +3248,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     retypeDelphiMetadataBlocks(Context, Module, Program);
     recoverAnalyzerMissingFunctions(Context, Module, Program);
     recoverAnalyzerCodeDataIslands(Context, Module, Program);
+    recoverAnalyzerUd2Blocks(Context, Module, Program);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus

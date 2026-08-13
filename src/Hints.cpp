@@ -69,6 +69,7 @@ struct IdaListingItem
     bool IsOffsetDword = false;
     bool IsStructure = false;
     bool IsAlignment = false;
+    bool IsFloat = false;
     uint64_t Size = 0;
 };
 
@@ -251,6 +252,41 @@ uint64_t countIdaDwordOperands(const std::string &Operands)
         ++Count;
     }
     return Count;
+}
+
+bool parseIdaFloatOperands(const std::string &Operands, uint64_t &Count)
+{
+    std::stringstream OperandStream(Operands);
+    std::string Operand;
+    Count = 0;
+    while(std::getline(OperandStream, Operand, ','))
+    {
+        Operand = trimWhitespace(std::move(Operand));
+        if(Operand.empty()
+           || Operand.find_first_of(".eE") == std::string::npos)
+        {
+            Count = 0;
+            return false;
+        }
+        try
+        {
+            size_t Pos = 0;
+            const double Parsed = std::stod(Operand, &Pos);
+            (void)Parsed;
+            if(Pos != Operand.size())
+            {
+                Count = 0;
+                return false;
+            }
+        }
+        catch(const std::exception &)
+        {
+            Count = 0;
+            return false;
+        }
+        ++Count;
+    }
+    return Count != 0;
 }
 
 // Return the byte length of a self-contained, NUL-terminated ASCII DB
@@ -1023,6 +1059,22 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                             break;
                         }
 
+                        if(UpperToken == "DD" || UpperToken == "DQ" || UpperToken == "DT")
+                        {
+                            std::streampos OperandPosition = Tokens.tellg();
+                            std::string Operands;
+                            std::getline(Tokens, Operands);
+                            uint64_t FloatCount = 0;
+                            if(parseIdaFloatOperands(Operands, FloatCount)
+                               && !IdaListingItems.empty()
+                               && IdaListingItems.back().Va == DataVa)
+                            {
+                                IdaListingItems.back().IsFloat = true;
+                            }
+                            Tokens.clear();
+                            Tokens.seekg(OperandPosition);
+                        }
+
                         if(UpperToken != "DD")
                         {
                             continue;
@@ -1311,6 +1363,48 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     for(const auto &Entry : AnalyzerInstructions)
     {
         AnalyzerInstructionVas.push_back(Entry.Va);
+    }
+
+    uint64_t IdaFloatRunCount = 0;
+    for(size_t I = 0; I < IdaListingItems.size();)
+    {
+        if(!IdaListingItems[I].IsFloat)
+        {
+            ++I;
+            continue;
+        }
+        const uint64_t Begin = IdaListingItems[I].Va;
+        const uint32_t SourceLine = IdaListingItems[I].Line;
+        size_t J = I + 1;
+        while(J < IdaListingItems.size())
+        {
+            if(IdaListingItems[J].Kind == IdaListingKind::Label
+               || IdaListingItems[J].IsFloat)
+            {
+                ++J;
+                continue;
+            }
+            break;
+        }
+        if(J < IdaListingItems.size())
+        {
+            uint64_t End = IdaListingItems[J].Va;
+            const auto Procedure = IdaProcedureStarts.upper_bound(Begin);
+            if(Procedure != IdaProcedureStarts.end())
+            {
+                End = std::min(End, *Procedure);
+            }
+            if(End <= Begin || End - Begin > 4096)
+            {
+                I = std::max(J, I + 1);
+                continue;
+            }
+            addTuple(AnalyzerNamespace, "analyzer_ida_float_run", SourceLine,
+                     std::to_string(Begin) + "\t"
+                         + std::to_string(End - Begin));
+            ++IdaFloatRunCount;
+        }
+        I = std::max(J, I + 1);
     }
 
     // IDA structure instances are explicit data objects.  Preserve only the
@@ -1615,6 +1709,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded bounded IDA/Ghidra-disputed code islands: "
               << IdaBoundedCodeIslandCount << "\n";
     std::cerr << "Loaded IDA data runs: " << IdaDataRunCount << "\n";
+    std::cerr << "Loaded IDA floating-point runs: " << IdaFloatRunCount << "\n";
     std::cerr << "Loaded explicit IDA data runs: " << IdaExplicitDataRunCount << "\n";
     std::cerr << "Loaded IDA/Ghidra consensus data runs: " << IdaConsensusDataRunCount
               << "\n";

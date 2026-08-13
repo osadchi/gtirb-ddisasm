@@ -87,6 +87,12 @@
 .decl analyzer_printable_wide_scalar_block(Block:address)
 .output analyzer_printable_wide_scalar_block
 
+.decl analyzer_ida_float_block(Block:address)
+.output analyzer_ida_float_block
+
+.decl analyzer_ida_referenced_float(Data:address,DataSize:unsigned,Block:address)
+.decl analyzer_ida_float_pool_between_functions(Data:address,DataSize:unsigned)
+
 .decl analyzer_ghidra_instruction_overlaps_final_block(Block:address,Size:unsigned)
 
 .decl analyzer_absolute_operand_final(EA:address,Target:address)
@@ -395,6 +401,30 @@ analyzer_printable_wide_scalar_block(Block):-
     Expression < End,
     !relocation(Expression,_,_,_,_,_,_),
     !analyzer_ghidra_instruction_overlaps_final_block(Block,2).
+
+analyzer_ida_referenced_float(Data,DataSize,Block):-
+    analyzer_ida_float_run(Data,DataSize),
+    analyzer_absolute_operand(_,Block),
+    Data <= Block,
+    Block < Data + DataSize.
+
+analyzer_ida_float_pool_between_functions(Data,DataSize):-
+    analyzer_ida_float_run(Data,DataSize),
+    analyzer_ida_collapsed_function(Previous,PreviousSize),
+    Previous + PreviousSize = Data,
+    analyzer_ida_collapsed_function(Data + DataSize,_).
+
+analyzer_ida_float_block(Block):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    block_information(Block,BlockSize,_,_),
+    analyzer_ida_float_pool_between_functions(Data,DataSize),
+    Data <= Block,
+    Block + BlockSize <= Data + DataSize,
+    Count = count : { analyzer_ida_referenced_float(Data,DataSize,_) },
+    Count >= 4,
+    analyzer_absolute_operand(_,Block),
+    !analyzer_ghidra_instruction_overlaps_final_block(Block,BlockSize).
 
 /**
 Blocks are either contiguous or separated by data segments

@@ -853,7 +853,10 @@ known_block(EA,"data",4,"IDA relocated pointer in code"):-
     binary_format("PE"),
     analyzer_ida_offset_dword(EA),
     relocation(EA,"HIGHLOW",_,_,_,_,_),
-    !analyzer_ghidra_instruction(EA,_),
+    (
+        !analyzer_ghidra_instruction(EA,_);
+        analyzer_ghidra_instruction(EA,1)
+    ),
     loaded_section(Begin,End,Section),
     code_section(Section),
     Begin <= EA,

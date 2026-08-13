@@ -958,6 +958,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_partial_numeric_dword_candidate", Program);
     auto NumericRunTailCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_numeric_run_tail_candidate", Program);
+    auto PrintableWideScalarBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
+        "analyzer_printable_wide_scalar_block", Program);
     std::map<gtirb::Addr, uint64_t> StructurePaddingCandidates;
     for(auto &Tuple : *Program.getRelation("analyzer_structure_padding_candidate"))
     {
@@ -1014,6 +1016,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t StructurePaddingBlockCount = 0;
     size_t EmbeddedTextBlockCount = 0;
     size_t ShortStringFragmentBlockCount = 0;
+    size_t PrintableWideScalarBlockCount = 0;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByBegin;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByEnd;
     std::set<gtirb::Addr> IncomingCfgTargets;
@@ -1045,6 +1048,11 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
         const uint64_t End = Begin + Block.getSize();
+        if(IsPeIa32 && PrintableWideScalarBlocks.count(*Block.getAddress()) != 0
+           && RetypedBlocks.insert(*Block.getAddress()).second)
+        {
+            ++PrintableWideScalarBlockCount;
+        }
         auto ShortStringRange = std::upper_bound(
             ShortStringRanges.begin(), ShortStringRanges.end(), Begin,
             [](uint64_t Address, const auto &Item) { return Address < Item.first; });
@@ -1269,8 +1277,9 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << NumericRunTailBlockCount << " numeric data-run tail blocks, "
               << StructurePaddingBlockCount << " structure-padding blocks, "
               << EmbeddedTextBlockCount << " embedded text blocks, "
-              << ShortStringFragmentBlockCount
-              << " complete ShortString fragment blocks); removed "
+              << ShortStringFragmentBlockCount << " complete ShortString fragment blocks, "
+              << PrintableWideScalarBlockCount
+              << " printable low-byte scalar blocks); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 

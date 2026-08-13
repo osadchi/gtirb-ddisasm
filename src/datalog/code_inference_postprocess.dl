@@ -80,6 +80,11 @@
 .decl analyzer_missing_procedure_instruction(EA:address,Size:unsigned)
 .output analyzer_missing_procedure_instruction
 
+.decl analyzer_printable_wide_scalar_block(Block:address)
+.output analyzer_printable_wide_scalar_block
+
+.decl analyzer_ghidra_instruction_overlaps_final_block(Block:address,Size:unsigned)
+
 delphi_property_info_candidate(EA,NameSize):-
     binary_format("PE"),
     binary_isa("X86"),
@@ -306,6 +311,30 @@ analyzer_missing_reached_function_span(Block,Size):-
 analyzer_missing_procedure_instruction(EA,Size):-
     analyzer_ida_function_instruction(EA,Size),
     !refined_block(EA).
+
+analyzer_ghidra_instruction_overlaps_final_block(Block,Size):-
+    block_information(Block,Size,_,_),
+    analyzer_ghidra_instruction(Instruction,InstructionSize),
+    Block < Instruction + InstructionSize,
+    Instruction < Block + Size.
+
+// Delphi metadata frequently stores an ASCII enum/tag value in the low byte
+// of a four-byte scalar.  If interval selection decodes the first two bytes as
+// code, the trailing NUL becomes part of a bogus absolute operand.  IDA's
+// numeric item, Ghidra's lack of any overlapping instruction, and the absence
+// of a PE relocation jointly prove this exact two-byte final block is data.
+analyzer_printable_wide_scalar_block(Block):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    block_information(Block,2,_,End),
+    analyzer_ida_numeric(Block,Value,4),
+    32 <= Value,
+    Value <= 126,
+    symbolic_expr(Expression,_,_,_),
+    Block <= Expression,
+    Expression < End,
+    !relocation(Expression,_,_,_,_,_,_),
+    !analyzer_ghidra_instruction_overlaps_final_block(Block,2).
 
 /**
 Blocks are either contiguous or separated by data segments

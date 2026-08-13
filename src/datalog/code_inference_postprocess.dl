@@ -51,6 +51,7 @@
 .decl delphi_property_info_candidate(EA:address,NameSize:unsigned)
 .decl delphi_property_printable_prefix(EA:address,NameSize:unsigned,Count:unsigned)
 .decl delphi_property_info_range(EA:address,Size:unsigned)
+.output delphi_property_info_range
 .decl analyzer_retyped_delphi_property_block(Block:address)
 .output analyzer_retyped_delphi_property_block
 

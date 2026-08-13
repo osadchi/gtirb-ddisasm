@@ -960,6 +960,47 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_numeric_run_tail_candidate", Program);
     auto PrintableWideScalarBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_printable_wide_scalar_block", Program);
+    std::vector<std::pair<uint64_t, uint64_t>> PropertyRanges;
+    for(auto &Tuple : *Program.getRelation("delphi_property_info_range"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            const uint64_t Begin = static_cast<uint64_t>(Address);
+            PropertyRanges.emplace_back(Begin, Begin + Size);
+        }
+    }
+    std::sort(PropertyRanges.begin(), PropertyRanges.end());
+    std::vector<std::pair<uint64_t, uint64_t>> MergedPropertyRanges;
+    for(const auto &Range : PropertyRanges)
+    {
+        if(MergedPropertyRanges.empty()
+           || MergedPropertyRanges.back().second < Range.first)
+        {
+            MergedPropertyRanges.push_back(Range);
+        }
+        else
+        {
+            MergedPropertyRanges.back().second =
+                std::max(MergedPropertyRanges.back().second, Range.second);
+        }
+    }
+    PropertyRanges = std::move(MergedPropertyRanges);
+    std::vector<std::pair<uint64_t, uint64_t>> AnalyzerInstructionRanges;
+    for(auto &Tuple : *Program.getRelation("analyzer_ghidra_instruction"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            const uint64_t Begin = static_cast<uint64_t>(Address);
+            AnalyzerInstructionRanges.emplace_back(Begin, Begin + Size);
+        }
+    }
+    std::sort(AnalyzerInstructionRanges.begin(), AnalyzerInstructionRanges.end());
     std::map<gtirb::Addr, uint64_t> StructurePaddingCandidates;
     for(auto &Tuple : *Program.getRelation("analyzer_structure_padding_candidate"))
     {
@@ -1017,6 +1058,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t EmbeddedTextBlockCount = 0;
     size_t ShortStringFragmentBlockCount = 0;
     size_t PrintableWideScalarBlockCount = 0;
+    size_t PartialMetadataBlockCount = 0;
     std::map<gtirb::Addr, std::vector<std::pair<uint64_t, uint64_t>>>
         PartialShortStringCuts;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByBegin;
@@ -1234,6 +1276,40 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 ++ClassBlockCount;
             }
         }
+
+        // The last accidental instruction in a Delphi metadata table may
+        // straddle the record's self-described end and adjacent alignment.
+        // Preserve the whole final block as data only when a complete,
+        // structurally validated metadata record intersects it and Ghidra has
+        // no instruction overlapping any byte of the block.  This avoids
+        // inventing an artificial split at a padding byte while still keeping
+        // analyzer-confirmed code intact.
+        if(IsPeIa32 && RetypedBlocks.count(*Block.getAddress()) == 0)
+        {
+            auto Intersects = [&](const auto &Ranges) {
+                auto It = std::lower_bound(
+                    Ranges.begin(), Ranges.end(), Begin,
+                    [](const auto &Item, uint64_t Address) {
+                        return Item.second <= Address;
+                    });
+                return It != Ranges.end() && It->first < End
+                       && !(It->first <= Begin && End <= It->second);
+            };
+            const bool MetadataOverlap = Intersects(PropertyRanges);
+            auto Instruction = std::lower_bound(
+                AnalyzerInstructionRanges.begin(), AnalyzerInstructionRanges.end(), Begin,
+                [](const auto &Item, uint64_t Address) {
+                    return Item.second <= Address;
+                });
+            const bool HasAnalyzerInstruction =
+                Instruction != AnalyzerInstructionRanges.end()
+                && Instruction->first < End;
+            if(MetadataOverlap && !HasAnalyzerInstruction
+               && RetypedBlocks.insert(*Block.getAddress()).second)
+            {
+                ++PartialMetadataBlockCount;
+            }
+        }
     }
     if(RetypedBlocks.empty())
     {
@@ -1429,7 +1505,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << EmbeddedTextBlockCount << " embedded text blocks, "
               << ShortStringFragmentBlockCount << " complete ShortString fragment blocks, "
               << PrintableWideScalarBlockCount
-              << " printable low-byte scalar blocks, " << SplitShortStringBlockCount
+              << " printable low-byte scalar blocks, " << PartialMetadataBlockCount
+              << " complete partial-metadata blocks, " << SplitShortStringBlockCount
               << " split ShortString overlaps); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }

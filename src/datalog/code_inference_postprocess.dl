@@ -69,6 +69,9 @@
 .decl analyzer_partial_numeric_dword_candidate(Block:address)
 .output analyzer_partial_numeric_dword_candidate
 
+.decl analyzer_scalar_procedure_prefix(Prefix:address,Procedure:address)
+.output analyzer_scalar_procedure_prefix
+
 .decl analyzer_numeric_run_tail_candidate(Block:address)
 .output analyzer_numeric_run_tail_candidate
 
@@ -302,6 +305,28 @@ block_information(Block,BlockSize,FirstEA,FirstEA+BlockSize):-
     arch.instruction_at(FirstEA,Block),
     instruction(LastInst,InsnSize,_,_,_,_,_,_,_,_),
     BlockSize = LastInst + InsnSize - Block.
+
+// IDA's explicit procedure boundary independently proves that a standalone
+// low scalar immediately before it is data, but only when final interval
+// selection actually absorbed both into one code block.  Keeping this as an
+// output fact lets the GTIRB post-pass split the block without perturbing the
+// symbolization fixed point.
+analyzer_scalar_procedure_prefix(Prefix,Prefix+4):-
+    binary_format("PE"),
+    block_information(Prefix,BlockSize,_,_),
+    BlockSize > 4,
+    analyzer_ida_numeric(Prefix,Value,4),
+    Value <= 0x7f,
+    analyzer_ida_procedure_candidate(Prefix+4),
+    data_byte(Prefix-8,0xff),
+    data_byte(Prefix-7,0xff),
+    data_byte(Prefix-6,0xff),
+    data_byte(Prefix-5,0xff),
+    data_byte(Prefix-4,1),
+    data_byte(Prefix-3,0),
+    data_byte(Prefix-2,0),
+    data_byte(Prefix-1,0),
+    !relocation(Prefix,_,_,_,_,_,_).
 
 analyzer_retyped_delphi_property_block(Block):-
     block_information(Block,BlockSize,_,_),

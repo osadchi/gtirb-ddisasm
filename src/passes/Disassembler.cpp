@@ -1102,6 +1102,13 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_partial_short_string_candidate", Program);
     auto NumericDwordCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_partial_numeric_dword_candidate", Program);
+    std::map<gtirb::Addr, gtirb::Addr> ScalarProcedurePrefixes;
+    for(auto &Tuple : *Program.getRelation("analyzer_scalar_procedure_prefix"))
+    {
+        gtirb::Addr Prefix, Procedure;
+        Tuple >> Prefix >> Procedure;
+        ScalarProcedurePrefixes.emplace(Prefix, Procedure);
+    }
     auto NumericRunTailCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_numeric_run_tail_candidate", Program);
     auto PrintableWideScalarBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
@@ -1329,6 +1336,13 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                     }
                 }
             }
+        }
+        if(IsPeIa32 && Block.getSize() > 4
+           && ScalarProcedurePrefixes.count(*Block.getAddress()) != 0
+           && RetypedBlocks.count(*Block.getAddress()) == 0)
+        {
+            PartialShortStringCuts[*Block.getAddress()].emplace_back(Begin, Begin + 4);
+            ++NumericDwordBlockCount;
         }
         if(IsPeIa32 && Block.getSize() == 4
            && NumericRunTailCandidates.count(*Block.getAddress()) != 0

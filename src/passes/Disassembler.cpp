@@ -1113,6 +1113,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_numeric_run_tail_candidate", Program);
     auto PrintableWideScalarBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_printable_wide_scalar_block", Program);
+    auto WideStringBlockCandidates = convertSortedRelation<std::set<gtirb::Addr>>(
+        "analyzer_wide_string_block_candidate", Program);
     auto IdaFloatBlocks = convertSortedRelation<std::set<gtirb::Addr>>(
         "analyzer_ida_float_block", Program);
     RetypedBlocks.insert(IdaFloatBlocks.begin(), IdaFloatBlocks.end());
@@ -1220,6 +1222,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t EmbeddedTextBlockCount = 0;
     size_t ShortStringFragmentBlockCount = 0;
     size_t PrintableWideScalarBlockCount = 0;
+    size_t WideStringBlockCount = 0;
     size_t PartialMetadataBlockCount = 0;
     std::map<gtirb::Addr, std::vector<std::pair<uint64_t, uint64_t>>>
         PartialShortStringCuts;
@@ -1277,6 +1280,27 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
            && RetypedBlocks.insert(*Block.getAddress()).second)
         {
             ++PrintableWideScalarBlockCount;
+        }
+        if(IsPeIa32 && WideStringBlockCandidates.count(*Block.getAddress()) != 0
+           && Block.getSize() >= 6 && Block.getSize() % 2 == 0)
+        {
+            bool IsPrintableWideString = true;
+            for(uint64_t Offset = 0; Offset < Block.getSize(); Offset += 2)
+            {
+                const auto Character = Reader.read(Begin + Offset, 1);
+                const auto High = Reader.read(Begin + Offset + 1, 1);
+                if(!Character || !High || *Character < 0x20 || *Character >= 0x7f
+                   || *High != 0)
+                {
+                    IsPrintableWideString = false;
+                    break;
+                }
+            }
+            if(IsPrintableWideString
+               && RetypedBlocks.insert(*Block.getAddress()).second)
+            {
+                ++WideStringBlockCount;
+            }
         }
         auto ShortStringRange = std::lower_bound(
             ShortStringRanges.begin(), ShortStringRanges.end(), Begin,
@@ -1743,7 +1767,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << EmbeddedTextBlockCount << " embedded text blocks, "
               << ShortStringFragmentBlockCount << " complete ShortString fragment blocks, "
               << PrintableWideScalarBlockCount
-              << " printable low-byte scalar blocks, " << IdaFloatBlocks.size()
+              << " printable low-byte scalar blocks, " << WideStringBlockCount
+              << " analyzer-confirmed UTF-16 blocks, " << IdaFloatBlocks.size()
               << " analyzer-confirmed floating-point blocks, " << PartialMetadataBlockCount
               << " complete partial-metadata blocks, " << SplitShortStringBlockCount
               << " split string/metadata overlaps, " << FalsePointerRecordPrefixSplitCount

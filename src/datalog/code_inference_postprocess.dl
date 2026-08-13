@@ -87,6 +87,9 @@
 .decl analyzer_printable_wide_scalar_block(Block:address)
 .output analyzer_printable_wide_scalar_block
 
+.decl analyzer_wide_string_block_candidate(Block:address)
+.output analyzer_wide_string_block_candidate
+
 .decl analyzer_ida_float_block(Block:address)
 .output analyzer_ida_float_block
 
@@ -401,6 +404,16 @@ analyzer_printable_wide_scalar_block(Block):-
     Expression < End,
     !relocation(Expression,_,_,_,_,_,_),
     !analyzer_ghidra_instruction_overlaps_final_block(Block,2).
+
+analyzer_wide_string_block_candidate(Block):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    block_information(Block,BlockSize,_,_),
+    BlockSize >= 6,
+    analyzer_data_xref(_,Block),
+    !analyzer_flow_target(Block),
+    !analyzer_function_entry(Block),
+    !analyzer_ghidra_instruction_overlaps_final_block(Block,BlockSize).
 
 analyzer_ida_referenced_float(Data,DataSize,Block):-
     analyzer_ida_float_run(Data,DataSize),

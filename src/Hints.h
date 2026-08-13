@@ -88,6 +88,11 @@ private:
     // unordered_map node (and a duplicate function-membership node) per row.
     std::vector<AnalyzerInstruction> AnalyzerInstructions;
     std::unordered_map<std::string, uint32_t> AnalyzerMnemonicIds;
+    // Section names which the analyzer actually populated with code blocks.
+    std::set<std::string> AnalyzerCodeSections;
+    // Largest analyzer-populated code section.  IDA-only recovery is reserved
+    // for secondary code sections where recursive analyzers are less complete.
+    std::string AnalyzerPrimaryCodeSection;
     // Addresses that IDA rendered as individual numeric DB directives.  A
     // later Ghidra data-unit pass uses contiguous runs as strong anti-pointer
     // evidence without relying on program-specific addresses.

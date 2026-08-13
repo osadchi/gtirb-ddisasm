@@ -342,6 +342,10 @@ analyzer_missing_procedure_instruction(EA,Size):-
     analyzer_ida_function_instruction(EA,Size),
     !refined_block(EA).
 
+analyzer_missing_procedure_instruction(EA,Size):-
+    analyzer_ida_linear_instruction(EA,Size),
+    !refined_block(EA).
+
 analyzer_ghidra_instruction_overlaps_final_block(Block,Size):-
     block_information(Block,Size,_,_),
     analyzer_ghidra_instruction(Instruction,InstructionSize),

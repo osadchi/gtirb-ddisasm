@@ -72,6 +72,13 @@ struct IdaListingItem
     uint64_t Size = 0;
 };
 
+struct IdaProcedureInstruction
+{
+    uint64_t Va = 0;
+    uint64_t Procedure = 0;
+    uint32_t Line = 0;
+};
+
 std::vector<std::string> splitTab(const std::string &Line)
 {
     std::vector<std::string> Fields;
@@ -514,6 +521,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t FunctionFallthroughCount = 0;
+    std::unordered_map<std::string, uint64_t> CodeSectionBytes;
     uint64_t PreviousFallthrough = 0;
     std::string PreviousFunctionEntry;
     bool HavePreviousFallthrough = false;
@@ -528,6 +536,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         std::string StartText;
         std::string SizeText;
         std::string FunctionEntry;
+        std::string Section;
         std::string FallthroughText;
         uint64_t Start = 0;
         uint64_t Size = 0;
@@ -539,6 +548,12 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         addTuple(AnalyzerNamespace, "analyzer_code_block", LineNumber,
                  std::to_string(Start) + "\t" + std::to_string(Size));
         ++Count;
+
+        if(getField(Header, Row, "section", Section) && !Section.empty())
+        {
+            AnalyzerCodeSections.insert(Section);
+            CodeSectionBytes[Section] += Size;
+        }
 
         getField(Header, Row, "function_entry", FunctionEntry);
         getField(Header, Row, "fallthrough", FallthroughText);
@@ -554,6 +569,15 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         PreviousFunctionEntry = FunctionEntry;
     }
     std::cerr << "Loaded analyzer code blocks: " << Count << "\n";
+    if(!CodeSectionBytes.empty())
+    {
+        AnalyzerPrimaryCodeSection =
+            std::max_element(CodeSectionBytes.begin(), CodeSectionBytes.end(),
+                             [](const auto &Lhs, const auto &Rhs) {
+                                 return Lhs.second < Rhs.second;
+                             })
+                ->first;
+    }
     std::cerr << "Loaded analyzer intra-function fallthrough blocks: "
               << FunctionFallthroughCount << "\n";
 }
@@ -708,6 +732,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaCollapsedFunctionCount = 0;
     uint64_t IdaNumericRunTailCount = 0;
     uint64_t IdaStructurePaddingCount = 0;
+    uint64_t IdaLinearInstructionCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -719,11 +744,13 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t PendingIdaStructureVa = 0;
     uint32_t PendingIdaStructureLine = 0;
     bool InIdaProcedure = false;
+    uint64_t ActiveIdaProcedure = 0;
     std::set<uint64_t> Emitted;
     std::vector<IdaPointerRecord> PointerRecords;
     std::vector<IdaDataDirective> IdaDataDirectives;
     std::vector<IdaDataDirective> IdaNumericDwordDirectives;
     std::vector<IdaListingItem> IdaListingItems;
+    std::vector<IdaProcedureInstruction> IdaProcedureInstructions;
     std::set<uint64_t> IdaProcedureStarts;
     while(std::getline(Stream, Line))
     {
@@ -760,11 +787,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
         const bool IsIdaProcedureStart = containsCaseInsensitive(Line, " proc near")
                                          || containsCaseInsensitive(Line, " proc far");
+        const bool IsIdaProcedureEnd = containsCaseInsensitive(Line, " endp");
         if(IsIdaProcedureStart)
         {
             InIdaProcedure = true;
         }
-        else if(containsCaseInsensitive(Line, " endp"))
+        else if(IsIdaProcedureEnd)
         {
             InIdaProcedure = false;
         }
@@ -819,6 +847,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     if(IsIdaProcedureStart)
                     {
                         IdaProcedureStarts.insert(DataVa);
+                        ActiveIdaProcedure = DataVa;
                     }
                     std::string Rest = Line.substr(Colon + 1 + 8);
                     auto Comment = Rest.find(';');
@@ -896,6 +925,31 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                             }
                         }
                         IdaListingItems.push_back(Item);
+
+                        // Accept an IDA-only instruction only inside an
+                        // explicit procedure and a section which Ghidra also
+                        // populated with code blocks.  The mnemonic must occur
+                        // in Ghidra's instruction vocabulary, excluding labels,
+                        // variables and data directives without byte patterns.
+                        if(InIdaProcedure && ActiveIdaProcedure != 0
+                           && Item.Kind == IdaListingKind::Code
+                           && (AnalyzerPrimaryCodeSection.empty()
+                               || Line.compare(0, Colon, AnalyzerPrimaryCodeSection) != 0))
+                        {
+                            const std::string ListingSection = Line.substr(0, Colon);
+                            if(AnalyzerCodeSections.count(ListingSection) != 0)
+                            {
+                                for(size_t I = 0; I < std::min<size_t>(3, ListingTokens.size()); ++I)
+                                {
+                                    if(AnalyzerMnemonicIds.count(upperCopy(ListingTokens[I])) != 0)
+                                    {
+                                        IdaProcedureInstructions.push_back(
+                                            {DataVa, ActiveIdaProcedure, LineNumber});
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                     std::stringstream Tokens(Rest);
                     std::string Token;
@@ -1111,6 +1165,11 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         PreviousOffsetDwordLine = CurrentDataLine;
         PreviousOffsetDwordTarget = CurrentOffsetTarget;
 
+        if(IsIdaProcedureEnd)
+        {
+            ActiveIdaProcedure = 0;
+        }
+
         constexpr size_t PrefixSize = 6;
         constexpr size_t AddressSize = 8;
         if(Line.size() <= PrefixSize + AddressSize
@@ -1171,6 +1230,24 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             ++Count;
         }
         Emitted.insert(Va);
+    }
+
+    // Infer instruction widths from consecutive IDA instruction starts only
+    // within the same declared procedure.  The x86 architectural 15-byte
+    // maximum also rejects procedure chunks and listing gaps.
+    for(size_t I = 0; I + 1 < IdaProcedureInstructions.size(); ++I)
+    {
+        const auto &Instruction = IdaProcedureInstructions[I];
+        const auto &Next = IdaProcedureInstructions[I + 1];
+        if(Instruction.Procedure == Next.Procedure && Instruction.Va < Next.Va
+           && Next.Va - Instruction.Va <= 15)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_ida_linear_instruction",
+                     Instruction.Line,
+                     std::to_string(Instruction.Va) + "\t"
+                         + std::to_string(Next.Va - Instruction.Va));
+            ++IdaLinearInstructionCount;
+        }
     }
 
     uint64_t IdaBoundedCodeIslandCount = 0;
@@ -1520,6 +1597,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
     std::cerr << "Loaded exact instructions inside IDA procedures: "
               << IdaFunctionExactCount << "\n";
+    std::cerr << "Loaded IDA linear procedure instructions: "
+              << IdaLinearInstructionCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
     std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
     std::cerr << "Loaded IDA structure padding ranges: " << IdaStructurePaddingCount << "\n";
@@ -2039,5 +2118,7 @@ void HintsLoader::releaseAnalyzerScratch()
 {
     decltype(AnalyzerInstructions)().swap(AnalyzerInstructions);
     decltype(AnalyzerMnemonicIds)().swap(AnalyzerMnemonicIds);
+    decltype(AnalyzerCodeSections)().swap(AnalyzerCodeSections);
+    decltype(AnalyzerPrimaryCodeSection)().swap(AnalyzerPrimaryCodeSection);
     decltype(AnalyzerIdaByteData)().swap(AnalyzerIdaByteData);
 }

@@ -1542,11 +1542,14 @@ void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Modu
     }
 }
 
-// An absolute address stored in writable PE32 data must be covered by a
-// HIGHLOW base relocation when the image has a relocation table.  Pointer
-// inference can otherwise mistake ordinary integer fields for addresses.
-// Keep code operands and attributed expressions intact; remove only plain
-// SymAddrConst expressions which live exclusively in final data blocks.
+// An absolute address stored in PE32 data must be covered by a HIGHLOW base
+// relocation when the image has a relocation table.  This remains true for
+// Delphi metadata and literal pools placed in executable sections: the loader
+// relocates addresses, not section permissions.  Pointer inference can
+// otherwise mistake ordinary integer fields for addresses.  Keep code
+// operands, resource-directory fields, and attributed expressions intact;
+// remove only plain SymAddrConst expressions which live exclusively in final
+// data blocks.
 void removeUnrelocatedWritableDataExpressions(gtirb::Module &Module)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
@@ -1577,7 +1580,7 @@ void removeUnrelocatedWritableDataExpressions(gtirb::Module &Module)
     size_t Removed = 0;
     for(gtirb::Section &Section : Module.sections())
     {
-        if(!Section.isFlagSet(gtirb::SectionFlag::Writable))
+        if(Section.getName() == ".rsrc")
         {
             continue;
         }

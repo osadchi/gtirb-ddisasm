@@ -1006,6 +1006,88 @@ findDelphiFieldTableRanges(const ModuleByteReader &Reader,
     return Ranges;
 }
 
+// Recover the extended metadata that follows a complete Delphi TMethodTable.
+// TMethodTable is self-describing: a WORD count followed by size-prefixed
+// records containing a mapped code pointer and a ShortString method name.
+// Some compiler generations append a second table with the same count, whose
+// fixed-size rows each start with another mapped metadata pointer, followed by
+// a WORD and a class-name ShortString.  Requiring both complete adjacent
+// tables, matching counts, all mapped pointers, and both sets of printable
+// names makes the range independent of project-specific addresses or values.
+std::vector<std::pair<uint64_t, uint64_t>>
+findDelphiExtendedMethodInfoRanges(const ModuleByteReader &Reader,
+                                   const std::set<gtirb::Addr> &RelocationTargets)
+{
+    std::vector<std::pair<uint64_t, uint64_t>> Ranges;
+    for(gtirb::Addr Target : RelocationTargets)
+    {
+        const uint64_t Address = static_cast<uint64_t>(Target);
+        const auto Count = Reader.read(Address, 2);
+        if(!Count || *Count == 0 || *Count > 4096)
+        {
+            continue;
+        }
+
+        uint64_t Cursor = Address + 2;
+        bool Valid = true;
+        for(uint64_t I = 0; I < *Count; ++I)
+        {
+            const auto RecordSize = Reader.read(Cursor, 2);
+            const auto CodePointer = Reader.read(Cursor + 2, 4);
+            const auto NameSize = Reader.read(Cursor + 6, 1);
+            if(!RecordSize || *RecordSize < 7 || *RecordSize > 512
+               || !CodePointer || !Reader.mapped(*CodePointer) || !NameSize
+               || *NameSize == 0 || 7 + *NameSize > *RecordSize
+               || !Reader.mapped(Cursor, *RecordSize)
+               || !Reader.printable(Cursor + 7, *NameSize))
+            {
+                Valid = false;
+                break;
+            }
+            Cursor += *RecordSize;
+        }
+        if(!Valid)
+        {
+            continue;
+        }
+
+        const uint64_t ExtendedBegin = Cursor;
+        const auto ExtendedCount = Reader.read(Cursor, 2);
+        if(!ExtendedCount || *ExtendedCount != *Count
+           || !Reader.mapped(Cursor + 2, *Count * 8))
+        {
+            continue;
+        }
+        Cursor += 2;
+        for(uint64_t I = 0; I < *Count; ++I)
+        {
+            const auto MetadataPointer = Reader.read(Cursor, 4);
+            if(!MetadataPointer || !Reader.mapped(*MetadataPointer))
+            {
+                Valid = false;
+                break;
+            }
+            Cursor += 8;
+        }
+        if(!Valid)
+        {
+            continue;
+        }
+
+        // The fixed rows are followed by one compiler-owned WORD and a
+        // self-sized class name.  Its numeric value is deliberately ignored.
+        const auto ClassNameSize = Reader.read(Cursor + 2, 1);
+        if(!ClassNameSize || *ClassNameSize == 0 || *ClassNameSize > 80
+           || !Reader.printable(Cursor + 3, *ClassNameSize))
+        {
+            continue;
+        }
+        Ranges.emplace_back(ExtendedBegin, Cursor + 3 + *ClassNameSize);
+    }
+    std::sort(Ranges.begin(), Ranges.end());
+    return Ranges;
+}
+
 // Retype only final, already-sized CodeBlocks that are fully contained in a
 // structurally validated Delphi metadata record.  This runs after code
 // symbolic information has been emitted so true HIGHLOW pointer expressions
@@ -1099,6 +1181,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         findDelphiClassPropertyRanges(Module, Reader, RelocationTargets);
     const auto FieldTableRanges =
         findDelphiFieldTableRanges(Reader, RelocationTargets);
+    const auto ExtendedMethodInfoRanges =
+        findDelphiExtendedMethodInfoRanges(Reader, RelocationTargets);
     std::vector<std::pair<uint64_t, uint64_t>> ShortStringRanges;
     if(IsPeIa32)
     {
@@ -1118,6 +1202,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
     size_t ClassBlockCount = 0;
     size_t FieldTableBlockCount = 0;
+    size_t ExtendedMethodInfoBlockCount = 0;
     size_t ShortStringBlockCount = 0;
     size_t NumericDwordBlockCount = 0;
     size_t NumericRunTailBlockCount = 0;
@@ -1357,6 +1442,19 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
 
+        auto ExtendedMethodRange = std::upper_bound(
+            ExtendedMethodInfoRanges.begin(), ExtendedMethodInfoRanges.end(), Begin,
+            [](uint64_t Address, const auto &Item) { return Address < Item.first; });
+        if(ExtendedMethodRange != ExtendedMethodInfoRanges.begin())
+        {
+            --ExtendedMethodRange;
+            if(ExtendedMethodRange->first <= Begin && End <= ExtendedMethodRange->second
+               && RetypedBlocks.insert(*Block.getAddress()).second)
+            {
+                ++ExtendedMethodInfoBlockCount;
+            }
+        }
+
         // The last accidental instruction in a Delphi metadata table may
         // straddle the record's self-described end and adjacent alignment.
         // Preserve the whole final block as data only when a complete,
@@ -1579,6 +1677,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << " structurally validated Delphi metadata blocks as data ("
               << ClassBlockCount << " from complete tkClass records, "
               << FieldTableBlockCount << " from complete TFieldTable records, "
+              << ExtendedMethodInfoBlockCount
+              << " from complete extended TMethodTable records, "
               << ShortStringBlockCount << " analyzer ShortString blocks, "
               << NumericDwordBlockCount << " split numeric DWORD blocks, "
               << NumericRunTailBlockCount << " numeric data-run tail blocks, "

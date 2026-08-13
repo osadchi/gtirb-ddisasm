@@ -85,6 +85,12 @@
 
 .decl analyzer_ghidra_instruction_overlaps_final_block(Block:address,Size:unsigned)
 
+.decl analyzer_absolute_operand_final(EA:address,Target:address)
+.output analyzer_absolute_operand_final
+
+analyzer_absolute_operand_final(EA,Target):-
+    analyzer_absolute_operand(EA,Target).
+
 delphi_property_info_candidate(EA,NameSize):-
     binary_format("PE"),
     binary_isa("X86"),

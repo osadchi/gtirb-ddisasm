@@ -1636,6 +1636,121 @@ void removeUnrelocatedWritableDataExpressions(gtirb::Module &Module)
     }
 }
 
+// Some PE32 images reserve a handful of trailing BSS slots which are addressed
+// by code but lie just beyond the materialized zero-fill ByteInterval.  When an
+// analyzer independently identifies the exact absolute operand bytes, keep the
+// assembly relocatable by anchoring the target to the final BSS object plus an
+// addend.  This does not expand BSS or invent a project-specific address.
+void recoverAnalyzerTrailingBssOperands(gtirb::Module &Module,
+                                        souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+        return;
+
+    struct Anchor
+    {
+        uint64_t NamedAddress;
+        gtirb::Symbol *Symbol;
+    };
+    std::map<gtirb::UUID, std::vector<Anchor>> Anchors;
+    const std::regex LocalLabelPattern(R"(^\.L_([0-9a-fA-F]+)$)");
+    for(gtirb::Symbol &Symbol : Module.symbols())
+    {
+        std::smatch Match;
+        const std::string Name = Symbol.getName();
+        auto *Block = Symbol.getReferent<gtirb::DataBlock>();
+        if(!Block || !Block->getAddress()
+           || !std::regex_match(Name, Match, LocalLabelPattern))
+            continue;
+        const uint64_t NamedAddress = std::stoull(Match[1].str(), nullptr, 16);
+        Anchors[Block->getUUID()].push_back({NamedAddress, &Symbol});
+    }
+
+    std::set<uint64_t> Existing;
+    for(const gtirb::ByteInterval &ByteInterval : Module.byte_intervals())
+    {
+        if(!ByteInterval.getAddress())
+            continue;
+        for(auto Expression : ByteInterval.symbolic_expressions())
+            Existing.insert(static_cast<uint64_t>(*ByteInterval.getAddress())
+                            + Expression.getOffset());
+    }
+
+    size_t Recovered = 0;
+    for(auto &Tuple : *Program.getRelation("analyzer_absolute_operand_final"))
+    {
+        gtirb::Addr Address, Target;
+        Tuple >> Address >> Target;
+        if(Existing.count(static_cast<uint64_t>(Address)) != 0
+           || Module.findCodeBlocksOn(Address).empty())
+            continue;
+
+        gtirb::ByteInterval *BssInterval = nullptr;
+        for(gtirb::Section &Section : Module.sections())
+        {
+            if(Section.getName() != ".bss")
+                continue;
+            for(gtirb::ByteInterval &ByteInterval : Section.byte_intervals())
+            {
+                if(!ByteInterval.getAddress())
+                    continue;
+                const gtirb::Addr End = *ByteInterval.getAddress() + ByteInterval.getSize();
+                if(End <= Target && Target < End + 4 * 4)
+                {
+                    BssInterval = &ByteInterval;
+                    break;
+                }
+            }
+        }
+        if(!BssInterval || !BssInterval->getAddress())
+            continue;
+
+        const gtirb::Addr BssEnd = *BssInterval->getAddress() + BssInterval->getSize();
+        gtirb::DataBlock *LastBlock = nullptr;
+        for(gtirb::DataBlock &Block : BssInterval->data_blocks())
+        {
+            if(Block.getAddress() && *Block.getAddress() + Block.getSize() == BssEnd)
+            {
+                LastBlock = &Block;
+                break;
+            }
+        }
+        if(!LastBlock)
+            continue;
+        auto Candidates = Anchors.find(LastBlock->getUUID());
+        if(Candidates == Anchors.end())
+            continue;
+        auto AnchorIt = std::find_if(
+            Candidates->second.begin(), Candidates->second.end(),
+            [&](const Anchor &Item) {
+                return Item.NamedAddress == static_cast<uint64_t>(*LastBlock->getAddress());
+            });
+        if(AnchorIt == Candidates->second.end())
+            continue;
+
+        auto Intervals = Module.findByteIntervalsOn(Address);
+        if(Intervals.empty())
+            continue;
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || Address + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
+            continue;
+        const uint64_t Offset = static_cast<uint64_t>(Address - *ByteInterval.getAddress());
+        ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
+            Offset, static_cast<int64_t>(static_cast<uint64_t>(Target)
+                                         - AnchorIt->NamedAddress),
+            AnchorIt->Symbol, gtirb::SymAttributeSet{});
+        if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+            (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
+        Existing.insert(static_cast<uint64_t>(Address));
+        ++Recovered;
+    }
+    if(Recovered != 0)
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " analyzer-confirmed trailing BSS operands\n";
+}
+
 // Restore PE32 loader-relocated pointers which were left raw after block
 // selection.  This post-pass is intentionally conservative: it never changes
 // blocks, never replaces an existing expression, and only uses an unambiguous
@@ -3004,6 +3119,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
+    recoverAnalyzerTrailingBssOperands(Module, Program);
     removeUnrelocatedWritableDataExpressions(Module);
     // These functions should not create additional symbols.
     buildCFG(Context, Module, Program);

@@ -1827,6 +1827,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t ImmediateAddressCount = 0;
     uint64_t DataObjectAddressCount = 0;
     uint64_t ComputedJumpCount = 0;
+    uint64_t AbsoluteOperandCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -1886,6 +1887,31 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                      std::to_string(Target));
             ++DataObjectAddressCount;
         }
+        if(FromKind == "code"
+           && (RefType == "READ" || RefType == "WRITE" || RefType == "PARAM")
+           && getField(Header, Row, "instr_bytes", InstructionBytes)
+           && InstructionBytes.size() >= 8 && Target <= 0xffffffffULL)
+        {
+            size_t MatchOffset = 0;
+            size_t MatchCount = 0;
+            for(size_t Offset = 0; Offset + 8 <= InstructionBytes.size(); Offset += 2)
+            {
+                uint64_t Value = 0;
+                if(parseLittleEndianHexValue(InstructionBytes.substr(Offset, 8), 4, Value)
+                   && Value == Target)
+                {
+                    MatchOffset = Offset / 2;
+                    ++MatchCount;
+                }
+            }
+            if(MatchCount == 1)
+            {
+                addTuple(AnalyzerNamespace, "analyzer_absolute_operand", LineNumber,
+                         std::to_string(From + MatchOffset) + "\t"
+                             + std::to_string(Target));
+                ++AbsoluteOperandCount;
+            }
+        }
         if(FromKind == "code" && ToSection == ".text" && RefType == "COMPUTED_JUMP")
         {
             addTuple(AnalyzerNamespace, "analyzer_computed_jump_target", LineNumber,
@@ -1913,6 +1939,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer immediate addresses: " << ImmediateAddressCount << "\n";
     std::cerr << "Loaded analyzer data object addresses: " << DataObjectAddressCount << "\n";
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";
+    std::cerr << "Loaded analyzer absolute operands: " << AbsoluteOperandCount << "\n";
 }
 
 void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace,

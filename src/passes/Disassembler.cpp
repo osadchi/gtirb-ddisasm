@@ -2512,6 +2512,13 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
             static_cast<uint64_t>(DecodedTarget));
     }
 
+    std::map<uint64_t, size_t> MissingCallTargets;
+    for(const auto &[Key, TargetAddress] : Candidates)
+    {
+        if(Key.second == "call" && Existing.count(Key.first) == 0)
+            ++MissingCallTargets[TargetAddress];
+    }
+
     size_t Recovered = 0;
     size_t SynthesizedFunctions = 0;
     for(const auto &[Key, TargetAddress] : Candidates)
@@ -2555,7 +2562,9 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         gtirb::Symbol *TargetSymbol = nullptr;
         if(TargetIt != Targets.end())
             TargetSymbol = TargetIt->second;
-        else if(Kind == "call" && AnalyzerFunctionEntries.count(TargetAddress) != 0)
+        else if(Kind == "call" && AnalyzerFunctionEntries.count(TargetAddress) != 0
+                && (AddressTargets.count(TargetAddress) == 0
+                    || MissingCallTargets[TargetAddress] > 1))
         {
             for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(Target))
             {

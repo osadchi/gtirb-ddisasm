@@ -110,6 +110,9 @@
 .decl analyzer_ida_rel32_instruction_final(EA:address,Size:unsigned)
 .output analyzer_ida_rel32_instruction_final
 
+.decl analyzer_ida_multi_scalar_data_run_final(EA:address,Size:unsigned)
+.output analyzer_ida_multi_scalar_data_run_final
+
 .decl analyzer_missing_exact_ud2(EA:address)
 .output analyzer_missing_exact_ud2
 
@@ -124,6 +127,9 @@ analyzer_function_entry_final(EA):-
 
 analyzer_ida_rel32_instruction_final(EA,Size):-
     analyzer_ida_rel32_instruction(EA,Size).
+
+analyzer_ida_multi_scalar_data_run_final(EA,Size):-
+    analyzer_ida_multi_scalar_data_run(EA,Size).
 
 // UD2 is an intentional, architecturally defined trap instruction frequently
 // used for unreachable paths.  Exact agreement by Ghidra and IDA distinguishes

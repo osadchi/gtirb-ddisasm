@@ -1575,7 +1575,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             break;
         }
         uint64_t PreviousDataVa = std::numeric_limits<uint64_t>::max();
+        uint64_t PreviousScalarVa = std::numeric_limits<uint64_t>::max();
         size_t DistinctDataItems = 0;
+        size_t DistinctScalarItems = 0;
         bool HasOffsetDword = false;
         size_t J = I;
         while(J < IdaListingItems.size())
@@ -1594,6 +1596,11 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             {
                 ++DistinctDataItems;
                 PreviousDataVa = Item.Va;
+            }
+            if(!Item.IsAlignment && Item.Va != PreviousScalarVa)
+            {
+                ++DistinctScalarItems;
+                PreviousScalarVa = Item.Va;
             }
             HasOffsetDword = HasOffsetDword || Item.IsOffsetDword;
             ++J;
@@ -1628,6 +1635,13 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                              std::to_string(Begin) + "\t"
                                  + std::to_string(End - Begin));
                     ++IdaExplicitDataRunCount;
+                    if(DistinctScalarItems >= 2)
+                    {
+                        addTuple(AnalyzerNamespace,
+                                 "analyzer_ida_multi_scalar_data_run", SourceLine,
+                                 std::to_string(Begin) + "\t"
+                                     + std::to_string(End - Begin));
+                    }
                     const auto Instruction =
                         std::lower_bound(AnalyzerInstructionVas.begin(),
                                          AnalyzerInstructionVas.end(), Begin);

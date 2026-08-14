@@ -1235,6 +1235,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     std::set<gtirb::Addr> IncomingCfgTargets;
     std::set<gtirb::Addr> AnalyzerCodeStarts;
     std::set<gtirb::Addr> IdaProcedureStarts;
+    std::map<gtirb::Addr, uint64_t> IdaExplicitDataRuns;
+    std::set<gtirb::Addr> IdaDirectRel32Targets;
     if(IsPeIa32)
     {
         for(const gtirb::DataBlock &DataBlock : Module.data_blocks())
@@ -1270,8 +1272,47 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             Tuple >> Address;
             IdaProcedureStarts.insert(Address);
         }
+        for(auto &Tuple : *Program.getRelation("analyzer_ida_multi_scalar_data_run_final"))
+        {
+            gtirb::Addr Address;
+            uint64_t Size;
+            Tuple >> Address >> Size;
+            if(Size != 0)
+            {
+                IdaExplicitDataRuns.emplace(Address, Size);
+            }
+        }
+        for(auto &Tuple : *Program.getRelation("analyzer_ida_rel32_instruction_final"))
+        {
+            gtirb::Addr Address;
+            uint64_t Size;
+            Tuple >> Address >> Size;
+            if(Size != 5)
+            {
+                continue;
+            }
+            const uint64_t Instruction = static_cast<uint64_t>(Address);
+            const auto Encoded = Reader.read(Instruction, 5);
+            if(!Encoded)
+            {
+                continue;
+            }
+            const uint8_t Opcode = static_cast<uint8_t>(*Encoded & 0xff);
+            if(Opcode != 0xe8 && Opcode != 0xe9)
+            {
+                continue;
+            }
+            const int32_t Displacement = static_cast<int32_t>(
+                static_cast<uint32_t>((*Encoded >> 8) & 0xffffffff));
+            const int64_t Target = static_cast<int64_t>(Instruction) + 5 + Displacement;
+            if(Target >= 0)
+            {
+                IdaDirectRel32Targets.insert(gtirb::Addr(Target));
+            }
+        }
     }
     size_t FalsePointerRecordPrefixSplitCount = 0;
+    size_t IdaDataPrefixedProcedureSplitCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -1383,6 +1424,28 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         if(IsPeIa32)
         {
+            // IDA can explicitly describe a scalar/alignment run immediately
+            // followed by a procedure even when recursive descent merged both
+            // into one accidental CodeBlock.  Split only when an independently
+            // decoded direct rel32 transfer reaches that exact procedure entry
+            // and the prefix contains no loader relocation.
+            const auto ExplicitData = IdaExplicitDataRuns.find(*Block.getAddress());
+            if(ExplicitData != IdaExplicitDataRuns.end()
+               && ExplicitData->second < Block.getSize()
+               && IdaProcedureStarts.count(gtirb::Addr(Begin + ExplicitData->second)) != 0
+               && IdaDirectRel32Targets.count(gtirb::Addr(Begin + ExplicitData->second)) != 0
+               && RetypedBlocks.count(*Block.getAddress()) == 0)
+            {
+                const gtirb::Addr DataEnd(Begin + ExplicitData->second);
+                const auto Relocation = HighlowRelocations.lower_bound(*Block.getAddress());
+                if(Relocation == HighlowRelocations.end() || *Relocation >= DataEnd)
+                {
+                    PartialShortStringCuts[*Block.getAddress()].emplace_back(
+                        Begin, Begin + ExplicitData->second);
+                    ++IdaDataPrefixedProcedureSplitCount;
+                }
+            }
+
             // Delphi can place a two-DWORD metadata record immediately before
             // a function without alignment.  IDA may print its first scalar as
             // `dd offset` merely because its value falls inside the image, but
@@ -1778,7 +1841,8 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << PartialMetadataBlockCount
               << " complete partial-metadata blocks, " << SplitShortStringBlockCount
               << " split string/metadata overlaps, " << FalsePointerRecordPrefixSplitCount
-              << " analyzer-confirmed false-pointer record prefixes); removed "
+              << " analyzer-confirmed false-pointer record prefixes, "
+              << IdaDataPrefixedProcedureSplitCount << " IDA data-prefixed procedures); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
 }
 
@@ -2435,11 +2499,29 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
     std::map<std::pair<std::string, uint64_t>, gtirb::Symbol *> Targets;
     std::map<uint64_t, gtirb::Symbol *> AddressTargets;
     std::set<uint64_t> AnalyzerFunctionEntries;
+    std::set<uint64_t> IdaProcedureEntries;
+    std::map<uint64_t, uint64_t> IdaExplicitDataRuns;
     for(auto &Tuple : *Program.getRelation("analyzer_function_entry_final"))
     {
         gtirb::Addr Address;
         Tuple >> Address;
         AnalyzerFunctionEntries.insert(static_cast<uint64_t>(Address));
+    }
+    for(auto &Tuple : *Program.getRelation("analyzer_ida_procedure_candidate"))
+    {
+        gtirb::Addr Address;
+        Tuple >> Address;
+        IdaProcedureEntries.insert(static_cast<uint64_t>(Address));
+    }
+    for(auto &Tuple : *Program.getRelation("analyzer_ida_multi_scalar_data_run_final"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            IdaExplicitDataRuns.emplace(static_cast<uint64_t>(Address), Size);
+        }
     }
     const std::regex LocalPattern(R"(^\.L_([0-9a-fA-F]+)$)");
     const std::regex FunctionPattern(R"(^FUN_([0-9a-fA-F]+)$)");
@@ -2486,6 +2568,38 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
     }
 
     ModuleByteReader Reader(Module);
+    std::set<uint64_t> IdaDataPrefixedProcedureTargets;
+    for(const auto &[DataAddress, DataSize] : IdaExplicitDataRuns)
+    {
+        const uint64_t TargetAddress = DataAddress + DataSize;
+        if(IdaProcedureEntries.count(TargetAddress) == 0)
+        {
+            continue;
+        }
+        bool ExactDataPrefix = false;
+        for(gtirb::DataBlock &Block : Module.findDataBlocksAt(gtirb::Addr(DataAddress)))
+        {
+            if(Block.getAddress() && static_cast<uint64_t>(*Block.getAddress()) == DataAddress
+               && Block.getSize() == DataSize)
+            {
+                ExactDataPrefix = true;
+                break;
+            }
+        }
+        if(!ExactDataPrefix)
+        {
+            continue;
+        }
+        for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(gtirb::Addr(TargetAddress)))
+        {
+            if(Block.getAddress()
+               && static_cast<uint64_t>(*Block.getAddress()) == TargetAddress)
+            {
+                IdaDataPrefixedProcedureTargets.insert(TargetAddress);
+                break;
+            }
+        }
+    }
     for(auto &Tuple : *Program.getRelation("analyzer_ida_rel32_instruction_final"))
     {
         gtirb::Addr Instruction;
@@ -2521,6 +2635,7 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
 
     size_t Recovered = 0;
     size_t SynthesizedFunctions = 0;
+    size_t SynthesizedDataPrefixedProcedures = 0;
     for(const auto &[Key, TargetAddress] : Candidates)
     {
         const gtirb::Addr Address(Key.first);
@@ -2583,6 +2698,29 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                 break;
             }
         }
+        else if(Kind == "call"
+                && IdaDataPrefixedProcedureTargets.count(TargetAddress) != 0)
+        {
+            for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(Target))
+            {
+                if(!Block.getAddress() || *Block.getAddress() != Target)
+                {
+                    continue;
+                }
+                std::ostringstream Name;
+                Name << ".L_" << std::hex << TargetAddress;
+                TargetSymbol = findSymbol(Module, Target, Name.str());
+                if(!TargetSymbol)
+                {
+                    TargetSymbol = Module.addSymbol(Context, Target, Name.str());
+                    TargetSymbol->setReferent(&Block);
+                    ++SynthesizedDataPrefixedProcedures;
+                }
+                Targets.emplace(std::make_pair("call", TargetAddress), TargetSymbol);
+                AddressTargets.emplace(TargetAddress, TargetSymbol);
+                break;
+            }
+        }
         if(!TargetSymbol)
         {
             if(auto AnyTarget = AddressTargets.find(TargetAddress);
@@ -2611,7 +2749,9 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         std::cerr << "INFO: Recovered " << Recovered
                   << " analyzer-confirmed rel32 operands and synthesized "
                   << SynthesizedFunctions << " analyzer-confirmed function symbols from "
-                  << AnalyzerFunctionEntries.size() << " entries\n";
+                  << AnalyzerFunctionEntries.size() << " entries and "
+                  << SynthesizedDataPrefixedProcedures
+                  << " IDA data-prefixed procedure labels\n";
 }
 
 // Restore PE32 loader-relocated pointers which were left raw after block

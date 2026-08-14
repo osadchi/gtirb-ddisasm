@@ -339,6 +339,9 @@ analyzer_ida_aligned_double_candidate(EA):-
 .decl analyzer_ida_explicit_data_run(EA:address,Size:unsigned)
 .input analyzer_ida_explicit_data_run
 
+.decl analyzer_ida_multi_scalar_data_run(EA:address,Size:unsigned)
+.input analyzer_ida_multi_scalar_data_run
+
 .decl analyzer_ida_float_run(EA:address,Size:unsigned)
 .input analyzer_ida_float_run
 

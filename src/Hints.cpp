@@ -770,6 +770,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaStructurePaddingCount = 0;
     uint64_t IdaLinearInstructionCount = 0;
     uint64_t IdaRel32InstructionCount = 0;
+    uint64_t IdaSymbolicInstructionCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -987,6 +988,13 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                             {DataVa, ActiveIdaProcedure, LineNumber});
                                         if(Mnemonic == "CALL" || Mnemonic == "JMP")
                                             IdaDirectTransferStarts.insert(DataVa);
+                                        if(containsCaseInsensitive(Rest, " offset "))
+                                        {
+                                            addTuple(AnalyzerNamespace,
+                                                     "analyzer_ida_symbolic_instruction",
+                                                     LineNumber, std::to_string(DataVa));
+                                            ++IdaSymbolicInstructionCount;
+                                        }
                                         if(AnalyzerPrimaryCodeSection.empty()
                                            || Line.compare(0, Colon,
                                                            AnalyzerPrimaryCodeSection)
@@ -1782,6 +1790,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaLinearInstructionCount << "\n";
     std::cerr << "Loaded IDA direct rel32 instruction candidates: "
               << IdaRel32InstructionCount << "\n";
+    std::cerr << "Loaded IDA symbolic instruction candidates: "
+              << IdaSymbolicInstructionCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
     std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
     std::cerr << "Loaded IDA structure padding ranges: " << IdaStructurePaddingCount << "\n";

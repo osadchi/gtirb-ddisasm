@@ -771,6 +771,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaLinearInstructionCount = 0;
     uint64_t IdaRel32InstructionCount = 0;
     uint64_t IdaSymbolicInstructionCount = 0;
+    uint64_t IdaDwordRangeCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -1116,6 +1117,10 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         if(DwordCount > 0)
                         {
                             const uint64_t Size = DwordCount * 4;
+                            addTuple(AnalyzerNamespace, "analyzer_ida_dword_range",
+                                     LineNumber, std::to_string(DataVa) + "\t"
+                                         + std::to_string(Size));
+                            ++IdaDwordRangeCount;
                             IdaDataDirectives.push_back({DataVa, Size, LineNumber, true,
                                                          CurrentOffsetDword,
                                                          CurrentOffsetTarget});
@@ -1792,6 +1797,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaRel32InstructionCount << "\n";
     std::cerr << "Loaded IDA symbolic instruction candidates: "
               << IdaSymbolicInstructionCount << "\n";
+    std::cerr << "Loaded IDA DWORD ranges: " << IdaDwordRangeCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
     std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
     std::cerr << "Loaded IDA structure padding ranges: " << IdaStructurePaddingCount << "\n";

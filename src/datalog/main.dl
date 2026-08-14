@@ -351,6 +351,9 @@ analyzer_ida_aligned_double_candidate(EA):-
 .decl analyzer_ida_offset_dword(EA:address)
 .input analyzer_ida_offset_dword
 
+.decl analyzer_ida_dword_range(EA:address,Size:unsigned)
+.input analyzer_ida_dword_range
+
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 

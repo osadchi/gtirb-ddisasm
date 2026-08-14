@@ -157,6 +157,74 @@ analyzer_resource_immediate_address(Dest):-
     Dest >= ResourceBegin,
     Dest < ResourceBegin + ResourceSize.
 
+.decl analyzer_operand_evidence_target(Dest:address)
+analyzer_operand_evidence_target(Dest):- analyzer_data_xref(_,Dest).
+analyzer_operand_evidence_target(Dest):- analyzer_absolute_operand(_,Dest).
+analyzer_operand_evidence_target(Dest):- analyzer_immediate_address(Dest).
+
+.decl analyzer_address_in_code_section(Dest:address)
+analyzer_address_in_code_section(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    loaded_section(Beg,End,Section),
+    code_section(Section),
+    Dest >= Beg,
+    Dest < End.
+
+.decl analyzer_classified_code_section_address(Dest:address)
+analyzer_classified_code_section_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_code_block(Beg,Size),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+analyzer_classified_code_section_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_data_block(Beg,Size,_,Section),
+    code_section(Section),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+.decl analyzer_code_section_data_address(Dest:address)
+analyzer_code_section_data_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_data_block(Beg,Size,Kind,Section),
+    code_section(Section),
+    Kind != "Alignment",
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+analyzer_code_section_data_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_ida_data_range(Beg,Size),
+    analyzer_address_in_code_section(Dest),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+analyzer_code_section_data_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_ida_dword_range(Beg,Size),
+    analyzer_address_in_code_section(Dest),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+.decl analyzer_confirmed_code_data_operand(EA:address,Dest:address)
+analyzer_confirmed_code_data_operand(EA,Dest):-
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    analyzer_code_section_data_address(Dest),
+    (
+        analyzer_data_xref(EA,Dest);
+        instruction_immediate_offset(EA,Index,Offset,4),
+        analyzer_absolute_operand(EA+Offset,Dest);
+        instruction_displacement_offset(EA,Index,Offset,4),
+        analyzer_absolute_operand(EA+Offset,Dest)
+    ).
+
+.decl analyzer_unclassified_code_xref_operand(EA:address,Dest:address)
+analyzer_unclassified_code_xref_operand(EA,Dest):-
+    analyzer_data_xref(EA,Dest),
+    analyzer_address_in_code_section(Dest),
+    !analyzer_classified_code_section_address(Dest).
+
 // In a PE32 image which carries base relocations, an encoded absolute VA is
 // an address only when the loader has a HIGHLOW entry for those exact four
 // bytes.  Values which merely happen to equal an in-image VA are ordinary
@@ -176,29 +244,24 @@ symbolic_operand_point(EA,Index,-100,"unrelocated PE32 absolute operand"):-
     !relocation(EA+Offset,"HIGHLOW",_,_,_,_,_),
     !direct_call(EA,_),
     !arch.jump(EA),
-    !analyzer_data_xref(EA,Dest),
     !analyzer_resource_immediate_address(Dest),
-    !analyzer_absolute_operand(EA+Offset,Dest),
     !analyzer_confirmed_code_address_operand(EA,Dest),
+    !analyzer_confirmed_code_data_operand(EA,Dest),
+    !analyzer_unclassified_code_xref_operand(EA,Dest),
     !pe_import_entry(Dest,_,_,_).
 
-// A matching analyzer xref or absolute-operand record is independent evidence
-// that the encoded value is intended as an address even when the original PE
-// omitted a base-relocation entry (for example, code/data hybrids retained by
-// the reference layout).  Make that evidence dominate the conservative
-// no-HIGHLOW penalty above.
+// Structural analyzer evidence can still identify an intentional address when
+// the original PE omitted a base-relocation entry.  Make those narrowly
+// confirmed cases dominate the conservative no-HIGHLOW penalty above.
 symbolic_operand_point(EA,Index,200,"analyzer-confirmed PE32 absolute operand"):-
     binary_format("PE"),
     binary_isa("X86"),
     symbolic_operand_candidate(EA,Index,Dest,_),
     (
-        analyzer_data_xref(EA,Dest);
         analyzer_resource_immediate_address(Dest);
         analyzer_confirmed_code_address_operand(EA,Dest);
-        instruction_immediate_offset(EA,Index,Offset,4),
-        analyzer_absolute_operand(EA+Offset,Dest);
-        instruction_displacement_offset(EA,Index,Offset,4),
-        analyzer_absolute_operand(EA+Offset,Dest)
+        analyzer_confirmed_code_data_operand(EA,Dest);
+        analyzer_unclassified_code_xref_operand(EA,Dest)
     ).
 
 symbolic_expr(EA+InstrOffset,Size,ImpSymbol,0):-

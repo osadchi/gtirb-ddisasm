@@ -134,12 +134,60 @@ got_reference(Address,Function):-
 
 .decl iat_proxy_symbolic_operand(EA:address,Index:operand_index)
 
+.decl iat_register_call_use(Iat:address,LoadEA:address,CallEA:address)
+
+iat_register_call_use(Iat,LoadEA,CallEA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    code(LoadEA),
+    symbolic_operand(LoadEA,_,Iat,_),
+    pe_import_entry(Iat,_,_,_),
+    instruction_get_dest_op(LoadEA,_,DstOp),
+    op_regdirect_contains_reg(DstOp,Reg),
+    reg_def_use.def_used(LoadEA,Reg,CallEA,_),
+    reg_call(CallEA,Reg).
+
+.decl repeatedly_called_iat(Iat:address)
+
+.decl iat_direct_call_use(Iat:address,CallEA:address)
+
+iat_direct_call_use(Iat,CallEA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    pe_import_entry(Iat,_,_,_),
+    indirect_call(CallEA),
+    symbolic_operand(CallEA,_,Iat,_).
+
+// A direct memory-call sequence is strong evidence that the slot represents
+// a linkable import rather than imported data.
+repeatedly_called_iat(Iat):-
+    iat_direct_call_use(Iat,_),
+    iat_register_call_use(Iat,_,_),
+    Count = count : { iat_direct_call_use(Iat,_) },
+    Count >= 3.
+
+// Compilers also hoist a frequently used IAT entry into a register.  Count
+// calls reached by one exact register definition, so unrelated loads of an
+// imported object do not accumulate into import-function evidence.
+repeatedly_called_iat(Iat):-
+    iat_register_call_use(Iat,LoadEA,_),
+    analyzer_heavily_referenced_import_iat(Iat),
+    Count = count : { iat_register_call_use(Iat,LoadEA,_) },
+    Count >= 8.
+
 iat_proxy_symbolic_operand(EA,Index):-
     binary_format("PE"),
     code(EA),
     symbolic_operand(EA,Index,Dest,_),
     pe_import_entry(Dest,_,Function,_),
     match(".*@[0-9]+$",Function).
+
+iat_proxy_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    code(EA),
+    symbolic_operand(EA,Index,Dest,_),
+    pe_import_entry(Dest,_,_,_),
+    repeatedly_called_iat(Dest).
 
 .decl analyzer_confirmed_code_address_operand(EA:address,Dest:address)
 analyzer_confirmed_code_address_operand(EA,Dest):-

@@ -276,6 +276,12 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_delay_import_pointer(EA:address,Value:address)
 .input analyzer_delay_import_pointer
 
+// IAT slots with strong repeated call evidence from the external analyzer.
+// Datalog combines this with its own same-definition register call chain;
+// neither source is sufficient on its own.
+.decl analyzer_heavily_referenced_import_iat(EA:address)
+.input analyzer_heavily_referenced_import_iat
+
 .decl analyzer_flow_target(EA:address)
 .input analyzer_flow_target
 

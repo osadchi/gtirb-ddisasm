@@ -131,6 +131,11 @@ void AnalysisPipeline::loadAnalyzerXrefs(const std::string &Path)
     DatalogHints.readAnalyzerXrefs(Path);
 }
 
+void AnalysisPipeline::loadAnalyzerImports(const std::string &Path)
+{
+    DatalogHints.readAnalyzerImports(Path);
+}
+
 void AnalysisPipeline::releaseAnalyzerScratch()
 {
     DatalogHints.releaseAnalyzerScratch();

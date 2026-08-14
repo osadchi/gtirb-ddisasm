@@ -2272,6 +2272,79 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer rel32 operands: " << Rel32OperandCount << "\n";
 }
 
+void HintsLoader::readAnalyzerImports(const std::string &FileName)
+{
+    std::ifstream Stream(FileName);
+    if(!Stream)
+    {
+        std::cerr << "ERROR: could not find analyzer imports file `" << FileName << "'\n";
+        return;
+    }
+
+    std::string Line;
+    if(!std::getline(Stream, Line))
+    {
+        return;
+    }
+    const auto Header = parseHeader(Line);
+    struct ImportEvidence
+    {
+        uint64_t Iat = 0;
+        bool HasIat = false;
+        std::set<uint64_t> CodeReferences;
+        uint32_t LineNumber = 0;
+    };
+    std::map<std::string, ImportEvidence> Evidence;
+    uint32_t LineNumber = 1;
+    while(std::getline(Stream, Line))
+    {
+        ++LineNumber;
+        if(Line.empty())
+        {
+            continue;
+        }
+        const auto Row = splitTab(Line);
+        std::string Library, Symbol, External, FromText, RefType, FromKind;
+        uint64_t From = 0;
+        if(!getField(Header, Row, "library", Library)
+           || !getField(Header, Row, "symbol", Symbol)
+           || !getField(Header, Row, "external_address", External)
+           || !getField(Header, Row, "ref_from_va", FromText)
+           || !getField(Header, Row, "ref_type", RefType)
+           || !getField(Header, Row, "from_kind", FromKind)
+           || !parseUnsigned(FromText, From))
+        {
+            continue;
+        }
+        ImportEvidence &Item = Evidence[Library + "\t" + Symbol + "\t" + External];
+        if(Item.LineNumber == 0)
+        {
+            Item.LineNumber = LineNumber;
+        }
+        if(FromKind == "data" && RefType == "DATA")
+        {
+            Item.Iat = From;
+            Item.HasIat = true;
+        }
+        else if(FromKind == "code" && isCodeFlowRefType(RefType))
+        {
+            Item.CodeReferences.insert(From);
+        }
+    }
+
+    uint64_t Count = 0;
+    for(const auto &[Key, Item] : Evidence)
+    {
+        if(Item.HasIat && Item.CodeReferences.size() >= 8)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_heavily_referenced_import_iat",
+                     Item.LineNumber, std::to_string(Item.Iat));
+            ++Count;
+        }
+    }
+    std::cerr << "Loaded heavily referenced analyzer IAT slots: " << Count << "\n";
+}
+
 void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Namespace,
                          bool Consume)
 {

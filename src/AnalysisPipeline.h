@@ -74,6 +74,7 @@ public:
     void loadAnalyzerStructuredData(const std::string& Path);
     void loadAnalyzerPtrSlots(const std::string& Path);
     void loadAnalyzerXrefs(const std::string& Path);
+    void loadAnalyzerImports(const std::string& Path);
     void releaseAnalyzerScratch();
     void setConsumeDatalogHintsAfterInsert(bool Enabled)
     {

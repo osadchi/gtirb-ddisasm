@@ -45,7 +45,7 @@ public:
     void readAnalyzerStructuredData(const std::string& FileName);
     void readAnalyzerPtrSlots(const std::string& FileName);
     void readAnalyzerXrefs(const std::string& FileName);
-
+    void readAnalyzerImports(const std::string& FileName);
     /**
     Inserts loaded hints into a souffle program
 

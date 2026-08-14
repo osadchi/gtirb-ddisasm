@@ -396,6 +396,45 @@ void buildInferredSymbols(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
     }
+    // PE import-library proxies are normally known before disassembly.  An
+    // undecorated cdecl import has no @N suffix, however, so create its
+    // __imp__ proxy only when final symbolization actually selected that IAT
+    // reference.  This avoids adding unused proxy symbols to the module.
+    if(Module.getFileFormat() == gtirb::FileFormat::PE)
+    {
+        const auto *ImportedSymbols =
+            Module.getAuxData<gtirb::schema::PeImportedSymbols>();
+        std::set<gtirb::UUID> ImportedUuids;
+        if(ImportedSymbols)
+        {
+            ImportedUuids.insert(ImportedSymbols->begin(), ImportedSymbols->end());
+        }
+        std::set<std::string> NeededProxies;
+        for(auto &T : *Program.getRelation("symbolic_expr"))
+        {
+            SymbolicExpr Expr(T);
+            static const std::string Prefix = "__imp__";
+            if(Expr.Symbol.compare(0, Prefix.size(), Prefix) != 0
+               || Module.findSymbols(Expr.Symbol))
+            {
+                continue;
+            }
+            const std::string Function = Expr.Symbol.substr(Prefix.size());
+            for(gtirb::Symbol &Candidate : Module.findSymbols(Function))
+            {
+                if(ImportedUuids.count(Candidate.getUUID()) != 0)
+                {
+                    NeededProxies.insert(Expr.Symbol);
+                    break;
+                }
+            }
+        }
+        for(const std::string &Name : NeededProxies)
+        {
+            gtirb::Symbol *Symbol = Module.addSymbol(Context, Name);
+            Symbol->setReferent(Module.addProxyBlock(Context));
+        }
+    }
     // Rename ARM mapping symbols.
     std::vector<gtirb::Symbol *> MappingSymbols;
     for(auto &Symbol : Module.symbols())
@@ -4157,7 +4196,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     removeEntryPoint(Module);
     removePreviousModuleContent(Module);
     buildInferredSymbols(Context, Module, Program);
-    purgeRelations(Program, {"inferred_symbol", "abi_intrinsic", "got_reference"});
+    purgeRelations(Program, {"inferred_symbol", "abi_intrinsic"});
     buildSymbolForwarding(Context, Module, Program);
     purgeRelations(Program, {"copy_relocated_symbol"});
     purgeRelations(Program, {"refined_block"});
@@ -4190,6 +4229,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // it produces the same empty SafeSEH policy as the reassemblable PE
     // references and keeps the generated assembly self-contained.
     expandSymbolForwarding(Module, Program);
+    purgeRelations(Program, {"got_reference"});
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);

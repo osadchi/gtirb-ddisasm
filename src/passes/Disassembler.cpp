@@ -2510,7 +2510,8 @@ void recoverAnalyzerRel32Operands(gtirb::Module &Module,
 // selection.  This post-pass is intentionally conservative: it never changes
 // blocks, never replaces an existing expression, and only uses an unambiguous
 // address-named local label whose referent contains the raw HIGHLOW target.
-// Interior targets are represented as label+offset without splitting blocks.
+// Interior and section-tail targets are represented as label+offset without
+// splitting blocks.
 void recoverPeHighlowExpressions(gtirb::Module &Module)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
@@ -2567,6 +2568,38 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
                       return Left.Label->getName() < Right.Label->getName();
                   });
     }
+
+    struct SectionExtent
+    {
+        const gtirb::Section *Section;
+        uint64_t Begin;
+        uint64_t End;
+    };
+    std::vector<SectionExtent> SectionExtents;
+    for(const gtirb::Section &Section : Module.sections())
+    {
+        std::optional<uint64_t> Begin;
+        uint64_t End = 0;
+        for(const gtirb::ByteInterval &Interval : Section.byte_intervals())
+        {
+            if(!Interval.getAddress() || Interval.getSize() == 0)
+            {
+                continue;
+            }
+            const uint64_t IntervalBegin = static_cast<uint64_t>(*Interval.getAddress());
+            const uint64_t IntervalEnd = IntervalBegin + Interval.getSize();
+            Begin = Begin ? std::min(*Begin, IntervalBegin) : IntervalBegin;
+            End = std::max(End, IntervalEnd);
+        }
+        if(Begin)
+        {
+            SectionExtents.push_back(SectionExtent{&Section, *Begin, End});
+        }
+    }
+    std::sort(SectionExtents.begin(), SectionExtents.end(),
+              [](const SectionExtent &Left, const SectionExtent &Right) {
+                  return Left.Begin < Right.Begin;
+              });
 
     const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
     if(!Relocations)
@@ -2661,9 +2694,7 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
             // A numeric local label may intentionally be attached to an
             // earlier block and used as an anchor for a positive addend.  If
             // no label belongs to the target's final block, use the nearest
-            // preceding numeric label in the same loaded section.  This
-            // preserves layout-free PE relocation semantics without creating
-            // a synthetic address or depending on project-specific names.
+            // preceding numeric label in the same loaded section.
             for(const gtirb::Section &Section :
                 Module.findSectionsOn(gtirb::Addr(Target)))
             {
@@ -2684,10 +2715,48 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
                         ResolvedLabel{Label->Address, 0, Label->Label});
                 }
             }
-            if(Candidates.empty())
+        }
+        if(Candidates.empty())
+        {
+            // The PE loader reserves section extents at SectionAlignment, but
+            // GTIRB represents only the explicit virtual size.  A relocation
+            // may therefore target zero-filled writable storage after the
+            // final byte interval and before the next section.  Anchor that
+            // address at the nearest local label from the preceding writable,
+            // non-executable section.
+            auto NextSection = std::upper_bound(
+                SectionExtents.begin(), SectionExtents.end(), Target,
+                [](uint64_t Address, const SectionExtent &Extent) {
+                    return Address < Extent.Begin;
+                });
+            if(NextSection == SectionExtents.begin())
             {
                 continue;
             }
+            const SectionExtent &PreviousSection = *std::prev(NextSection);
+            if(Target < PreviousSection.End
+               || (NextSection != SectionExtents.end() && Target >= NextSection->Begin)
+               || !PreviousSection.Section->isFlagSet(gtirb::SectionFlag::Writable)
+               || PreviousSection.Section->isFlagSet(gtirb::SectionFlag::Executable))
+            {
+                continue;
+            }
+            auto Labels = LocalLabelsBySection.find(PreviousSection.Section->getName());
+            if(Labels == LocalLabelsBySection.end())
+            {
+                continue;
+            }
+            auto Label = std::upper_bound(
+                Labels->second.begin(), Labels->second.end(), Target,
+                [](uint64_t Address, const LocalLabel &Item) {
+                    return Address < Item.Address;
+                });
+            if(Label == Labels->second.begin())
+            {
+                continue;
+            }
+            --Label;
+            Candidates.push_back(ResolvedLabel{Label->Address, 0, Label->Label});
         }
         std::sort(Candidates.begin(), Candidates.end(),
                   [](const ResolvedLabel &Left, const ResolvedLabel &Right) {

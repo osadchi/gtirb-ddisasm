@@ -26,6 +26,7 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <initializer_list>
 #include <regex>
+#include <sstream>
 
 #include "../AuxDataSchema.h"
 #include "../gtirb-decoder/Relations.h"
@@ -2417,12 +2418,14 @@ void recoverAnalyzerTrailingBssOperands(gtirb::Module &Module,
 }
 
 // Direct PE32 E8/E9 operands are relative displacements, so they do not carry
-// base relocations.  If the analyzer decoded the same bytes to the same target
-// and both the complete instruction and its address-named target survived as
-// code, restore an expression omitted by recursive symbolization.  Existing
+// base relocations.  If the analyzer decoded the same complete five-byte span
+// to the same target, restore an expression omitted by recursive
+// symbolization even when interval selection retained that span as data.  A
+// call target independently confirmed as an analyzer function entry may also
+// need its missing FUN_ alias restored on an existing code block.  Existing
 // function symbols remain preferred for calls; local labels remain preferred
 // for jumps, matching the natural distinction between calls and tail branches.
-void recoverAnalyzerRel32Operands(gtirb::Module &Module,
+void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module,
                                   souffle::SouffleProgram &Program)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
@@ -2430,6 +2433,14 @@ void recoverAnalyzerRel32Operands(gtirb::Module &Module,
         return;
 
     std::map<std::pair<std::string, uint64_t>, gtirb::Symbol *> Targets;
+    std::map<uint64_t, gtirb::Symbol *> AddressTargets;
+    std::set<uint64_t> AnalyzerFunctionEntries;
+    for(auto &Tuple : *Program.getRelation("analyzer_function_entry_final"))
+    {
+        gtirb::Addr Address;
+        Tuple >> Address;
+        AnalyzerFunctionEntries.insert(static_cast<uint64_t>(Address));
+    }
     const std::regex LocalPattern(R"(^\.L_([0-9a-fA-F]+)$)");
     const std::regex FunctionPattern(R"(^FUN_([0-9a-fA-F]+)$)");
     for(gtirb::Symbol &Symbol : Module.symbols())
@@ -2440,11 +2451,17 @@ void recoverAnalyzerRel32Operands(gtirb::Module &Module,
         std::smatch Match;
         const std::string Name = Symbol.getName();
         if(std::regex_match(Name, Match, LocalPattern))
+        {
             Targets.emplace(std::make_pair("jump", std::stoull(Match[1].str(), nullptr, 16)),
                             &Symbol);
+            AddressTargets.emplace(std::stoull(Match[1].str(), nullptr, 16), &Symbol);
+        }
         else if(std::regex_match(Name, Match, FunctionPattern))
+        {
             Targets.emplace(std::make_pair("call", std::stoull(Match[1].str(), nullptr, 16)),
                             &Symbol);
+            AddressTargets.emplace(std::stoull(Match[1].str(), nullptr, 16), &Symbol);
+        }
     }
 
     std::set<uint64_t> Existing;
@@ -2458,6 +2475,7 @@ void recoverAnalyzerRel32Operands(gtirb::Module &Module,
     }
 
     size_t Recovered = 0;
+    size_t SynthesizedFunctions = 0;
     for(auto &Tuple : *Program.getRelation("analyzer_rel32_operand_final"))
     {
         gtirb::Addr Address, Target;
@@ -2467,23 +2485,65 @@ void recoverAnalyzerRel32Operands(gtirb::Module &Module,
            || static_cast<uint64_t>(Address) == 0)
             continue;
 
-        auto TargetIt = Targets.find({Kind, static_cast<uint64_t>(Target)});
-        if(TargetIt == Targets.end())
-            continue;
-
         const gtirb::Addr Instruction = Address - 1;
-        bool CompleteCodeInstruction = false;
+        bool CompleteMappedInstruction = false;
         for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(Instruction))
         {
             if(Block.getAddress()
                && *Block.getAddress() <= Instruction
                && Instruction + 5 <= *Block.getAddress() + Block.getSize())
             {
-                CompleteCodeInstruction = true;
+                CompleteMappedInstruction = true;
                 break;
             }
         }
-        if(!CompleteCodeInstruction)
+        if(!CompleteMappedInstruction)
+        {
+            for(gtirb::DataBlock &Block : Module.findDataBlocksOn(Instruction))
+            {
+                if(Block.getAddress()
+                   && *Block.getAddress() <= Instruction
+                   && Instruction + 5 <= *Block.getAddress() + Block.getSize())
+                {
+                    CompleteMappedInstruction = true;
+                    break;
+                }
+            }
+        }
+        if(!CompleteMappedInstruction)
+            continue;
+
+        const uint64_t TargetAddress = static_cast<uint64_t>(Target);
+        auto TargetIt = Targets.find({Kind, TargetAddress});
+        gtirb::Symbol *TargetSymbol = nullptr;
+        if(TargetIt != Targets.end())
+            TargetSymbol = TargetIt->second;
+        else if(Kind == "call" && AnalyzerFunctionEntries.count(TargetAddress) != 0)
+        {
+            for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(Target))
+            {
+                if(!Block.getAddress() || *Block.getAddress() != Target)
+                    continue;
+                std::ostringstream Name;
+                Name << "FUN_" << std::hex << TargetAddress;
+                if(!Module.findSymbols(Name.str()))
+                {
+                    TargetSymbol = Module.addSymbol(Context, Target, Name.str());
+                    TargetSymbol->setReferent(&Block);
+                    Targets.emplace(std::make_pair("call", TargetAddress), TargetSymbol);
+                    AddressTargets.emplace(TargetAddress, TargetSymbol);
+                    ++SynthesizedFunctions;
+                }
+                break;
+            }
+        }
+        if(!TargetSymbol)
+        {
+            if(auto AnyTarget = AddressTargets.find(TargetAddress);
+               AnyTarget != AddressTargets.end())
+                TargetSymbol = AnyTarget->second;
+        }
+        if(!TargetSymbol)
             continue;
 
         auto Intervals = Module.findByteIntervalsOn(Address);
@@ -2495,7 +2555,7 @@ void recoverAnalyzerRel32Operands(gtirb::Module &Module,
             continue;
         const uint64_t Offset = static_cast<uint64_t>(Address - *ByteInterval.getAddress());
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
-            Offset, 0, TargetIt->second, gtirb::SymAttributeSet{});
+            Offset, 0, TargetSymbol, gtirb::SymAttributeSet{});
         if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
             (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
         Existing.insert(static_cast<uint64_t>(Address));
@@ -2503,7 +2563,9 @@ void recoverAnalyzerRel32Operands(gtirb::Module &Module,
     }
     if(Recovered != 0)
         std::cerr << "INFO: Recovered " << Recovered
-                  << " analyzer-confirmed rel32 operands\n";
+                  << " analyzer-confirmed rel32 operands and synthesized "
+                  << SynthesizedFunctions << " analyzer-confirmed function symbols from "
+                  << AnalyzerFunctionEntries.size() << " entries\n";
 }
 
 // Restore PE32 loader-relocated pointers which were left raw after block
@@ -3946,7 +4008,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
     recoverAnalyzerTrailingBssOperands(Module, Program);
-    recoverAnalyzerRel32Operands(Module, Program);
+    recoverAnalyzerRel32Operands(Context, Module, Program);
     removeUnrelocatedWritableDataExpressions(Module);
     // These functions should not create additional symbols.
     buildCFG(Context, Module, Program);

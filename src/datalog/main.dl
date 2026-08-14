@@ -246,6 +246,9 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_ida_linear_instruction(EA:address,Size:unsigned)
 .input analyzer_ida_linear_instruction
 
+.decl analyzer_ida_rel32_instruction(EA:address,Size:unsigned)
+.input analyzer_ida_rel32_instruction
+
 .decl analyzer_ida_collapsed_function(EA:address,Size:unsigned)
 .input analyzer_ida_collapsed_function
 

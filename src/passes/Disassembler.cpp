@@ -2474,13 +2474,51 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                             + Expression.getOffset());
     }
 
-    size_t Recovered = 0;
-    size_t SynthesizedFunctions = 0;
+    std::map<std::pair<uint64_t, std::string>, uint64_t> Candidates;
     for(auto &Tuple : *Program.getRelation("analyzer_rel32_operand_final"))
     {
         gtirb::Addr Address, Target;
         std::string Kind;
         Tuple >> Address >> Target >> Kind;
+        Candidates.emplace(
+            std::make_pair(static_cast<uint64_t>(Address), std::move(Kind)),
+            static_cast<uint64_t>(Target));
+    }
+
+    ModuleByteReader Reader(Module);
+    for(auto &Tuple : *Program.getRelation("analyzer_ida_rel32_instruction_final"))
+    {
+        gtirb::Addr Instruction;
+        uint64_t Size;
+        Tuple >> Instruction >> Size;
+        if(Size != 5)
+            continue;
+        const uint64_t InstructionAddress = static_cast<uint64_t>(Instruction);
+        const auto Encoded = Reader.read(InstructionAddress, 5);
+        if(!Encoded)
+            continue;
+        const uint8_t Opcode = static_cast<uint8_t>(*Encoded & 0xff);
+        if(Opcode != 0xe8 && Opcode != 0xe9)
+            continue;
+        const int32_t Displacement =
+            static_cast<int32_t>(static_cast<uint32_t>((*Encoded >> 8) & 0xffffffff));
+        const int64_t DecodedTarget =
+            static_cast<int64_t>(InstructionAddress) + 5 + Displacement;
+        if(DecodedTarget < 0)
+            continue;
+        Candidates.emplace(
+            std::make_pair(InstructionAddress + 1,
+                           Opcode == 0xe8 ? std::string("call") : std::string("jump")),
+            static_cast<uint64_t>(DecodedTarget));
+    }
+
+    size_t Recovered = 0;
+    size_t SynthesizedFunctions = 0;
+    for(const auto &[Key, TargetAddress] : Candidates)
+    {
+        const gtirb::Addr Address(Key.first);
+        const gtirb::Addr Target(TargetAddress);
+        const std::string &Kind = Key.second;
         if(Existing.count(static_cast<uint64_t>(Address)) != 0
            || static_cast<uint64_t>(Address) == 0)
             continue;
@@ -2513,7 +2551,6 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         if(!CompleteMappedInstruction)
             continue;
 
-        const uint64_t TargetAddress = static_cast<uint64_t>(Target);
         auto TargetIt = Targets.find({Kind, TargetAddress});
         gtirb::Symbol *TargetSymbol = nullptr;
         if(TargetIt != Targets.end())

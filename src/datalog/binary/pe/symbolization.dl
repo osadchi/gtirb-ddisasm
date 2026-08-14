@@ -145,7 +145,17 @@ iat_proxy_symbolic_operand(EA,Index):-
 analyzer_confirmed_code_address_operand(EA,Dest):-
     analyzer_ida_symbolic_instruction(EA),
     symbolic_operand_candidate(EA,_,Dest,_),
-    analyzer_code_block(Dest,_).
+    analyzer_code_block(Dest,_),
+    instruction(EA,Size,_,_,_,_,_,_,_,_),
+    direct_call(EA+Size,_).
+
+.decl analyzer_resource_immediate_address(Dest:address)
+analyzer_resource_immediate_address(Dest):-
+    analyzer_immediate_address(Dest),
+    pe_data_directory("RESOURCE_TABLE",ResourceBegin,ResourceSize),
+    ResourceSize > 0,
+    Dest >= ResourceBegin,
+    Dest < ResourceBegin + ResourceSize.
 
 // In a PE32 image which carries base relocations, an encoded absolute VA is
 // an address only when the loader has a HIGHLOW entry for those exact four
@@ -167,7 +177,7 @@ symbolic_operand_point(EA,Index,-100,"unrelocated PE32 absolute operand"):-
     !direct_call(EA,_),
     !arch.jump(EA),
     !analyzer_data_xref(EA,Dest),
-    !analyzer_immediate_address(Dest),
+    !analyzer_resource_immediate_address(Dest),
     !analyzer_absolute_operand(EA+Offset,Dest),
     !analyzer_confirmed_code_address_operand(EA,Dest),
     !pe_import_entry(Dest,_,_,_).
@@ -183,7 +193,7 @@ symbolic_operand_point(EA,Index,200,"analyzer-confirmed PE32 absolute operand"):
     symbolic_operand_candidate(EA,Index,Dest,_),
     (
         analyzer_data_xref(EA,Dest);
-        analyzer_immediate_address(Dest);
+        analyzer_resource_immediate_address(Dest);
         analyzer_confirmed_code_address_operand(EA,Dest);
         instruction_immediate_offset(EA,Index,Offset,4),
         analyzer_absolute_operand(EA+Offset,Dest);

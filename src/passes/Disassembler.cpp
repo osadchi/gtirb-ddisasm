@@ -3035,9 +3035,11 @@ void recoverIdaRel32TerminatedCodeBlocks(gtirb::Context &Context,
 // to the same target, restore an expression omitted by recursive
 // symbolization even when interval selection retained that span as data.  A
 // call target independently confirmed as an analyzer function entry may also
-// need its missing FUN_ alias restored on an existing code block.  Existing
-// function symbols remain preferred for calls; local labels remain preferred
-// for jumps, matching the natural distinction between calls and tail branches.
+// need its missing FUN_ alias restored on an existing code block.  An IDA
+// procedure target can likewise need its local label before the later function
+// inference pass materializes one.  Existing function symbols remain preferred
+// for calls; local labels remain preferred for jumps, matching the natural
+// distinction between calls and tail branches.
 void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module,
                                   souffle::SouffleProgram &Program)
 {
@@ -3049,7 +3051,7 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
     std::map<uint64_t, gtirb::Symbol *> AddressTargets;
     std::set<uint64_t> AnalyzerFunctionEntries;
     std::set<uint64_t> IdaProcedureEntries;
-    std::map<uint64_t, uint64_t> IdaExplicitDataRuns;
+    std::set<uint64_t> IdaNoReturnProcedureEntries;
     for(auto &Tuple : *Program.getRelation("analyzer_function_entry_final"))
     {
         gtirb::Addr Address;
@@ -3062,15 +3064,11 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         Tuple >> Address;
         IdaProcedureEntries.insert(static_cast<uint64_t>(Address));
     }
-    for(auto &Tuple : *Program.getRelation("analyzer_ida_multi_scalar_data_run_final"))
+    for(auto &Tuple : *Program.getRelation("analyzer_ida_noreturn_procedure_final"))
     {
         gtirb::Addr Address;
-        uint64_t Size;
-        Tuple >> Address >> Size;
-        if(Size != 0)
-        {
-            IdaExplicitDataRuns.emplace(static_cast<uint64_t>(Address), Size);
-        }
+        Tuple >> Address;
+        IdaNoReturnProcedureEntries.insert(static_cast<uint64_t>(Address));
     }
     const std::regex LocalPattern(R"(^\.L_([0-9a-fA-F]+)$)");
     const std::regex FunctionPattern(R"(^FUN_([0-9a-fA-F]+)$)");
@@ -3117,38 +3115,6 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
     }
 
     ModuleByteReader Reader(Module);
-    std::set<uint64_t> IdaDataPrefixedProcedureTargets;
-    for(const auto &[DataAddress, DataSize] : IdaExplicitDataRuns)
-    {
-        const uint64_t TargetAddress = DataAddress + DataSize;
-        if(IdaProcedureEntries.count(TargetAddress) == 0)
-        {
-            continue;
-        }
-        bool ExactDataPrefix = false;
-        for(gtirb::DataBlock &Block : Module.findDataBlocksAt(gtirb::Addr(DataAddress)))
-        {
-            if(Block.getAddress() && static_cast<uint64_t>(*Block.getAddress()) == DataAddress
-               && Block.getSize() == DataSize)
-            {
-                ExactDataPrefix = true;
-                break;
-            }
-        }
-        if(!ExactDataPrefix)
-        {
-            continue;
-        }
-        for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(gtirb::Addr(TargetAddress)))
-        {
-            if(Block.getAddress()
-               && static_cast<uint64_t>(*Block.getAddress()) == TargetAddress)
-            {
-                IdaDataPrefixedProcedureTargets.insert(TargetAddress);
-                break;
-            }
-        }
-    }
     for(auto &Tuple : *Program.getRelation("analyzer_ida_rel32_instruction_final"))
     {
         gtirb::Addr Instruction;
@@ -3184,7 +3150,7 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
 
     size_t Recovered = 0;
     size_t SynthesizedFunctions = 0;
-    size_t SynthesizedDataPrefixedProcedures = 0;
+    size_t SynthesizedIdaProcedures = 0;
     for(const auto &[Key, TargetAddress] : Candidates)
     {
         const gtirb::Addr Address(Key.first);
@@ -3222,6 +3188,14 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         if(!CompleteMappedInstruction)
             continue;
 
+        auto Intervals = Module.findByteIntervalsOn(Address);
+        if(Intervals.empty())
+            continue;
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || Address + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
+            continue;
+
         auto TargetIt = Targets.find({Kind, TargetAddress});
         gtirb::Symbol *TargetSymbol = nullptr;
         if(TargetIt != Targets.end())
@@ -3247,8 +3221,8 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                 break;
             }
         }
-        else if(Kind == "call"
-                && IdaDataPrefixedProcedureTargets.count(TargetAddress) != 0)
+        else if(Kind == "call" && IdaProcedureEntries.count(TargetAddress) != 0
+                && IdaNoReturnProcedureEntries.count(TargetAddress) == 0)
         {
             for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(Target))
             {
@@ -3263,7 +3237,7 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                 {
                     TargetSymbol = Module.addSymbol(Context, Target, Name.str());
                     TargetSymbol->setReferent(&Block);
-                    ++SynthesizedDataPrefixedProcedures;
+                    ++SynthesizedIdaProcedures;
                 }
                 Targets.emplace(std::make_pair("call", TargetAddress), TargetSymbol);
                 AddressTargets.emplace(TargetAddress, TargetSymbol);
@@ -3278,14 +3252,6 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         }
         if(!TargetSymbol)
             continue;
-
-        auto Intervals = Module.findByteIntervalsOn(Address);
-        if(Intervals.empty())
-            continue;
-        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
-        if(!ByteInterval.getAddress()
-           || Address + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
-            continue;
         const uint64_t Offset = static_cast<uint64_t>(Address - *ByteInterval.getAddress());
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
             Offset, 0, TargetSymbol, gtirb::SymAttributeSet{});
@@ -3299,8 +3265,7 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                   << " analyzer-confirmed rel32 operands and synthesized "
                   << SynthesizedFunctions << " analyzer-confirmed function symbols from "
                   << AnalyzerFunctionEntries.size() << " entries and "
-                  << SynthesizedDataPrefixedProcedures
-                  << " IDA data-prefixed procedure labels\n";
+                  << SynthesizedIdaProcedures << " IDA procedure labels\n";
 }
 
 // Restore PE32 loader-relocated pointers which were left raw after block

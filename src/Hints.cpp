@@ -826,6 +826,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::vector<IdaProcedureInstruction> IdaAllProcedureInstructions;
     std::set<uint64_t> IdaDirectTransferStarts;
     std::set<uint64_t> IdaProcedureStarts;
+    std::set<uint64_t> IdaNoReturnProcedureStarts;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -887,6 +888,10 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                 DataVa = std::stoull(Line.substr(Colon + 1, 8), &Pos, 16);
                 if(Pos == 8)
                 {
+                    if(containsCaseInsensitive(Line, "Attributes: noreturn"))
+                    {
+                        IdaNoReturnProcedureStarts.insert(DataVa);
+                    }
                     // IDA emits wide strings as one or more consecutive
                     // `text "UTF-16LE", ...` directives.  The address on the
                     // following listing line is the exact end of this data.
@@ -926,6 +931,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         PreviousIdaInstruction = 0;
                         addTuple(AnalyzerNamespace, "analyzer_ida_procedure_start",
                                  LineNumber, std::to_string(DataVa));
+                        if(IdaNoReturnProcedureStarts.count(DataVa) != 0)
+                        {
+                            addTuple(AnalyzerNamespace,
+                                     "analyzer_ida_noreturn_procedure", LineNumber,
+                                     std::to_string(DataVa));
+                        }
                     }
                     std::string Rest = Line.substr(Colon + 1 + 8);
                     auto Comment = Rest.find(';');

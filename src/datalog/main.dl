@@ -240,6 +240,15 @@ binary_isa(ArchName):-
 .decl analyzer_ida_procedure_start(EA:address)
 .input analyzer_ida_procedure_start
 
+.decl analyzer_ida_noreturn_procedure(EA:address)
+.input analyzer_ida_noreturn_procedure
+
+.decl analyzer_ida_noreturn_procedure_final(EA:address)
+.output analyzer_ida_noreturn_procedure_final
+
+analyzer_ida_noreturn_procedure_final(EA):-
+    analyzer_ida_noreturn_procedure(EA).
+
 .decl analyzer_ida_procedure_candidate(EA:address)
 .output analyzer_ida_procedure_candidate
 

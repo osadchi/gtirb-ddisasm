@@ -435,6 +435,18 @@ analyzer_missing_procedure_instruction(EA,Size):-
     analyzer_ida_linear_instruction(EA,Size),
     !refined_block(EA).
 
+// Both analyzers independently decoded the same instruction inside a
+// procedure, but final interval selection retained its bytes only as data.
+// Keep this stronger subset separate from the bounded-island relation: the
+// GTIRB materializer can safely carve complete runs even at an unbounded data
+// edge, while still refusing every range that overlaps surviving code.
+.decl analyzer_missing_consensus_instruction(EA:address,Size:unsigned)
+.output analyzer_missing_consensus_instruction
+
+analyzer_missing_consensus_instruction(EA,Size):-
+    analyzer_consensus_instruction(EA,Size),
+    !code_in_refined_block(EA,_).
+
 analyzer_ghidra_instruction_overlaps_final_block(Block,Size):-
     block_information(Block,Size,_,_),
     analyzer_ghidra_instruction(Instruction,InstructionSize),

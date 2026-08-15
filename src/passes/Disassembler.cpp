@@ -2208,6 +2208,170 @@ void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Modu
     }
 }
 
+// Recover maximal instruction runs for which Ghidra and IDA independently
+// agree on every instruction boundary inside a procedure.  Unlike the older
+// bounded-island recovery, a run may touch a data-region edge; safety comes
+// from requiring complete DataBlock coverage and rejecting any surviving code
+// overlap.  Partial DataBlocks are split so adjacent tables remain data.
+void recoverAnalyzerConsensusDataRuns(gtirb::Context &Context,
+                                      gtirb::Module &Module,
+                                      souffle::SouffleProgram &Program)
+{
+    std::map<gtirb::Addr, uint64_t> Instructions;
+    for(auto &Tuple : *Program.getRelation("analyzer_missing_consensus_instruction"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+            Instructions.emplace(Address, Size);
+    }
+
+    struct Run
+    {
+        gtirb::Addr Begin;
+        gtirb::Addr End;
+    };
+    std::vector<Run> Runs;
+    for(auto It = Instructions.begin(); It != Instructions.end();)
+    {
+        const gtirb::Addr Begin = It->first;
+        gtirb::Addr End = It->first + It->second;
+        ++It;
+        while(It != Instructions.end() && It->first == End)
+        {
+            End += It->second;
+            ++It;
+        }
+        Runs.push_back({Begin, End});
+    }
+
+    auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+    auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+    size_t Recovered = 0;
+    size_t SkippedCodeOverlap = 0;
+    size_t SkippedIncompleteCoverage = 0;
+    for(const Run &Item : Runs)
+    {
+        auto Intervals = Module.findByteIntervalsOn(Item.Begin);
+        if(Intervals.empty())
+            continue;
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || Item.End > *ByteInterval.getAddress() + ByteInterval.getSize())
+            continue;
+
+        bool CodeOverlap = false;
+        for(gtirb::CodeBlock &Block : ByteInterval.code_blocks())
+        {
+            if(!Block.getAddress())
+                continue;
+            const gtirb::Addr BlockEnd = *Block.getAddress() + Block.getSize();
+            if(*Block.getAddress() < Item.End && Item.Begin < BlockEnd)
+            {
+                CodeOverlap = true;
+                break;
+            }
+        }
+        if(CodeOverlap)
+        {
+            ++SkippedCodeOverlap;
+            continue;
+        }
+
+        std::vector<gtirb::DataBlock *> Overlaps;
+        for(gtirb::DataBlock &Block : ByteInterval.data_blocks())
+        {
+            if(!Block.getAddress())
+                continue;
+            const gtirb::Addr BlockEnd = *Block.getAddress() + Block.getSize();
+            if(*Block.getAddress() < Item.End && Item.Begin < BlockEnd)
+                Overlaps.push_back(&Block);
+        }
+        std::sort(Overlaps.begin(), Overlaps.end(), [](const auto *Left, const auto *Right) {
+            return *Left->getAddress() < *Right->getAddress();
+        });
+        gtirb::Addr Cursor = Item.Begin;
+        for(const gtirb::DataBlock *Block : Overlaps)
+        {
+            const gtirb::Addr BlockBegin = std::max(Item.Begin, *Block->getAddress());
+            const gtirb::Addr BlockEnd =
+                std::min(Item.End, *Block->getAddress() + Block->getSize());
+            if(BlockBegin > Cursor)
+                break;
+            Cursor = std::max(Cursor, BlockEnd);
+        }
+        if(Cursor != Item.End)
+        {
+            ++SkippedIncompleteCoverage;
+            continue;
+        }
+
+        struct Fragment
+        {
+            gtirb::Addr Begin;
+            uint64_t Size;
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> Alignment;
+        };
+        std::vector<Fragment> Fragments;
+        std::optional<uint64_t> RecoveredAlignment;
+        for(gtirb::DataBlock *Block : Overlaps)
+        {
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> Alignment;
+            if(Encodings)
+            {
+                if(auto It = Encodings->find(Block->getUUID()); It != Encodings->end())
+                    Encoding = It->second;
+            }
+            if(Alignments)
+            {
+                if(auto It = Alignments->find(Block->getUUID()); It != Alignments->end())
+                    Alignment = It->second;
+            }
+            const gtirb::Addr BlockBegin = *Block->getAddress();
+            const gtirb::Addr BlockEnd = BlockBegin + Block->getSize();
+            if(BlockBegin < Item.Begin)
+                Fragments.push_back(
+                    {BlockBegin, static_cast<uint64_t>(Item.Begin - BlockBegin),
+                     Encoding, Alignment});
+            else if(BlockBegin == Item.Begin && Alignment)
+                RecoveredAlignment = Alignment;
+            if(Item.End < BlockEnd)
+                Fragments.push_back(
+                    {Item.End, static_cast<uint64_t>(BlockEnd - Item.End),
+                     Encoding, std::nullopt});
+            if(Encodings)
+                Encodings->erase(Block->getUUID());
+            if(Alignments)
+                Alignments->erase(Block->getUUID());
+            ByteInterval.removeBlock(Block);
+        }
+
+        for(const Fragment &Fragment : Fragments)
+        {
+            auto *Block = ByteInterval.addBlock<gtirb::DataBlock>(
+                Context, Fragment.Begin - *ByteInterval.getAddress(), Fragment.Size);
+            if(Fragment.Encoding && Encodings)
+                (*Encodings)[Block->getUUID()] = *Fragment.Encoding;
+            if(Fragment.Alignment && Alignments)
+                (*Alignments)[Block->getUUID()] = *Fragment.Alignment;
+        }
+        auto *Code = ByteInterval.addBlock<gtirb::CodeBlock>(
+            Context, Item.Begin - *ByteInterval.getAddress(), Item.End - Item.Begin,
+            gtirb::DecodeMode::Default);
+        if(RecoveredAlignment && Alignments)
+            (*Alignments)[Code->getUUID()] = *RecoveredAlignment;
+        ++Recovered;
+    }
+    if(Recovered != 0 || SkippedCodeOverlap != 0 || SkippedIncompleteCoverage != 0)
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " analyzer-consensus data runs as code; skipped "
+                  << SkippedCodeOverlap << " code overlaps and "
+                  << SkippedIncompleteCoverage << " incomplete data ranges\n";
+}
+
 // A Ghidra block reached by fallthrough from the preceding block in the same
 // function is executable even when interval selection retained its bytes as
 // data.  Restore only an exact whole-DataBlock match; partial carving remains
@@ -4218,6 +4382,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     retypeDelphiMetadataBlocks(Context, Module, Program);
     recoverAnalyzerMissingFunctions(Context, Module, Program);
     recoverAnalyzerCodeDataIslands(Context, Module, Program);
+    recoverAnalyzerConsensusDataRuns(Context, Module, Program);
     recoverAnalyzerFunctionFallthroughBlocks(Context, Module, Program);
     recoverAnalyzerUd2Blocks(Context, Module, Program);
     buildCfiDirectives(Module, Program);

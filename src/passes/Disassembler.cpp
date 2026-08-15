@@ -4724,8 +4724,13 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
     recoverAnalyzerTrailingBssOperands(Module, Program);
-    recoverAnalyzerRel32Operands(Context, Module, Program);
     removeUnrelocatedWritableDataExpressions(Module);
+    // Analyzer-confirmed E8/E9 operands are PC-relative and therefore do not
+    // carry PE HIGHLOW relocations.  Restore them only after pruning plain
+    // absolute expressions from data blocks, otherwise the pruning pass can
+    // erase a valid rel32 expression it has no relocation-based way to
+    // distinguish from an absolute pointer.
+    recoverAnalyzerRel32Operands(Context, Module, Program);
     // These functions should not create additional symbols.
     buildCFG(Context, Module, Program);
     buildPadding(Module, Program);

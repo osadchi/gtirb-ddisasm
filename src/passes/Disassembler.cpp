@@ -2073,6 +2073,241 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
     }
 }
 
+// Recover complete Ghidra basic-block graphs rooted at a structurally verified
+// function-pointer-table entry.  The Datalog relation follows only
+// jump/fallthrough edges, never calls.  Process address-contiguous graph runs
+// atomically so an accidental surviving instruction which crosses an analyzer
+// block boundary cannot prevent recovery of the surrounding real code.
+void recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Module,
+                                     souffle::SouffleProgram &Program)
+{
+    struct AnalyzerBlock
+    {
+        uint64_t Begin;
+        uint64_t Size;
+    };
+    std::vector<AnalyzerBlock> Blocks;
+    for(auto &Tuple : *Program.getRelation("analyzer_missing_strong_flow_block"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            Blocks.push_back({static_cast<uint64_t>(Address), Size});
+        }
+    }
+    std::sort(Blocks.begin(), Blocks.end(), [](const auto &Left, const auto &Right) {
+        if(Left.Begin != Right.Begin)
+        {
+            return Left.Begin < Right.Begin;
+        }
+        return Left.Size < Right.Size;
+    });
+    Blocks.erase(std::unique(Blocks.begin(), Blocks.end(), [](const auto &Left,
+                                                              const auto &Right) {
+                     return Left.Begin == Right.Begin && Left.Size == Right.Size;
+                 }),
+                 Blocks.end());
+
+    auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+    auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+    size_t RecoveredBlocks = 0;
+    size_t SkippedRuns = 0;
+    for(size_t First = 0; First < Blocks.size();)
+    {
+        size_t Last = First + 1;
+        uint64_t RunBegin = Blocks[First].Begin;
+        uint64_t RunEnd = RunBegin + Blocks[First].Size;
+        while(Last < Blocks.size() && Blocks[Last].Begin == RunEnd)
+        {
+            RunEnd += Blocks[Last].Size;
+            ++Last;
+        }
+
+        auto Intervals = Module.findByteIntervalsOn(gtirb::Addr(RunBegin));
+        if(Intervals.empty())
+        {
+            ++SkippedRuns;
+            First = Last;
+            continue;
+        }
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || RunEnd > static_cast<uint64_t>(*ByteInterval.getAddress())
+                           + ByteInterval.getSize())
+        {
+            ++SkippedRuns;
+            First = Last;
+            continue;
+        }
+
+        std::vector<gtirb::CodeBlock *> CodeToRemove;
+        std::vector<gtirb::DataBlock *> DataToRemove;
+        std::vector<std::pair<uint64_t, uint64_t>> Coverage;
+        bool PartialCodeOverlap = false;
+        for(gtirb::CodeBlock &Block : ByteInterval.code_blocks())
+        {
+            if(!Block.getAddress())
+            {
+                continue;
+            }
+            const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+            const uint64_t End = Begin + Block.getSize();
+            if(Begin < RunEnd && RunBegin < End)
+            {
+                if(Begin < RunBegin || RunEnd < End)
+                {
+                    PartialCodeOverlap = true;
+                    break;
+                }
+                CodeToRemove.push_back(&Block);
+                Coverage.emplace_back(Begin, End);
+            }
+        }
+        if(PartialCodeOverlap)
+        {
+            ++SkippedRuns;
+            First = Last;
+            continue;
+        }
+
+        struct DataFragment
+        {
+            uint64_t Begin;
+            uint64_t Size;
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> Alignment;
+        };
+        std::vector<DataFragment> Fragments;
+        std::optional<uint64_t> RecoveredAlignment;
+        for(gtirb::DataBlock &Block : ByteInterval.data_blocks())
+        {
+            if(!Block.getAddress())
+            {
+                continue;
+            }
+            const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+            const uint64_t End = Begin + Block.getSize();
+            if(Begin >= RunEnd || RunBegin >= End)
+            {
+                continue;
+            }
+            DataToRemove.push_back(&Block);
+            Coverage.emplace_back(std::max(Begin, RunBegin), std::min(End, RunEnd));
+
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> Alignment;
+            if(Encodings)
+            {
+                if(auto It = Encodings->find(Block.getUUID()); It != Encodings->end())
+                {
+                    Encoding = It->second;
+                }
+            }
+            if(Alignments)
+            {
+                if(auto It = Alignments->find(Block.getUUID()); It != Alignments->end())
+                {
+                    Alignment = It->second;
+                }
+            }
+            if(Begin < RunBegin)
+            {
+                Fragments.push_back(
+                    {Begin, RunBegin - Begin, Encoding, Alignment});
+            }
+            else if(Begin == RunBegin && Alignment)
+            {
+                RecoveredAlignment = Alignment;
+            }
+            if(RunEnd < End)
+            {
+                Fragments.push_back(
+                    {RunEnd, End - RunEnd, Encoding, std::nullopt});
+            }
+        }
+
+        std::sort(Coverage.begin(), Coverage.end());
+        uint64_t CoveredEnd = RunBegin;
+        for(const auto &[Begin, End] : Coverage)
+        {
+            if(Begin > CoveredEnd)
+            {
+                break;
+            }
+            CoveredEnd = std::max(CoveredEnd, End);
+        }
+        if(CoveredEnd < RunEnd || DataToRemove.empty())
+        {
+            ++SkippedRuns;
+            First = Last;
+            continue;
+        }
+
+        for(gtirb::CodeBlock *Block : CodeToRemove)
+        {
+            if(Alignments)
+            {
+                if(auto It = Alignments->find(Block->getUUID()); It != Alignments->end())
+                {
+                    if(static_cast<uint64_t>(*Block->getAddress()) == RunBegin)
+                    {
+                        RecoveredAlignment = It->second;
+                    }
+                    Alignments->erase(It);
+                }
+            }
+            ByteInterval.removeBlock(Block);
+        }
+        for(gtirb::DataBlock *Block : DataToRemove)
+        {
+            if(Encodings)
+            {
+                Encodings->erase(Block->getUUID());
+            }
+            if(Alignments)
+            {
+                Alignments->erase(Block->getUUID());
+            }
+            ByteInterval.removeBlock(Block);
+        }
+        for(const DataFragment &Fragment : Fragments)
+        {
+            gtirb::DataBlock *Data = ByteInterval.addBlock<gtirb::DataBlock>(
+                Context, Fragment.Begin - static_cast<uint64_t>(*ByteInterval.getAddress()),
+                Fragment.Size);
+            if(Fragment.Encoding && Encodings)
+            {
+                (*Encodings)[Data->getUUID()] = *Fragment.Encoding;
+            }
+            if(Fragment.Alignment && Alignments)
+            {
+                (*Alignments)[Data->getUUID()] = *Fragment.Alignment;
+            }
+        }
+        for(size_t Index = First; Index < Last; ++Index)
+        {
+            gtirb::CodeBlock *Code = ByteInterval.addBlock<gtirb::CodeBlock>(
+                Context,
+                Blocks[Index].Begin - static_cast<uint64_t>(*ByteInterval.getAddress()),
+                Blocks[Index].Size, gtirb::DecodeMode::Default);
+            if(Index == First && RecoveredAlignment && Alignments)
+            {
+                (*Alignments)[Code->getUUID()] = *RecoveredAlignment;
+            }
+        }
+        RecoveredBlocks += Last - First;
+        First = Last;
+    }
+    if(RecoveredBlocks != 0 || SkippedRuns != 0)
+    {
+        std::cerr << "INFO: Recovered " << RecoveredBlocks
+                  << " strong-flow analyzer blocks as code; skipped " << SkippedRuns
+                  << " incomplete runs\n";
+    }
+}
+
 // Recover a run that recursive descent left as data even though every
 // instruction in the run was independently decoded by Ghidra and IDA inside
 // an IDA procedure.  The data must form a complete island between two existing
@@ -4404,6 +4639,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                     "symbolic_expr_symbol_minus_symbol", "symbolic_expr_attribute", "op_immediate",
                     "op_indirect", "instruction"});
     retypeDelphiMetadataBlocks(Context, Module, Program);
+    recoverAnalyzerStrongFlowBlocks(Context, Module, Program);
     recoverAnalyzerMissingFunctions(Context, Module, Program);
     recoverAnalyzerCodeDataIslands(Context, Module, Program);
     recoverAnalyzerConsensusDataRuns(Context, Module, Program);

@@ -81,6 +81,9 @@
 .decl analyzer_missing_reached_function_span(Block:address,Size:unsigned)
 .output analyzer_missing_reached_function_span
 
+.decl analyzer_missing_strong_flow_block(Block:address,Size:unsigned)
+.output analyzer_missing_strong_flow_block
+
 .decl analyzer_missing_procedure_instruction(EA:address,Size:unsigned)
 .output analyzer_missing_procedure_instruction
 
@@ -416,6 +419,79 @@ analyzer_missing_reached_function_span(Block,Size):-
     analyzer_function_entry(Target),
     !analyzer_ida_pointer_record_overlap(Block,Size),
     !block_information(Block,Size,_,_).
+
+// A pointer embedded between confirmed code pointers in a data segment is a
+// table entry rather than an accidental integer.  If Ghidra independently
+// supplies a block graph for its target and that graph contains a real rel32
+// call, recover the whole intra-procedural graph.  This handles function-table
+// entries whose target was defeated by a competing data interpretation while
+// avoiding names, addresses, byte signatures, and traversal into callees.
+.decl analyzer_code_pointer_table_anchor(Slot:address,Section:symbol)
+.decl analyzer_code_pointer_table_candidate(Slot:address,Block:address,Size:unsigned,PtSize:unsigned,Section:symbol)
+.decl analyzer_code_pointer_before_candidate(Slot:address)
+.decl analyzer_code_pointer_after_candidate(Slot:address)
+.decl analyzer_code_pointer_table_root(Block:address,Size:unsigned)
+.decl analyzer_pointer_table_flow_block(Root:address,Block:address,Size:unsigned)
+.decl analyzer_pointer_table_flow_has_call(Root:address)
+.decl analyzer_pointer_table_flow_has_pointer_overlap(Root:address)
+.decl analyzer_strong_flow_block(Block:address,Size:unsigned)
+
+analyzer_code_pointer_table_anchor(Slot,Section):-
+    arch.pointer_size(PtSize),
+    analyzer_pointer_slot_section(Slot,Target,PtSize,Section),
+    refined_block(Target),
+    data_section(Section).
+
+analyzer_code_pointer_table_candidate(Slot,Block,Size,PtSize,Section):-
+    arch.pointer_size(PtSize),
+    analyzer_pointer_slot_section(Slot,Block,PtSize,Section),
+    analyzer_code_block(Block,Size),
+    !refined_block(Block),
+    data_section(Section).
+
+// Compute the two bounded probes independently.  Keeping the candidate slot
+// in the driving key avoids a 16x16 distance cross-product over the complete
+// analyzer pointer relation on large Delphi images.
+analyzer_code_pointer_before_candidate(Slot):-
+    analyzer_code_pointer_table_candidate(Slot,_,_,PtSize,Section),
+    BeforeDistance = range(PtSize,PtSize * 16 + 1,PtSize),
+    analyzer_code_pointer_table_anchor(Slot - BeforeDistance,Section).
+
+analyzer_code_pointer_after_candidate(Slot):-
+    analyzer_code_pointer_table_candidate(Slot,_,_,PtSize,Section),
+    AfterDistance = range(PtSize,PtSize * 16 + 1,PtSize),
+    analyzer_code_pointer_table_anchor(Slot + AfterDistance,Section).
+
+analyzer_code_pointer_table_root(Block,Size):-
+    analyzer_code_pointer_table_candidate(Slot,Block,Size,_,_),
+    analyzer_code_pointer_before_candidate(Slot),
+    analyzer_code_pointer_after_candidate(Slot).
+
+analyzer_pointer_table_flow_block(Root,Root,Size):-
+    analyzer_code_pointer_table_root(Root,Size).
+
+analyzer_pointer_table_flow_block(Root,Block,Size):-
+    analyzer_pointer_table_flow_block(Root,Previous,_),
+    analyzer_intra_code_edge(Previous,Block),
+    analyzer_code_block(Block,Size).
+
+analyzer_pointer_table_flow_has_call(Root):-
+    analyzer_pointer_table_flow_block(Root,Block,Size),
+    analyzer_rel32_operand(CallEA,_,"call"),
+    Block <= CallEA,
+    CallEA < Block + Size.
+
+analyzer_pointer_table_flow_has_pointer_overlap(Root):-
+    analyzer_pointer_table_flow_block(Root,Block,Size),
+    analyzer_ida_pointer_record_overlap(Block,Size).
+
+analyzer_strong_flow_block(Block,Size):-
+    analyzer_pointer_table_flow_block(Root,Block,Size),
+    analyzer_pointer_table_flow_has_call(Root),
+    !analyzer_pointer_table_flow_has_pointer_overlap(Root).
+
+analyzer_missing_strong_flow_block(Block,Size):-
+    analyzer_strong_flow_block(Block,Size).
 
 .decl analyzer_missing_function_fallthrough_block(Block:address,Size:unsigned)
 .output analyzer_missing_function_fallthrough_block

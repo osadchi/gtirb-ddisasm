@@ -557,6 +557,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t FunctionFallthroughCount = 0;
+    uint64_t IntraCodeEdgeCount = 0;
     std::unordered_map<std::string, uint64_t> CodeSectionBytes;
     uint64_t PreviousFallthrough = 0;
     std::string PreviousFunctionEntry;
@@ -574,6 +575,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         std::string FunctionEntry;
         std::string Section;
         std::string FallthroughText;
+        std::string FlowDestinations;
         uint64_t Start = 0;
         uint64_t Size = 0;
         if(!getField(Header, Row, "start_va", StartText) || !getField(Header, Row, "size", SizeText)
@@ -584,6 +586,32 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         addTuple(AnalyzerNamespace, "analyzer_code_block", LineNumber,
                  std::to_string(Start) + "\t" + std::to_string(Size));
         ++Count;
+
+        if(getField(Header, Row, "flow_dests", FlowDestinations))
+        {
+            std::stringstream Destinations(FlowDestinations);
+            std::string Destination;
+            while(std::getline(Destinations, Destination, ';'))
+            {
+                const size_t Separator = Destination.find(':');
+                if(Separator == std::string::npos)
+                {
+                    continue;
+                }
+                const std::string TargetText = Destination.substr(0, Separator);
+                const std::string FlowType = Destination.substr(Separator + 1);
+                uint64_t Target = 0;
+                if((containsCaseInsensitive(FlowType, "JUMP")
+                    || containsCaseInsensitive(FlowType, "FALL_THROUGH"))
+                   && !containsCaseInsensitive(FlowType, "CALL")
+                   && parseUnsigned(TargetText, Target))
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_intra_code_edge", LineNumber,
+                             std::to_string(Start) + "\t" + std::to_string(Target));
+                    ++IntraCodeEdgeCount;
+                }
+            }
+        }
 
         if(getField(Header, Row, "section", Section) && !Section.empty())
         {
@@ -616,6 +644,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer intra-function fallthrough blocks: "
               << FunctionFallthroughCount << "\n";
+    std::cerr << "Loaded analyzer intra-code edges: " << IntraCodeEdgeCount << "\n";
 }
 
 void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
@@ -2072,6 +2101,7 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
         std::string RefType;
         std::string FunctionEntry;
         std::string BytesText;
+        std::string Section;
         uint64_t Slot = 0;
         uint64_t Target = 0;
         uint64_t Width = 0;
@@ -2081,6 +2111,7 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
            || !getField(Header, Row, "width", WidthText)
            || !getField(Header, Row, "ref_type", RefType)
            || !getField(Header, Row, "function_entry", FunctionEntry)
+           || !getField(Header, Row, "section", Section)
            || !getField(Header, Row, "bytes", BytesText)
            || !parseUnsigned(SlotText, Slot) || !parseUnsigned(TargetText, Target)
            || !parseUnsigned(WidthText, Width) || Width == 0
@@ -2101,6 +2132,9 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
         addTuple(AnalyzerNamespace, "analyzer_pointer_slot", LineNumber,
                  std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
                      + std::to_string(Width));
+        addTuple(AnalyzerNamespace, "analyzer_pointer_slot_section", LineNumber,
+                 std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
+                     + std::to_string(Width) + "\t" + Section);
         ++Count;
     }
     std::cerr << "Loaded analyzer pointer slots: " << Count << "\n";

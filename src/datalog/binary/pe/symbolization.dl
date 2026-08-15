@@ -297,8 +297,6 @@ symbolic_operand_point(EA,Index,-101,"unrelocated PE32 absolute operand"):-
     !arch.jump(EA),
     !analyzer_resource_immediate_address(Dest),
     !analyzer_confirmed_code_address_operand(EA,Dest),
-    !analyzer_confirmed_code_data_operand(EA,Dest),
-    !analyzer_unclassified_code_xref_operand(EA,Dest),
     !pe_import_entry(Dest,_,_,_).
 
 // Structural analyzer evidence can still identify an intentional address when
@@ -311,9 +309,32 @@ symbolic_operand_point(EA,Index,200,"analyzer-confirmed PE32 absolute operand"):
     (
         analyzer_resource_immediate_address(Dest);
         analyzer_confirmed_code_address_operand(EA,Dest);
-        analyzer_confirmed_code_data_operand(EA,Dest);
         analyzer_unclassified_code_xref_operand(EA,Dest)
     ).
+
+// The generic score is deliberately additive, so unrelated data-flow evidence
+// can turn the -101 penalty above into a zero-score tie.  For a PE32 image that
+// actually carries HIGHLOW relocations, however, the loader contract is a hard
+// fact: an absolute four-byte operand without a relocation is not an image
+// pointer.  Veto that final tie while retaining only authoritative structural
+// exceptions (resources, confirmed address operands, and imports).  This is
+// derived solely from PE metadata and contains no image-specific values or
+// addresses.
+suppressed_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    relocation(_,"HIGHLOW",_,_,_,_,_),
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    (
+        instruction_immediate_offset(EA,Index,Offset,4);
+        instruction_displacement_offset(EA,Index,Offset,4)
+    ),
+    !relocation(EA+Offset,"HIGHLOW",_,_,_,_,_),
+    !direct_call(EA,_),
+    !arch.jump(EA),
+    !analyzer_resource_immediate_address(Dest),
+    !analyzer_confirmed_code_address_operand(EA,Dest),
+    !pe_import_entry(Dest,_,_,_).
 
 symbolic_expr(EA+InstrOffset,Size,ImpSymbol,0):-
     iat_proxy_symbolic_operand(EA,Index),
@@ -587,7 +608,7 @@ pe_reverse_operand_match("DOS_INDIRECT",EA,Index,Op,Offset,Size):-
     binary_format("PE"),
     base_address(ImageBase),
     instruction_get_op_by_operator(Op,EA,Index),
-    op_indirect(Op,_,_,_,1,Offset,Size),
+    op_indirect(Op,"NONE","NONE","NONE",1,Offset,Size),
     as(Offset,address) >= ImageBase,
     as(Offset,address) <= ImageBase + 64.
 
@@ -609,7 +630,7 @@ dos_header_symbolic_operand(EA,Dest):-
     pc_relative_operand(EA,_,Dest),
     instruction_displacement_offset(EA,Op_index,Disp_offset,_),
     instruction_get_op(EA,Op_index,Op),
-    op_indirect(Op,_,_,_,_,_,Size),
+    op_indirect(Op,"NONE","NONE","NONE",_,_,Size),
     Dest > ImageBase,
     Dest < ImageBase + 64.
 

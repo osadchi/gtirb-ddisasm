@@ -280,7 +280,10 @@ analyzer_unclassified_code_xref_operand(EA,Dest):-
 // relative control flow and IAT proxy operands are represented by separate
 // rules and intentionally remain symbolic without a HIGHLOW at the rel32
 // field itself.
-symbolic_operand_point(EA,Index,-100,"unrelocated PE32 absolute operand"):-
+// A lone analyzer DATA xref contributes +100 in the generic symbolization
+// rules.  Make the architectural absence of HIGHLOW decisive instead of a
+// zero-score tie; the +200 structural exceptions below still win.
+symbolic_operand_point(EA,Index,-101,"unrelocated PE32 absolute operand"):-
     binary_format("PE"),
     binary_isa("X86"),
     relocation(_,"HIGHLOW",_,_,_,_,_),

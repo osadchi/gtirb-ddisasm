@@ -3151,6 +3151,7 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
     size_t Recovered = 0;
     size_t SynthesizedFunctions = 0;
     size_t SynthesizedIdaProcedures = 0;
+    size_t SynthesizedJumpTargets = 0;
     for(const auto &[Key, TargetAddress] : Candidates)
     {
         const gtirb::Addr Address(Key.first);
@@ -3244,6 +3245,44 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                 break;
             }
         }
+        else if(Kind == "jump")
+        {
+            // A direct E9 target may acquire its natural local label only in
+            // the later function-inference pass.  When the analyzer and the
+            // encoded displacement agree and block selection already retained
+            // a code block beginning exactly at the target, materialize that
+            // label now so the rel32 expression is not lost merely because of
+            // pass ordering.
+            const uint64_t InstructionAddress = static_cast<uint64_t>(Address) - 1;
+            const auto Encoded = Reader.read(InstructionAddress, 5);
+            if(Encoded && static_cast<uint8_t>(*Encoded & 0xff) == 0xe9)
+            {
+                const int32_t Displacement = static_cast<int32_t>(
+                    static_cast<uint32_t>((*Encoded >> 8) & 0xffffffff));
+                const int64_t DecodedTarget =
+                    static_cast<int64_t>(InstructionAddress) + 5 + Displacement;
+                if(DecodedTarget == static_cast<int64_t>(TargetAddress))
+                {
+                    for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(Target))
+                    {
+                        if(!Block.getAddress() || *Block.getAddress() != Target)
+                            continue;
+                        std::ostringstream Name;
+                        Name << ".L_" << std::hex << TargetAddress;
+                        TargetSymbol = findSymbol(Module, Target, Name.str());
+                        if(!TargetSymbol)
+                        {
+                            TargetSymbol = Module.addSymbol(Context, Target, Name.str());
+                            TargetSymbol->setReferent(&Block);
+                            ++SynthesizedJumpTargets;
+                        }
+                        Targets.emplace(std::make_pair("jump", TargetAddress), TargetSymbol);
+                        AddressTargets.emplace(TargetAddress, TargetSymbol);
+                        break;
+                    }
+                }
+            }
+        }
         if(!TargetSymbol)
         {
             if(auto AnyTarget = AddressTargets.find(TargetAddress);
@@ -3265,7 +3304,8 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                   << " analyzer-confirmed rel32 operands and synthesized "
                   << SynthesizedFunctions << " analyzer-confirmed function symbols from "
                   << AnalyzerFunctionEntries.size() << " entries and "
-                  << SynthesizedIdaProcedures << " IDA procedure labels\n";
+                  << SynthesizedIdaProcedures << " IDA procedure labels and "
+                  << SynthesizedJumpTargets << " direct-jump labels\n";
 }
 
 // Restore PE32 loader-relocated pointers which were left raw after block

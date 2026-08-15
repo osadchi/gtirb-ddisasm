@@ -2358,11 +2358,23 @@ void recoverAnalyzerConsensusDataRuns(gtirb::Context &Context,
             if(Fragment.Alignment && Alignments)
                 (*Alignments)[Block->getUUID()] = *Fragment.Alignment;
         }
-        auto *Code = ByteInterval.addBlock<gtirb::CodeBlock>(
-            Context, Item.Begin - *ByteInterval.getAddress(), Item.End - Item.Begin,
-            gtirb::DecodeMode::Default);
-        if(RecoveredAlignment && Alignments)
-            (*Alignments)[Code->getUUID()] = *RecoveredAlignment;
+        // Preserve the independently confirmed instruction boundaries.  A
+        // recovered run did not participate in Datalog's normal basic-block
+        // construction, so coalescing the complete run here would hide every
+        // internal transfer boundary from the CFG builder.  Exact instruction
+        // blocks are conservative and give the later CFG pass all boundaries
+        // needed to coalesce or connect the recovered code correctly.
+        bool FirstInstruction = true;
+        for(auto It = Instructions.lower_bound(Item.Begin);
+            It != Instructions.end() && It->first < Item.End; ++It)
+        {
+            auto *Code = ByteInterval.addBlock<gtirb::CodeBlock>(
+                Context, It->first - *ByteInterval.getAddress(), It->second,
+                gtirb::DecodeMode::Default);
+            if(FirstInstruction && RecoveredAlignment && Alignments)
+                (*Alignments)[Code->getUUID()] = *RecoveredAlignment;
+            FirstInstruction = false;
+        }
         ++Recovered;
     }
     if(Recovered != 0 || SkippedCodeOverlap != 0 || SkippedIncompleteCoverage != 0)

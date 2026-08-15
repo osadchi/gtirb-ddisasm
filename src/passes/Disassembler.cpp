@@ -3122,10 +3122,22 @@ void recoverPeHighlowExpressions(gtirb::Module &Module)
         uint64_t BlockSize;
         gtirb::Symbol *Label;
     };
+    const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+    const char *ImageBaseName =
+        Module.getISA() == gtirb::ISA::IA32 ? "___ImageBase" : "__ImageBase";
+    gtirb::Symbol *ImageBaseSymbol = findFirstSymbol(Module, ImageBaseName);
     std::map<uint64_t, ResolvedLabel> TargetLabels;
     for(uint64_t Target : PendingTargets)
     {
         std::vector<ResolvedLabel> Candidates;
+        // A HIGHLOW field whose stored value is exactly the preferred image
+        // base refers to the linker-defined ImageBase proxy, not to a local
+        // block in the DOS header.  It has no block referent, so resolve it
+        // explicitly before the ordinary local-label search.
+        if(Target == ImageBase)
+        {
+            Candidates.push_back(ResolvedLabel{ImageBase, 0, ImageBaseSymbol});
+        }
         auto CollectCandidates = [&](const auto &Blocks) {
             for(auto &Block : Blocks)
             {

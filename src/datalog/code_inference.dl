@@ -773,14 +773,42 @@ known_block(EA,"data",Size,"analyzer pointer slot in code"):-
     Begin <= EA,
     EA + Size <= End.
 
+// A C-string analyzer can consume the zero low byte of an immediately
+// following PE32 absolute pointer as its terminator.  A HIGHLOW relocation at
+// that byte is authoritative: keep the character payload before it and give
+// the loader-relocated pointer its full four-byte object.  Otherwise the
+// one-byte string tail can split a symbolic DWORD into an invalid GTIRB block.
+.decl analyzer_string_uses_relocated_nul(Beg:address,Size:unsigned,Pointer:address)
+
+analyzer_string_uses_relocated_nul(Beg,Size,Pointer):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_data_block(Beg,Size,"string",Section),
+    code_section(Section),
+    Size > 1,
+    Pointer = Beg + Size - 1,
+    relocation(Pointer,"HIGHLOW",_,_,_,_,_).
+
 // Analyzer-typed strings are data even when the linker placed their literal
 // pool in an executable PE section.  Their bytes commonly form plausible x86
-// instruction streams, so retain the exact external data-unit boundary.
+// instruction streams, so retain the exact external data-unit boundary unless
+// the final NUL is independently proven to begin a relocated pointer.
 data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"analyzer string in code"):-
     analyzer_data_block(EA,Size,"string",Section),
     code_section(Section),
-    Size > 0.
+    Size > 0,
+    !analyzer_string_uses_relocated_nul(EA,Size,_).
+
+data_block_candidate(EA,PrefixSize),
+known_block(EA,"data",PrefixSize,"analyzer string before relocated pointer"):-
+    analyzer_string_uses_relocated_nul(EA,Size,Pointer),
+    PrefixSize = Size - 1,
+    Pointer = EA + PrefixSize.
+
+data_block_candidate(Pointer,4),
+known_block(Pointer,"data",4,"relocated pointer after analyzer string"):-
+    analyzer_string_uses_relocated_nul(_,_,Pointer).
 
 // An IDA `dd offset object` followed by `dd a,b,...` describes a pointer-led
 // record.  Preserve the numeric tail as data even when its bytes form a
@@ -883,10 +911,6 @@ known_block(EA,"data",4,"IDA relocated pointer in code"):-
     binary_format("PE"),
     analyzer_ida_offset_dword(EA),
     relocation(EA,"HIGHLOW",_,_,_,_,_),
-    (
-        !analyzer_ghidra_instruction(EA,_);
-        analyzer_ghidra_instruction(EA,1)
-    ),
     loaded_section(Begin,End,Section),
     code_section(Section),
     Begin <= EA,
@@ -1517,7 +1541,6 @@ discarded_block(Block,"code",Size,"IDA relocated pointer",0):-
     Size = End - Beg,
     analyzer_ida_offset_dword(Data),
     relocation(Data,"HIGHLOW",_,_,_,_,_),
-    !analyzer_ghidra_instruction(Data,_),
     Beg < Data + 4,
     Data < End.
 

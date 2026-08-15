@@ -78,6 +78,7 @@ struct IdaProcedureInstruction
     uint64_t Va = 0;
     uint64_t Procedure = 0;
     uint32_t Line = 0;
+    uint64_t RunBegin = 0;
 };
 
 std::vector<std::string> splitTab(const std::string &Line)
@@ -799,6 +800,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaStructurePaddingCount = 0;
     uint64_t IdaLinearInstructionCount = 0;
     uint64_t IdaRel32InstructionCount = 0;
+    uint64_t IdaRel32CodeRunCount = 0;
     uint64_t IdaSymbolicInstructionCount = 0;
     uint64_t IdaDwordRangeCount = 0;
     bool HavePreviousOffsetDword = false;
@@ -813,6 +815,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint32_t PendingIdaStructureLine = 0;
     bool InIdaProcedure = false;
     uint64_t ActiveIdaProcedure = 0;
+    uint64_t ActiveIdaCodeRun = 0;
+    uint64_t PreviousIdaInstruction = 0;
     std::set<uint64_t> Emitted;
     std::vector<IdaPointerRecord> PointerRecords;
     std::vector<IdaDataDirective> IdaDataDirectives;
@@ -918,6 +922,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     {
                         IdaProcedureStarts.insert(DataVa);
                         ActiveIdaProcedure = DataVa;
+                        ActiveIdaCodeRun = 0;
+                        PreviousIdaInstruction = 0;
                         addTuple(AnalyzerNamespace, "analyzer_ida_procedure_start",
                                  LineNumber, std::to_string(DataVa));
                     }
@@ -998,6 +1004,14 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         }
                         IdaListingItems.push_back(Item);
 
+                        if(InIdaProcedure
+                           && (Item.Kind == IdaListingKind::Data
+                               || Item.Kind == IdaListingKind::Barrier))
+                        {
+                            ActiveIdaCodeRun = 0;
+                            PreviousIdaInstruction = 0;
+                        }
+
                         // Record genuine IDA instruction lines inside explicit
                         // procedures.  Only instructions outside Ghidra's
                         // primary code section feed code recovery; direct
@@ -1011,12 +1025,24 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                             {
                                 for(size_t I = 0; I < std::min<size_t>(3, ListingTokens.size()); ++I)
                                 {
-                                    if(AnalyzerMnemonicIds.count(upperCopy(ListingTokens[I])) != 0)
+                                    const std::string Mnemonic = upperCopy(ListingTokens[I]);
+                                    const bool IsDirectTransfer =
+                                        Mnemonic == "CALL" || Mnemonic == "JMP";
+                                    if(AnalyzerMnemonicIds.count(Mnemonic) != 0
+                                       || IsDirectTransfer)
                                     {
-                                        const std::string Mnemonic = upperCopy(ListingTokens[I]);
+                                        if(ActiveIdaCodeRun == 0
+                                           || PreviousIdaInstruction == 0
+                                           || DataVa <= PreviousIdaInstruction
+                                           || DataVa - PreviousIdaInstruction > 15)
+                                        {
+                                            ActiveIdaCodeRun = DataVa;
+                                        }
                                         IdaAllProcedureInstructions.push_back(
-                                            {DataVa, ActiveIdaProcedure, LineNumber});
-                                        if(Mnemonic == "CALL" || Mnemonic == "JMP")
+                                            {DataVa, ActiveIdaProcedure, LineNumber,
+                                             ActiveIdaCodeRun});
+                                        PreviousIdaInstruction = DataVa;
+                                        if(IsDirectTransfer)
                                             IdaDirectTransferStarts.insert(DataVa);
                                         if(containsCaseInsensitive(Rest, " offset "))
                                         {
@@ -1031,7 +1057,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                                   != 0)
                                         {
                                             IdaProcedureInstructions.push_back(
-                                                {DataVa, ActiveIdaProcedure, LineNumber});
+                                                {DataVa, ActiveIdaProcedure, LineNumber,
+                                                 ActiveIdaCodeRun});
                                         }
                                         break;
                                     }
@@ -1276,6 +1303,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         if(IsIdaProcedureEnd)
         {
             ActiveIdaProcedure = 0;
+            ActiveIdaCodeRun = 0;
+            PreviousIdaInstruction = 0;
         }
 
         constexpr size_t PrefixSize = 6;
@@ -1371,6 +1400,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             addTuple(AnalyzerNamespace, "analyzer_ida_rel32_instruction",
                      Instruction.Line, std::to_string(Instruction.Va) + "\t5");
             ++IdaRel32InstructionCount;
+            addTuple(AnalyzerNamespace, "analyzer_ida_rel32_code_run",
+                     Instruction.Line,
+                     std::to_string(Instruction.RunBegin) + "\t"
+                         + std::to_string(Instruction.Va + 5) + "\t"
+                         + std::to_string(Instruction.Va));
+            ++IdaRel32CodeRunCount;
         }
     }
 
@@ -1824,6 +1859,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaLinearInstructionCount << "\n";
     std::cerr << "Loaded IDA direct rel32 instruction candidates: "
               << IdaRel32InstructionCount << "\n";
+    std::cerr << "Loaded IDA direct rel32 code runs: " << IdaRel32CodeRunCount << "\n";
     std::cerr << "Loaded IDA symbolic instruction candidates: "
               << IdaSymbolicInstructionCount << "\n";
     std::cerr << "Loaded IDA DWORD ranges: " << IdaDwordRangeCount << "\n";

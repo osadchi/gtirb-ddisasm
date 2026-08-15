@@ -2931,6 +2931,105 @@ void recoverAnalyzerTrailingBssOperands(gtirb::Module &Module,
                   << " analyzer-confirmed trailing BSS operands\n";
 }
 
+// Retype complete procedure-local instruction runs which end in a raw E8 call
+// to another explicit IDA procedure.  This must run before symbols are
+// connected to blocks; replacing a block afterwards would leave address labels
+// attached according to the obsolete data layout.
+void recoverIdaRel32TerminatedCodeBlocks(gtirb::Context &Context,
+                                         gtirb::Module &Module,
+                                         souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+        return;
+
+    std::set<uint64_t> IdaProcedureEntries;
+    for(auto &Tuple : *Program.getRelation("analyzer_ida_procedure_candidate"))
+    {
+        gtirb::Addr Address;
+        Tuple >> Address;
+        IdaProcedureEntries.insert(static_cast<uint64_t>(Address));
+    }
+
+    ModuleByteReader Reader(Module);
+    size_t RetypedRel32CodeBlocks = 0;
+    for(auto &Tuple : *Program.getRelation("analyzer_ida_rel32_code_run_final"))
+    {
+        gtirb::Addr RunBeginAddress, RunEndAddress, InstructionAddress;
+        Tuple >> RunBeginAddress >> RunEndAddress >> InstructionAddress;
+        const uint64_t RunBegin = static_cast<uint64_t>(RunBeginAddress);
+        const uint64_t RunEnd = static_cast<uint64_t>(RunEndAddress);
+        const uint64_t Instruction = static_cast<uint64_t>(InstructionAddress);
+        if(RunBegin == 0 || RunEnd != Instruction + 5)
+            continue;
+        const auto Encoded = Reader.read(Instruction, 5);
+        if(!Encoded || static_cast<uint8_t>(*Encoded & 0xff) != 0xe8)
+            continue;
+        const int32_t Displacement = static_cast<int32_t>(
+            static_cast<uint32_t>((*Encoded >> 8) & 0xffffffff));
+        const int64_t DecodedTarget = static_cast<int64_t>(Instruction) + 5 + Displacement;
+        if(DecodedTarget < 0
+           || IdaProcedureEntries.count(static_cast<uint64_t>(DecodedTarget)) == 0)
+            continue;
+        bool ExactCodeTarget = false;
+        for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(gtirb::Addr(DecodedTarget)))
+        {
+            if(Block.getAddress()
+               && static_cast<uint64_t>(*Block.getAddress())
+                      == static_cast<uint64_t>(DecodedTarget))
+            {
+                ExactCodeTarget = true;
+                break;
+            }
+        }
+        if(!ExactCodeTarget)
+            continue;
+
+        gtirb::DataBlock *Data = nullptr;
+        for(gtirb::DataBlock &Block : Module.findDataBlocksOn(InstructionAddress))
+        {
+            if(!Block.getAddress())
+                continue;
+            const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+            const uint64_t End = Begin + Block.getSize();
+            if(RunBegin <= Begin && End == RunEnd && Begin <= Instruction)
+            {
+                Data = &Block;
+                break;
+            }
+        }
+        if(!Data)
+            continue;
+        gtirb::ByteInterval *ByteInterval = Data->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress())
+            continue;
+        const uint64_t Offset = *Data->getAddress() - *ByteInterval->getAddress();
+        const uint64_t Size = Data->getSize();
+        auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+        auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+        std::optional<uint64_t> Alignment;
+        if(Encodings)
+            Encodings->erase(Data->getUUID());
+        if(Alignments)
+        {
+            if(auto It = Alignments->find(Data->getUUID()); It != Alignments->end())
+            {
+                Alignment = It->second;
+                Alignments->erase(It);
+            }
+        }
+        ByteInterval->removeBlock(Data);
+        gtirb::CodeBlock *Code = ByteInterval->addBlock<gtirb::CodeBlock>(
+            Context, Offset, Size, gtirb::DecodeMode::Default);
+        if(Alignment && Alignments)
+            (*Alignments)[Code->getUUID()] = *Alignment;
+        ++RetypedRel32CodeBlocks;
+    }
+    if(RetypedRel32CodeBlocks != 0)
+        std::cerr << "INFO: Retyped " << RetypedRel32CodeBlocks
+                  << " IDA rel32-terminated procedure blocks as code\n";
+}
+
 // Direct PE32 E8/E9 operands are relative displacements, so they do not carry
 // base relocations.  If the analyzer decoded the same complete five-byte span
 // to the same target, restore an expression omitted by recursive
@@ -4645,6 +4744,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     recoverAnalyzerConsensusDataRuns(Context, Module, Program);
     recoverAnalyzerFunctionFallthroughBlocks(Context, Module, Program);
     recoverAnalyzerUd2Blocks(Context, Module, Program);
+    recoverIdaRel32TerminatedCodeBlocks(Context, Module, Program);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus

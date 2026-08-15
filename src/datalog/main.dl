@@ -252,6 +252,9 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_ida_rel32_instruction(EA:address,Size:unsigned)
 .input analyzer_ida_rel32_instruction
 
+.decl analyzer_ida_rel32_code_run(Begin:address,End:address,EA:address)
+.input analyzer_ida_rel32_code_run
+
 .decl analyzer_ida_symbolic_instruction(EA:address)
 .input analyzer_ida_symbolic_instruction
 

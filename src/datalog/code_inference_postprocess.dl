@@ -116,6 +116,12 @@
 .decl analyzer_ida_rel32_code_run_final(Begin:address,End:address,EA:address)
 .output analyzer_ida_rel32_code_run_final
 
+.decl analyzer_ida_collapsed_function_final(EA:address,Size:unsigned)
+.output analyzer_ida_collapsed_function_final
+
+.decl analyzer_ida_pointer_record_overlap_final(EA:address,Size:unsigned)
+.output analyzer_ida_pointer_record_overlap_final
+
 .decl analyzer_ida_multi_scalar_data_run_final(EA:address,Size:unsigned)
 .output analyzer_ida_multi_scalar_data_run_final
 
@@ -136,6 +142,12 @@ analyzer_ida_rel32_instruction_final(EA,Size):-
 
 analyzer_ida_rel32_code_run_final(Begin,End,EA):-
     analyzer_ida_rel32_code_run(Begin,End,EA).
+
+analyzer_ida_collapsed_function_final(EA,Size):-
+    analyzer_ida_collapsed_function(EA,Size).
+
+analyzer_ida_pointer_record_overlap_final(EA,Size):-
+    analyzer_ida_pointer_record_overlap(EA,Size).
 
 analyzer_ida_multi_scalar_data_run_final(EA,Size):-
     analyzer_ida_multi_scalar_data_run(EA,Size).

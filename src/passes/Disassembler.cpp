@@ -1268,6 +1268,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t PrintableWideScalarBlockCount = 0;
     size_t WideStringBlockCount = 0;
     size_t PartialMetadataBlockCount = 0;
+    size_t AnalyzerFalseOperandDataBlockCount = 0;
     std::map<gtirb::Addr, std::vector<std::pair<uint64_t, uint64_t>>>
         PartialShortStringCuts;
     std::map<uint64_t, const gtirb::DataBlock *> DataBlocksByBegin;
@@ -1276,6 +1277,7 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     std::set<gtirb::Addr> AnalyzerCodeStarts;
     std::set<gtirb::Addr> IdaProcedureStarts;
     std::map<gtirb::Addr, uint64_t> IdaExplicitDataRuns;
+    std::map<gtirb::Addr, uint64_t> IdaExactDataItems;
     std::set<gtirb::Addr> IdaDirectRel32Targets;
     if(IsPeIa32)
     {
@@ -1320,6 +1322,16 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             if(Size != 0)
             {
                 IdaExplicitDataRuns.emplace(Address, Size);
+            }
+        }
+        for(auto &Tuple : *Program.getRelation("analyzer_ida_exact_data_item_final"))
+        {
+            gtirb::Addr Address;
+            uint64_t Size;
+            Tuple >> Address >> Size;
+            if(Size != 0)
+            {
+                IdaExactDataItems.emplace(Address, Size);
             }
         }
         for(auto &Tuple : *Program.getRelation("analyzer_ida_rel32_instruction_final"))
@@ -1464,6 +1476,98 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         if(IsPeIa32)
         {
+            // Retype an accidental instruction block only when it is wholly
+            // covered by one exact IDA data directive, Ghidra has no
+            // overlapping instruction, no CFG edge enters it, no PE loader
+            // relocation touches it, and the false decode itself emitted a
+            // symbolic operand.  The exact-item boundary is essential: using
+            // a surrounding IDA data run can consume unrelated live code.
+            auto DataItem = IdaExactDataItems.upper_bound(*Block.getAddress());
+            if(DataItem != IdaExactDataItems.begin())
+            {
+                --DataItem;
+                const uint64_t ItemBegin = static_cast<uint64_t>(DataItem->first);
+                const uint64_t ItemEnd = ItemBegin + DataItem->second;
+                auto AnalyzerInstruction = std::lower_bound(
+                    AnalyzerInstructionRanges.begin(), AnalyzerInstructionRanges.end(),
+                    Begin, [](const auto &Item, uint64_t Address) {
+                        return Item.second <= Address;
+                    });
+                const bool HasAnalyzerInstruction =
+                    AnalyzerInstruction != AnalyzerInstructionRanges.end()
+                    && AnalyzerInstruction->first < End;
+                const auto IncomingTarget = IncomingCfgTargets.lower_bound(
+                    gtirb::Addr(Begin));
+                const bool HasIncomingTarget =
+                    IncomingTarget != IncomingCfgTargets.end()
+                    && *IncomingTarget < gtirb::Addr(End);
+                const auto Relocation = HighlowRelocations.lower_bound(
+                    gtirb::Addr(Begin));
+                const bool HasRelocation =
+                    Relocation != HighlowRelocations.end()
+                    && *Relocation < gtirb::Addr(End);
+                bool HasFalseOperandToAnalyzerData = false;
+                if(const gtirb::ByteInterval *ByteInterval = Block.getByteInterval())
+                {
+                    const uint64_t BlockOffset = Block.getOffset();
+                    auto Expressions = ByteInterval->findSymbolicExpressionsAtOffset(
+                        BlockOffset, BlockOffset + Block.getSize());
+                    for(const auto &Expression : Expressions)
+                    {
+                        const auto *Value = std::get_if<gtirb::SymAddrConst>(
+                            &Expression.getSymbolicExpression());
+                        if(!Value || !Value->Sym || !Value->Sym->getAddress())
+                        {
+                            continue;
+                        }
+                        const int64_t SignedTarget =
+                            static_cast<int64_t>(
+                                static_cast<uint64_t>(*Value->Sym->getAddress()))
+                            + Value->Offset;
+                        if(SignedTarget < 0)
+                        {
+                            continue;
+                        }
+                        const uint64_t Target = static_cast<uint64_t>(SignedTarget);
+                        auto TargetItem = IdaExactDataItems.upper_bound(gtirb::Addr(Target));
+                        if(TargetItem == IdaExactDataItems.begin())
+                        {
+                            continue;
+                        }
+                        --TargetItem;
+                        const uint64_t TargetItemBegin =
+                            static_cast<uint64_t>(TargetItem->first);
+                        const uint64_t TargetItemEnd =
+                            TargetItemBegin + TargetItem->second;
+                        if(Target < TargetItemBegin || TargetItemEnd <= Target)
+                        {
+                            continue;
+                        }
+                        auto TargetInstruction = std::lower_bound(
+                            AnalyzerInstructionRanges.begin(),
+                            AnalyzerInstructionRanges.end(), Target,
+                            [](const auto &Item, uint64_t Address) {
+                                return Item.second <= Address;
+                            });
+                        const bool HasTargetInstruction =
+                            TargetInstruction != AnalyzerInstructionRanges.end()
+                            && TargetInstruction->first <= Target;
+                        if(!HasTargetInstruction)
+                        {
+                            HasFalseOperandToAnalyzerData = true;
+                            break;
+                        }
+                    }
+                }
+                if(ItemBegin <= Begin && End <= ItemEnd && !HasAnalyzerInstruction
+                   && !HasIncomingTarget && !HasRelocation
+                   && HasFalseOperandToAnalyzerData
+                   && RetypedBlocks.insert(*Block.getAddress()).second)
+                {
+                    ++AnalyzerFalseOperandDataBlockCount;
+                }
+            }
+
             // IDA can explicitly describe a scalar/alignment run immediately
             // followed by a procedure even when recursive descent merged both
             // into one accidental CodeBlock.  Split only when an independently
@@ -1879,7 +1983,10 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << " analyzer-confirmed floating-point blocks, "
               << IdaAlignedDoubleBlocks.size() << " aligned double blocks, "
               << PartialMetadataBlockCount
-              << " complete partial-metadata blocks, " << SplitShortStringBlockCount
+              << " complete partial-metadata blocks, "
+              << AnalyzerFalseOperandDataBlockCount
+              << " exact dual-analyzer false-operand data blocks, "
+              << SplitShortStringBlockCount
               << " split string/metadata overlaps, " << FalsePointerRecordPrefixSplitCount
               << " analyzer-confirmed false-pointer record prefixes, "
               << IdaDataPrefixedProcedureSplitCount << " IDA data-prefixed procedures); removed "

@@ -152,6 +152,12 @@ analyzer_ida_pointer_record_overlap_final(EA,Size):-
 analyzer_ida_multi_scalar_data_run_final(EA,Size):-
     analyzer_ida_multi_scalar_data_run(EA,Size).
 
+.decl analyzer_ida_exact_data_item_final(EA:address,Size:unsigned)
+.output analyzer_ida_exact_data_item_final
+
+analyzer_ida_exact_data_item_final(EA,Size):-
+    analyzer_ida_exact_data_item(EA,Size).
+
 // UD2 is an intentional, architecturally defined trap instruction frequently
 // used for unreachable paths.  Exact agreement by Ghidra and IDA distinguishes
 // it from an accidental 0F 0B byte pair in data.

@@ -378,6 +378,11 @@ analyzer_ida_aligned_double_candidate(EA):-
 .decl analyzer_ida_dword_range(EA:address,Size:unsigned)
 .input analyzer_ida_dword_range
 
+// Exact span of one data directive in an IDA listing.  Unlike the broader
+// data-run relations, this fact never crosses a subsequent listing item.
+.decl analyzer_ida_exact_data_item(EA:address,Size:unsigned)
+.input analyzer_ida_exact_data_item
+
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 

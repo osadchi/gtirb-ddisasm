@@ -803,6 +803,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaRel32CodeRunCount = 0;
     uint64_t IdaSymbolicInstructionCount = 0;
     uint64_t IdaDwordRangeCount = 0;
+    uint64_t IdaExactDataItemCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -824,6 +825,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::vector<IdaListingItem> IdaListingItems;
     std::vector<IdaProcedureInstruction> IdaProcedureInstructions;
     std::vector<IdaProcedureInstruction> IdaAllProcedureInstructions;
+    std::vector<std::pair<uint64_t, uint64_t>> IdaCollapsedFunctionRanges;
     std::set<uint64_t> IdaDirectTransferStarts;
     std::set<uint64_t> IdaProcedureStarts;
     std::set<uint64_t> IdaNoReturnProcedureStarts;
@@ -832,15 +834,17 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         ++LineNumber;
         constexpr std::string_view CollapsedMarker = " BYTES: COLLAPSED FUNCTION";
         const size_t CollapsedPos = Line.find(CollapsedMarker);
-        if(CollapsedPos != std::string::npos && Line.rfind(".text:", 0) == 0
-           && Line.size() >= 14)
+        const size_t CollapsedColon = Line.find(':');
+        if(CollapsedPos != std::string::npos && CollapsedColon != std::string::npos
+           && Line.size() >= CollapsedColon + 9)
         {
             const size_t OpenBracket = Line.rfind('[', CollapsedPos);
             try
             {
                 size_t AddressLength = 0;
                 size_t SizeLength = 0;
-                const uint64_t Address = std::stoull(Line.substr(6, 8), &AddressLength, 16);
+                const uint64_t Address = std::stoull(
+                    Line.substr(CollapsedColon + 1, 8), &AddressLength, 16);
                 const uint64_t Size =
                     OpenBracket == std::string::npos
                         ? 0
@@ -849,6 +853,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                      &SizeLength, 16);
                 if(AddressLength == 8 && SizeLength != 0 && Size != 0)
                 {
+                    IdaCollapsedFunctionRanges.emplace_back(Address, Address + Size);
                     IdaProcedureStarts.insert(Address);
                     addTuple(AnalyzerNamespace, "analyzer_ida_collapsed_function",
                              LineNumber,
@@ -1380,6 +1385,62 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         Emitted.insert(Va);
     }
 
+    // Turn each individual IDA data directive into an exact half-open range.
+    // An explicit ALIGN already carries its computed size; every other item
+    // ends at the next distinct listing address.  Never bridge a section/order
+    // reset or an unusually large listing gap.
+    std::sort(IdaCollapsedFunctionRanges.begin(), IdaCollapsedFunctionRanges.end());
+    std::set<std::pair<uint64_t, uint64_t>> ExactDataItems;
+    for(size_t I = 0; I < IdaListingItems.size(); ++I)
+    {
+        const auto &Item = IdaListingItems[I];
+        if(Item.Kind != IdaListingKind::Data)
+        {
+            continue;
+        }
+        uint64_t Size = Item.Size;
+        if(Size == 0)
+        {
+            size_t J = I + 1;
+            while(J < IdaListingItems.size()
+                  && IdaListingItems[J].Va == Item.Va)
+            {
+                ++J;
+            }
+            if(J == IdaListingItems.size() || IdaListingItems[J].Va <= Item.Va)
+            {
+                continue;
+            }
+            Size = IdaListingItems[J].Va - Item.Va;
+        }
+        auto Collapsed = std::upper_bound(
+            IdaCollapsedFunctionRanges.begin(), IdaCollapsedFunctionRanges.end(),
+            Item.Va, [](uint64_t Address, const auto &Range) {
+                return Address < Range.first;
+            });
+        if(Collapsed != IdaCollapsedFunctionRanges.begin())
+        {
+            const auto &Previous = *std::prev(Collapsed);
+            if(Previous.first <= Item.Va && Item.Va < Previous.second)
+            {
+                continue;
+            }
+        }
+        if(Collapsed != IdaCollapsedFunctionRanges.end()
+           && Collapsed->first < Item.Va + Size)
+        {
+            Size = Collapsed->first - Item.Va;
+        }
+        if(Size == 0 || Size > 4096
+           || !ExactDataItems.emplace(Item.Va, Size).second)
+        {
+            continue;
+        }
+        addTuple(AnalyzerNamespace, "analyzer_ida_exact_data_item", Item.Line,
+                 std::to_string(Item.Va) + "\t" + std::to_string(Size));
+        ++IdaExactDataItemCount;
+    }
+
     // Infer instruction widths from consecutive IDA instruction starts only
     // within the same declared procedure.  The x86 architectural 15-byte
     // maximum also rejects procedure chunks and listing gaps.
@@ -1874,6 +1935,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded IDA symbolic instruction candidates: "
               << IdaSymbolicInstructionCount << "\n";
     std::cerr << "Loaded IDA DWORD ranges: " << IdaDwordRangeCount << "\n";
+    std::cerr << "Loaded exact IDA data items: " << IdaExactDataItemCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
     std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
     std::cerr << "Loaded IDA structure padding ranges: " << IdaStructurePaddingCount << "\n";

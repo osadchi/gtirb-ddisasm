@@ -29,8 +29,10 @@ class DisassemblyPass : public DatalogAnalysisPass
 {
 public:
     DisassemblyPass(bool SelfDiagnose = false, bool IgnoreErrors = false,
-                    bool NoCfiDirectives = false)
-        : SelfDiagnose(SelfDiagnose), IgnoreErrors(IgnoreErrors), NoCfiDirectives(NoCfiDirectives)
+                    bool NoCfiDirectives = false,
+                    std::vector<std::string> ProbeRelations = {})
+        : SelfDiagnose(SelfDiagnose), IgnoreErrors(IgnoreErrors),
+          NoCfiDirectives(NoCfiDirectives), ProbeRelations(std::move(ProbeRelations))
     {
     }
 
@@ -68,6 +70,7 @@ private:
     bool SelfDiagnose = false;
     bool IgnoreErrors = false;
     bool NoCfiDirectives = false;
+    std::vector<std::string> ProbeRelations;
 
     static std::map<Target, Factory>& loaders();
 };

@@ -23,6 +23,7 @@
 #include "DisassemblyPass.h"
 
 #include "../gtirb-decoder/CompositeLoader.h"
+#include "../gtirb-decoder/DatalogIO.h"
 #include "../gtirb-decoder/Relations.h"
 #include "../gtirb-decoder/core/ModuleLoader.h"
 #include "Disassembler.h"
@@ -72,6 +73,36 @@ void DisassemblyPass::transformImpl(AnalysisPassResult& Result, gtirb::Context& 
                                     gtirb::Module& Module)
 {
     DatalogAnalysisPass::transformImpl(Result, Context, Module);
+
+    if(!ProbeRelations.empty())
+    {
+        for(const std::string &Name : ProbeRelations)
+        {
+            if(const souffle::Relation *Relation = Program->getRelation(Name))
+            {
+                std::cerr << "PROBE relation " << Name << " size=" << Relation->size() << "\n";
+                size_t Shown = 0;
+                for(souffle::tuple Tuple : *Relation)
+                {
+                    std::cerr << "PROBE tuple " << Name;
+                    for(size_t I = 0; I < Tuple.size(); ++I)
+                    {
+                        std::cerr << (I == 0 ? " " : "\t");
+                        DatalogIO::serializeAttribute(
+                            std::cerr, *Program, Relation->getAttrType(I), Tuple[I]);
+                    }
+                    std::cerr << "\n";
+                    if(++Shown == 256)
+                        break;
+                }
+            }
+            else
+            {
+                std::cerr << "PROBE relation " << Name << " unavailable\n";
+            }
+        }
+        return;
+    }
 
     disassembleModule(Context, Module, *Program, SelfDiagnose);
     performSanityChecks(Result, *Program, SelfDiagnose, IgnoreErrors);

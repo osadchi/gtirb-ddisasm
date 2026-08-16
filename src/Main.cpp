@@ -180,7 +180,9 @@ int main(int argc, char **argv)
         "library-dir,L", po::value<std::string>(),
         "Directory from which extra libraries are loaded when running the interpreter")(
         "profile", po::value<std::string>()->default_value(""),
-        "Generate Souffle profiling information in the specified directory.");
+        "Generate Souffle profiling information in the specified directory.")(
+        "probe-relation", po::value<std::vector<std::string>>()->multitoken(),
+        "Print selected relations after disassembly analysis and stop before GTIRB materialization");
 
     po::positional_options_description pd;
     pd.add("input-file", -1);
@@ -294,10 +296,14 @@ int main(int argc, char **argv)
 
     AnalysisPipeline Pipeline;
     Pipeline.addListener(std::make_shared<DDisasmPipelineListener>());
+    const std::vector<std::string> ProbeRelations =
+        vm.count("probe-relation")
+            ? vm["probe-relation"].as<std::vector<std::string>>()
+            : std::vector<std::string>{};
     Pipeline.push<DisassemblyPass>(vm.count("self-diagnose") != 0, vm.count("ignore-errors") != 0,
-                                   vm.count("no-cfi-directives") != 0);
+                                   vm.count("no-cfi-directives") != 0, ProbeRelations);
 
-    if(vm.count("skip-function-analysis") == 0)
+    if(vm.count("skip-function-analysis") == 0 && ProbeRelations.empty())
     {
         Pipeline.push<SccPass>();
         Pipeline.push<NoReturnPass>();
@@ -378,6 +384,9 @@ int main(int argc, char **argv)
         std::cerr << "Processing module: " << Module.getName() << "\n";
         Pipeline.run(*GTIRB->Context, Module);
 
+        if(!ProbeRelations.empty())
+            continue;
+
         // Function inference is the final pipeline stage that materializes
         // local-label referents and block ranges.  Recover PE base-relocated
         // interior pointers only after the complete GTIRB graph is stable.
@@ -388,6 +397,9 @@ int main(int argc, char **argv)
         Module.removeAuxData<gtirb::schema::Relocations>();
         Module.removeAuxData<gtirb::schema::SectionIndex>();
     }
+
+    if(!ProbeRelations.empty())
+        return 0;
 
     // Output GTIRB
     if(vm.count("ir") != 0)

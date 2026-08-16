@@ -400,6 +400,17 @@ analyzer_retyped_delphi_property_block(Block):-
     Data <= Block,
     Block + BlockSize <= Data + DataSize.
 
+// Late analyzer-assisted code recovery must never overwrite an independently
+// proven jump-table entry.  Ghidra can decode pointer bytes as plausible x86
+// instructions and consequently report function/flow evidence for them; the
+// indirect-jump encoding, IDA offset directive, raw slot value, and computed
+// destination together are stronger structural evidence that the bytes are
+// data.
+.decl analyzer_jump_table_entry_start(EA:address)
+
+analyzer_jump_table_entry_start(EA):-
+    analyzer_jump_table_entry(_,EA,_).
+
 // Recover only analyzer-confirmed procedure entries that did not survive the
 // final code-block selection.  Ghidra supplies the exact span and IDA must
 // decode its first instruction inside a procedure; pointer-record overlaps
@@ -409,6 +420,7 @@ analyzer_missing_reached_function_span(Block,Size):-
     analyzer_code_block(Block,Size),
     analyzer_ida_function_instruction(Block,_),
     !analyzer_ida_pointer_record_overlap(Block,Size),
+    !analyzer_jump_table_entry_start(Block),
     !refined_block(Block).
 
 // Ghidra's function membership plus an identical IDA decode is independent
@@ -418,6 +430,7 @@ analyzer_missing_reached_function_span(Block,Size):-
     analyzer_code_block(Block,Size),
     analyzer_consensus_instruction(Block,_),
     !analyzer_ida_pointer_record_overlap(Block,Size),
+    !analyzer_jump_table_entry_start(Block),
     !refined_block(Block).
 
 // IDA may collapse a small import thunk instead of printing its instruction.
@@ -429,6 +442,7 @@ analyzer_missing_reached_function_span(Block,Size):-
     analyzer_ida_collapsed_function(Block,Size),
     analyzer_strong_flow_target(Block),
     !analyzer_ida_pointer_record_overlap(Block,Size),
+    !analyzer_jump_table_entry_start(Block),
     !refined_block(Block).
 
 // Delphi adjustor/dispatch thunks are sometimes embedded in RTTI-like data
@@ -442,6 +456,7 @@ analyzer_missing_reached_function_span(Block,Size):-
     Operand + 4 = Block + Size,
     analyzer_function_entry(Target),
     !analyzer_ida_pointer_record_overlap(Block,Size),
+    !analyzer_jump_table_entry_start(Block),
     !block_information(Block,Size,_,_).
 
 // A pointer embedded between confirmed code pointers in a data segment is a
@@ -515,13 +530,15 @@ analyzer_strong_flow_block(Block,Size):-
     !analyzer_pointer_table_flow_has_pointer_overlap(Root).
 
 analyzer_missing_strong_flow_block(Block,Size):-
-    analyzer_strong_flow_block(Block,Size).
+    analyzer_strong_flow_block(Block,Size),
+    !analyzer_jump_table_entry_start(Block).
 
 .decl analyzer_missing_function_fallthrough_block(Block:address,Size:unsigned)
 .output analyzer_missing_function_fallthrough_block
 
 analyzer_missing_function_fallthrough_block(Block,Size):-
     analyzer_function_fallthrough_block(Block,Size),
+    !analyzer_jump_table_entry_start(Block),
     !refined_block(Block).
 
 // Preserve the exact analyzer instruction stream at addresses which did not
@@ -529,10 +546,12 @@ analyzer_missing_function_fallthrough_block(Block,Size):-
 // only when the instructions cover a complete data island between code blocks.
 analyzer_missing_procedure_instruction(EA,Size):-
     analyzer_ida_function_instruction(EA,Size),
+    !analyzer_jump_table_entry_start(EA),
     !refined_block(EA).
 
 analyzer_missing_procedure_instruction(EA,Size):-
     analyzer_ida_linear_instruction(EA,Size),
+    !analyzer_jump_table_entry_start(EA),
     !refined_block(EA).
 
 // Both analyzers independently decoded the same instruction inside a
@@ -545,6 +564,7 @@ analyzer_missing_procedure_instruction(EA,Size):-
 
 analyzer_missing_consensus_instruction(EA,Size):-
     analyzer_consensus_instruction(EA,Size),
+    !analyzer_jump_table_entry_start(EA),
     !code_in_refined_block(EA,_).
 
 analyzer_ghidra_instruction_overlaps_final_block(Block,Size):-

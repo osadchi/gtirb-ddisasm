@@ -30,9 +30,11 @@ class DisassemblyPass : public DatalogAnalysisPass
 public:
     DisassemblyPass(bool SelfDiagnose = false, bool IgnoreErrors = false,
                     bool NoCfiDirectives = false,
-                    std::vector<std::string> ProbeRelations = {})
+                    std::vector<std::string> ProbeRelations = {},
+                    std::string ProbeOutput = {}, bool ProbeInputOnly = false)
         : SelfDiagnose(SelfDiagnose), IgnoreErrors(IgnoreErrors),
-          NoCfiDirectives(NoCfiDirectives), ProbeRelations(std::move(ProbeRelations))
+          NoCfiDirectives(NoCfiDirectives), ProbeRelations(std::move(ProbeRelations)),
+          ProbeOutput(std::move(ProbeOutput)), ProbeInputOnly(ProbeInputOnly)
     {
     }
 
@@ -71,6 +73,11 @@ private:
     bool IgnoreErrors = false;
     bool NoCfiDirectives = false;
     std::vector<std::string> ProbeRelations;
+    std::string ProbeOutput;
+    bool ProbeInputOnly = false;
+
+    void analyzeImpl(AnalysisPassResult& Result, const gtirb::Module& Module) override;
+    void writeProbeRelations();
 
     static std::map<Target, Factory>& loaders();
 };

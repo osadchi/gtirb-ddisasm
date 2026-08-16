@@ -668,6 +668,7 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     uint64_t Count = 0;
     uint64_t FunctionInstructionCount = 0;
     uint64_t FunctionEntryCount = 0;
+    uint64_t ComputedJumpTableBaseCount = 0;
     std::set<uint64_t> FunctionEntries;
     if(const auto RowsBegin = Stream.tellg(); RowsBegin != std::streampos(-1))
     {
@@ -694,7 +695,7 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
         }
         auto Row = splitTab(Line);
         std::string FlowType, FallthroughText, Section, VaText, SizeText, Mnemonic,
-            FunctionEntry;
+            FunctionEntry, InstructionBytes;
         uint64_t Fallthrough = 0;
         uint64_t Va = 0, Size = 0;
         if(!getField(Header, Row, "flow_type", FlowType)
@@ -717,6 +718,33 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
                 AnalyzerMnemonicIds.emplace(UpperMnemonic, NextMnemonicId);
             AnalyzerInstructions.push_back(
                 {Va, Size, MnemonicIt->second, !FunctionEntry.empty()});
+
+            // IA-32 absolute indexed indirect jump:
+            //   FF /4, mod=00 r/m=SIB, scale=4, base=disp32.
+            // Export the encoded table base as an analyzer fact.  Datalog
+            // still requires IDA offset directives and independently resolved
+            // computed-jump targets before treating any slot as data.
+            if(UpperMnemonic == "JMP" && containsCaseInsensitive(FlowType, "COMPUTED_JUMP")
+               && Size == 7 && getField(Header, Row, "bytes", InstructionBytes)
+               && InstructionBytes.size() == 14)
+            {
+                uint64_t Opcode = 0;
+                uint64_t ModRm = 0;
+                uint64_t Sib = 0;
+                uint64_t Table = 0;
+                if(parseLittleEndianHexValue(InstructionBytes.substr(0, 2), 1, Opcode)
+                   && parseLittleEndianHexValue(InstructionBytes.substr(2, 2), 1, ModRm)
+                   && parseLittleEndianHexValue(InstructionBytes.substr(4, 2), 1, Sib)
+                   && parseLittleEndianHexValue(InstructionBytes.substr(6, 8), 4, Table)
+                   && Opcode == 0xff && ModRm == 0x24 && (Sib & 0xc7) == 0x85
+                   && ((Sib >> 3) & 7) != 4)
+                {
+                    addTuple(AnalyzerNamespace, "analyzer_computed_jump_table_base",
+                             LineNumber,
+                             std::to_string(Va) + "\t" + std::to_string(Table));
+                    ++ComputedJumpTableBaseCount;
+                }
+            }
             if(HavePreviousInstruction && Va < PreviousInstructionVa)
             {
                 InstructionsSorted = false;
@@ -769,6 +797,8 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     std::cerr << "Loaded analyzer call fallthrough targets: " << Count << "\n";
     std::cerr << "Loaded analyzer function instructions: " << FunctionInstructionCount << "\n";
     std::cerr << "Loaded analyzer function entries: " << FunctionEntryCount << "\n";
+    std::cerr << "Loaded analyzer computed jump table bases: "
+              << ComputedJumpTableBaseCount << "\n";
 }
 
 void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)

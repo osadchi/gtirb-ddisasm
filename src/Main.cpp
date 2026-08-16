@@ -182,7 +182,11 @@ int main(int argc, char **argv)
         "profile", po::value<std::string>()->default_value(""),
         "Generate Souffle profiling information in the specified directory.")(
         "probe-relation", po::value<std::vector<std::string>>()->multitoken(),
-        "Print selected relations after disassembly analysis and stop before GTIRB materialization");
+        "Print selected relations after disassembly analysis and stop before GTIRB materialization")(
+        "probe-output", po::value<std::string>()->default_value(""),
+        "Write relation probe results to a dedicated file")(
+        "probe-input-only",
+        "Probe loaded input relations and stop before Souffle evaluation");
 
     po::positional_options_description pd;
     pd.add("input-file", -1);
@@ -300,8 +304,11 @@ int main(int argc, char **argv)
         vm.count("probe-relation")
             ? vm["probe-relation"].as<std::vector<std::string>>()
             : std::vector<std::string>{};
+    const std::string ProbeOutput = vm["probe-output"].as<std::string>();
+    const bool ProbeInputOnly = vm.count("probe-input-only") != 0;
     Pipeline.push<DisassemblyPass>(vm.count("self-diagnose") != 0, vm.count("ignore-errors") != 0,
-                                   vm.count("no-cfi-directives") != 0, ProbeRelations);
+                                   vm.count("no-cfi-directives") != 0, ProbeRelations,
+                                   ProbeOutput, ProbeInputOnly);
 
     if(vm.count("skip-function-analysis") == 0 && ProbeRelations.empty())
     {

@@ -386,6 +386,9 @@ analyzer_ida_aligned_double_candidate(EA):-
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 
+.decl analyzer_computed_jump_table_base(Jump:address,Table:address)
+.input analyzer_computed_jump_table_base
+
 .decl dynamic_entry(tag:symbol, value:unsigned)
 .input dynamic_entry
 

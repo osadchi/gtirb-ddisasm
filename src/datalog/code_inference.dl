@@ -753,9 +753,28 @@ analyzer_jump_table_entry(Jump,Table,Size):-
     arch.pointer_size(Size),
     analyzer_computed_jump_target(Jump,Dest).
 
+// Ghidra reports computed destinations but does not emit a DATA xref for an
+// IA-32 absolute indexed indirect JMP.  Recover the table from the encoded
+// disp32 only when IDA independently marks the slot as `dd offset` and the raw
+// PE value is one of Ghidra's computed destinations.
+analyzer_jump_table_entry(Jump,Table,Size):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(Size),
+    analyzer_computed_jump_table_base(Jump,Table),
+    analyzer_ida_offset_dword(Table),
+    data_uword(Table,Size,Dest),
+    analyzer_computed_jump_target(Jump,Dest).
+
 analyzer_jump_table_entry(Jump,EA+Size,Size):-
     analyzer_jump_table_entry(Jump,EA,Size),
     analyzer_pointer_slot(EA+Size,Dest,Size),
+    analyzer_computed_jump_target(Jump,Dest).
+
+analyzer_jump_table_entry(Jump,EA+Size,Size):-
+    analyzer_jump_table_entry(Jump,EA,Size),
+    analyzer_ida_offset_dword(EA+Size),
+    data_uword(EA+Size,Size,Dest),
     analyzer_computed_jump_target(Jump,Dest).
 
 data_block_candidate(EA,Size),
@@ -1542,6 +1561,19 @@ discarded_block(Block,"code",Size,"IDA relocated pointer",0):-
     analyzer_ida_offset_dword(Data),
     relocation(Data,"HIGHLOW",_,_,_,_,_),
     Beg < Data + 4,
+    Data < End.
+
+// A code candidate can also be independently reported by both analyzers when
+// pointer bytes happen to decode as instructions.  Once the indirect-jump
+// encoding, IDA offset directive, raw pointer value, and computed destination
+// agree, the table entry is structural data and every overlapping code
+// interpretation must be discarded, including one marked `known` by analyzer
+// consensus.
+discarded_block(Block,"code",Size,"analyzer jump table",0):-
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg,
+    analyzer_jump_table_entry(_,Data,DataSize),
+    Beg < Data + DataSize,
     Data < End.
 
 // propagate discarding blocks through direct jumps, calls, and must_fallthrough

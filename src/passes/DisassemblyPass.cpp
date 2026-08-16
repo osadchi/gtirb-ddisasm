@@ -28,6 +28,8 @@
 #include "../gtirb-decoder/core/ModuleLoader.h"
 #include "Disassembler.h"
 
+#include <fstream>
+
 std::map<DisassemblyPass::Target, DisassemblyPass::Factory>& DisassemblyPass::loaders()
 {
     static std::map<Target, Factory> Loaders;
@@ -76,34 +78,59 @@ void DisassemblyPass::transformImpl(AnalysisPassResult& Result, gtirb::Context& 
 
     if(!ProbeRelations.empty())
     {
-        for(const std::string &Name : ProbeRelations)
-        {
-            if(const souffle::Relation *Relation = Program->getRelation(Name))
-            {
-                std::cerr << "PROBE relation " << Name << " size=" << Relation->size() << "\n";
-                size_t Shown = 0;
-                for(souffle::tuple Tuple : *Relation)
-                {
-                    std::cerr << "PROBE tuple " << Name;
-                    for(size_t I = 0; I < Tuple.size(); ++I)
-                    {
-                        std::cerr << (I == 0 ? " " : "\t");
-                        DatalogIO::serializeAttribute(
-                            std::cerr, *Program, Relation->getAttrType(I), Tuple[I]);
-                    }
-                    std::cerr << "\n";
-                    if(++Shown == 256)
-                        break;
-                }
-            }
-            else
-            {
-                std::cerr << "PROBE relation " << Name << " unavailable\n";
-            }
-        }
+        if(!ProbeInputOnly)
+            writeProbeRelations();
         return;
     }
 
     disassembleModule(Context, Module, *Program, SelfDiagnose);
     performSanityChecks(Result, *Program, SelfDiagnose, IgnoreErrors);
+}
+
+void DisassemblyPass::analyzeImpl(AnalysisPassResult& Result, const gtirb::Module& Module)
+{
+    if(ProbeInputOnly && !ProbeRelations.empty())
+    {
+        writeProbeRelations();
+        return;
+    }
+    DatalogAnalysisPass::analyzeImpl(Result, Module);
+}
+
+void DisassemblyPass::writeProbeRelations()
+{
+    std::ofstream ProbeFile;
+    std::ostream *ProbeStream = &std::cerr;
+    if(!ProbeOutput.empty())
+    {
+        ProbeFile.open(ProbeOutput, std::ios::out | std::ios::trunc);
+        if(!ProbeFile)
+            throw std::runtime_error("Cannot open relation probe output: " + ProbeOutput);
+        ProbeStream = &ProbeFile;
+    }
+    for(const std::string &Name : ProbeRelations)
+    {
+        if(const souffle::Relation *Relation = Program->getRelation(Name))
+        {
+            *ProbeStream << "PROBE relation " << Name << " size=" << Relation->size() << "\n";
+            size_t Shown = 0;
+            for(souffle::tuple Tuple : *Relation)
+            {
+                *ProbeStream << "PROBE tuple " << Name;
+                for(size_t I = 0; I < Tuple.size(); ++I)
+                {
+                    *ProbeStream << (I == 0 ? " " : "\t");
+                    DatalogIO::serializeAttribute(
+                        *ProbeStream, *Program, Relation->getAttrType(I), Tuple[I]);
+                }
+                *ProbeStream << "\n";
+                if(++Shown == 256)
+                    break;
+            }
+        }
+        else
+        {
+            *ProbeStream << "PROBE relation " << Name << " unavailable\n";
+        }
+    }
 }

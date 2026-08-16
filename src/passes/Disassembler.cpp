@@ -2921,6 +2921,175 @@ void repairMismatchedPeHighlowExpressions(gtirb::Module &Module)
     }
 }
 
+// A four-byte PE HIGHLOW expression can inherit accidental x86 instruction
+// boundaries when code is later retyped as data.  A symbolic DWORD split over
+// multiple DataBlocks is not useful to the printer and can preserve a stale
+// one-byte opcode boundary inside the relocation field.  Repartition only
+// fields which already have a four-byte symbolic expression, contain no final
+// code, and are covered by multiple otherwise-unreferenced DataBlocks.  The
+// relocation itself supplies both exact boundaries; no analyzer address or
+// byte signature is involved.
+void normalizeSplitPeHighlowDataBlocks(gtirb::Context &Context, gtirb::Module &Module)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+    {
+        return;
+    }
+    const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
+    auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
+    if(!Relocations || !Sizes)
+    {
+        return;
+    }
+
+    std::set<gtirb::UUID> ReferredDataBlocks;
+    for(const gtirb::Symbol &Symbol : Module.symbols())
+    {
+        if(const auto *Block = Symbol.getReferent<gtirb::DataBlock>())
+        {
+            ReferredDataBlocks.insert(Block->getUUID());
+        }
+    }
+    const auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+
+    std::vector<uint64_t> HighlowRelocations;
+    for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
+        *Relocations)
+    {
+        if(Type == "HIGHLOW")
+        {
+            HighlowRelocations.push_back(RawAddress);
+        }
+    }
+    std::sort(HighlowRelocations.begin(), HighlowRelocations.end());
+
+    size_t Normalized = 0;
+    for(uint64_t Address : HighlowRelocations)
+    {
+        auto Intervals = Module.findByteIntervalsOn(gtirb::Addr(Address));
+        if(Intervals.empty())
+        {
+            continue;
+        }
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || gtirb::Addr(Address + 4)
+                  > *ByteInterval.getAddress() + ByteInterval.getSize())
+        {
+            continue;
+        }
+        const uint64_t ExpressionOffset =
+            Address - static_cast<uint64_t>(*ByteInterval.getAddress());
+        auto Expressions = ByteInterval.findSymbolicExpressionsAtOffset(
+            ExpressionOffset, ExpressionOffset + 1);
+        bool HasAddressExpression = false;
+        for(auto Expression : Expressions)
+        {
+            if(Expression.getOffset() != ExpressionOffset)
+            {
+                continue;
+            }
+            if(std::get_if<gtirb::SymAddrConst>(
+                   &Expression.getSymbolicExpression()))
+            {
+                HasAddressExpression = true;
+                break;
+            }
+        }
+        if(!HasAddressExpression)
+        {
+            continue;
+        }
+        (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), ExpressionOffset)] = 4;
+
+        std::set<gtirb::DataBlock *> CoveredBlocks;
+        bool Valid = true;
+        for(uint64_t Byte = Address; Byte < Address + 4; ++Byte)
+        {
+            if(!Module.findCodeBlocksOn(gtirb::Addr(Byte)).empty())
+            {
+                Valid = false;
+                break;
+            }
+            auto Data = Module.findDataBlocksOn(gtirb::Addr(Byte));
+            if(Data.begin() == Data.end())
+            {
+                Valid = false;
+                break;
+            }
+            gtirb::DataBlock *Only = nullptr;
+            for(gtirb::DataBlock &Block : Data)
+            {
+                if(Block.getByteInterval() != &ByteInterval || Only)
+                {
+                    Valid = false;
+                    break;
+                }
+                Only = &Block;
+            }
+            if(!Valid || !Only)
+            {
+                Valid = false;
+                break;
+            }
+            CoveredBlocks.insert(Only);
+        }
+        if(!Valid || CoveredBlocks.size() <= 1)
+        {
+            continue;
+        }
+
+        std::vector<gtirb::DataBlock *> Blocks(CoveredBlocks.begin(),
+                                                CoveredBlocks.end());
+        std::sort(Blocks.begin(), Blocks.end(), [](const auto *Left, const auto *Right) {
+            return *Left->getAddress() < *Right->getAddress();
+        });
+        uint64_t WindowBegin = static_cast<uint64_t>(*Blocks.front()->getAddress());
+        uint64_t Cursor = WindowBegin;
+        bool HasMetadata = false;
+        for(const gtirb::DataBlock *Block : Blocks)
+        {
+            if(!Block->getAddress()
+               || static_cast<uint64_t>(*Block->getAddress()) != Cursor
+               || ReferredDataBlocks.count(Block->getUUID()) != 0
+               || (Alignments && Alignments->count(Block->getUUID()) != 0))
+            {
+                HasMetadata = true;
+                break;
+            }
+            Cursor += Block->getSize();
+        }
+        if(HasMetadata || WindowBegin > Address || Cursor < Address + 4)
+        {
+            continue;
+        }
+
+        for(gtirb::DataBlock *Block : Blocks)
+        {
+            ByteInterval.removeBlock(Block);
+        }
+        const uint64_t IntervalAddress =
+            static_cast<uint64_t>(*ByteInterval.getAddress());
+        auto AddData = [&](uint64_t Begin, uint64_t End) {
+            if(Begin < End)
+            {
+                ByteInterval.addBlock<gtirb::DataBlock>(
+                    Context, Begin - IntervalAddress, End - Begin);
+            }
+        };
+        AddData(WindowBegin, Address);
+        AddData(Address, Address + 4);
+        AddData(Address + 4, Cursor);
+        ++Normalized;
+    }
+    if(Normalized != 0)
+    {
+        std::cerr << "INFO: Normalized " << Normalized
+                  << " PE HIGHLOW DWORDs split across final data blocks\n";
+    }
+}
+
 // Some PE32 images reserve a handful of trailing BSS slots which are addressed
 // by code but lie just beyond the materialized zero-fill ByteInterval.  When an
 // analyzer independently identifies the exact absolute operand bytes, keep the

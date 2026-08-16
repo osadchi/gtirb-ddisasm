@@ -31,6 +31,7 @@
 void disassembleModule(gtirb::Context &context, gtirb::Module &module,
                        souffle::SouffleProgram &Program, bool selfDiagnose);
 void recoverPeHighlowExpressions(gtirb::Module &Module);
+void normalizeSplitPeHighlowDataBlocks(gtirb::Context &Context, gtirb::Module &Module);
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,
                          bool selfDiagnose, bool ignoreErrors);
 

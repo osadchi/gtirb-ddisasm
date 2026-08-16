@@ -382,6 +382,7 @@ int main(int argc, char **argv)
         // local-label referents and block ranges.  Recover PE base-relocated
         // interior pointers only after the complete GTIRB graph is stable.
         recoverPeHighlowExpressions(Module);
+        normalizeSplitPeHighlowDataBlocks(*GTIRB->Context, Module);
 
         // Remove provisional AuxData tables.
         Module.removeAuxData<gtirb::schema::Relocations>();

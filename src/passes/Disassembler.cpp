@@ -2817,6 +2817,110 @@ void removeUnrelocatedWritableDataExpressions(gtirb::Module &Module)
     }
 }
 
+// A symbolic operand can survive when an accidental instruction is retyped as
+// Delphi metadata.  If that operand begins at a real PE32 HIGHLOW relocation,
+// the loader contract and the original four bytes are authoritative: the
+// expression must resolve to the stored preferred-image VA.  Repair only an
+// already-existing SymAddrConst and only when an exact address-named local
+// symbol for the stored target already exists.  This changes neither block
+// classification nor the set of symbolic fields.
+void repairMismatchedPeHighlowExpressions(gtirb::Module &Module)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
+    if(!Relocations)
+    {
+        return;
+    }
+    std::set<uint64_t> HighlowRelocations;
+    for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
+        *Relocations)
+    {
+        if(Type == "HIGHLOW")
+        {
+            HighlowRelocations.insert(RawAddress);
+        }
+    }
+    if(HighlowRelocations.empty())
+    {
+        return;
+    }
+
+    struct Repair
+    {
+        gtirb::ByteInterval *Interval;
+        uint64_t Offset;
+        gtirb::Symbol *Target;
+        gtirb::SymAttributeSet Attributes;
+    };
+    std::vector<Repair> Repairs;
+    const ModuleByteReader Reader(Module);
+    for(gtirb::ByteInterval &ByteInterval : Module.byte_intervals())
+    {
+        if(!ByteInterval.getAddress())
+        {
+            continue;
+        }
+        const uint64_t IntervalAddress =
+            static_cast<uint64_t>(*ByteInterval.getAddress());
+        for(auto Expression : ByteInterval.symbolic_expressions())
+        {
+            const uint64_t Offset = Expression.getOffset();
+            const uint64_t Address = IntervalAddress + Offset;
+            if(HighlowRelocations.count(Address) == 0)
+            {
+                continue;
+            }
+            const auto *Value =
+                std::get_if<gtirb::SymAddrConst>(&Expression.getSymbolicExpression());
+            if(!Value || !Value->Sym || !Value->Sym->getAddress())
+            {
+                continue;
+            }
+            const auto StoredTarget = Reader.read(Address, 4);
+            if(!StoredTarget)
+            {
+                continue;
+            }
+            const int64_t CurrentTarget =
+                static_cast<int64_t>(static_cast<uint64_t>(*Value->Sym->getAddress()))
+                + Value->Offset;
+            if(CurrentTarget == static_cast<int64_t>(*StoredTarget))
+            {
+                continue;
+            }
+
+            std::ostringstream LocalName;
+            LocalName << ".L_" << std::hex << *StoredTarget;
+            gtirb::Symbol *Target =
+                findSymbol(Module, gtirb::Addr(*StoredTarget), LocalName.str());
+            if(!Target)
+            {
+                continue;
+            }
+            Repairs.push_back(
+                Repair{&ByteInterval, Offset, Target, Value->Attributes});
+        }
+    }
+
+    for(const Repair &Item : Repairs)
+    {
+        Item.Interval->removeSymbolicExpression(Item.Offset);
+        Item.Interval->addSymbolicExpression<gtirb::SymAddrConst>(
+            Item.Offset, 0, Item.Target, Item.Attributes);
+    }
+    if(!Repairs.empty())
+    {
+        std::cerr << "INFO: Repaired " << Repairs.size()
+                  << " PE HIGHLOW expressions whose targets disagreed with raw DWORDs\n";
+    }
+}
+
 // Some PE32 images reserve a handful of trailing BSS slots which are addressed
 // by code but lie just beyond the materialized zero-fill ByteInterval.  When an
 // analyzer independently identifies the exact absolute operand bytes, keep the
@@ -5230,6 +5334,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
     recoverAnalyzerTrailingBssOperands(Module, Program);
+    repairMismatchedPeHighlowExpressions(Module);
     removeUnrelocatedWritableDataExpressions(Module);
     // Analyzer-confirmed E8/E9 operands are PC-relative and therefore do not
     // carry PE HIGHLOW relocations.  Restore them only after pruning plain

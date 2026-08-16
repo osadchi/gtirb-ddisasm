@@ -289,16 +289,98 @@ cfg_edge(Src,Dest,Conditional,Indirect,Type):-
         arch.conditional(EA,_),Conditional = "true"
     ).
 
+// Return edges are necessarily an over-approximation: a static CFG does not
+// know which invocation produced a particular return.  The generic rule used
+// to connect every call continuation to every RET in the inferred function.
+// A large PE64 function therefore produced the Cartesian product of thousands
+// of continuations and return blocks.  Native PE unwind ranges provide a much
+// tighter procedure boundary without changing public function/block metadata.
+
+.decl cfg_call_target(Block:address)
+
+cfg_call_target(Dest):-
+    refined_block_control_instruction(_,EA),
+    direct_call(EA,Dest),
+    !pc_load_call(EA,_),
+    refined_block(Dest).
+
+cfg_call_target(Dest):-
+    refined_block_control_instruction(_,EA),
+    resolved_transfer(EA,Dest,"call"),
+    refined_block(Dest).
+
+.decl cfg_function_return(Block:address,Function:address,Conditional:symbol)
+
+cfg_function_return(Block,Function,"false"):-
+    function_inference.in_function(Block,Function),
+    refined_block_control_instruction(Block,Insn),
+    unconditional_return(Insn).
+
+cfg_function_return(Block,Function,"true"):-
+    function_inference.in_function(Block,Function),
+    refined_block_control_instruction(Block,Insn),
+    conditional_return(Insn).
+
+// Only call targets and return blocks need an interval lookup.  IMAGE_RUNTIME_
+// FUNCTION_ENTRY records are ordered, non-overlapping half-open ranges; choose
+// the last range beginning at or before the block and then validate its end.
+// This is the standard predecessor interval lookup, not an address heuristic.
+.decl cfg_runtime_lookup_address(EA:address)
+
+cfg_runtime_lookup_address(EA):-
+    cfg_call_target(EA).
+
+cfg_runtime_lookup_address(EA):-
+    cfg_function_return(EA,_,_).
+
+.decl cfg_runtime_range(EA:address,Begin:address,End:address)
+
+cfg_runtime_range(EA,Begin,End):-
+    cfg_runtime_lookup_address(EA),
+    Begin = max Candidate : {
+        pe_runtime_function(Candidate,_),
+        Candidate <= EA
+    },
+    pe_runtime_function(Begin,End),
+    EA < End.
+
+.decl cfg_has_runtime_range(EA:address)
+
+cfg_has_runtime_range(EA):-
+    cfg_runtime_range(EA,_,_).
+
+.decl cfg_call_continuation(Target:address,Next:address,Function:address)
+
+cfg_call_continuation(Target,Next,Function):-
+    cfg_edge(Caller,Target,_,_,"call"),
+    cfg_edge(Caller,Next,_,_,"fallthrough"),
+    function_inference.in_function(Target,Function).
+
+// Precise PE64 case: the callee target and RET must belong to the same native
+// unwind range.  Keep the inferred-function condition as well, so this rule
+// can only remove impossible generic return edges, never invent new ones.
 cfg_edge(ReturnBlock,NextBlock,Conditional,"false","return"):-
-    cfg_edge(Caller,Block,_,_,"call"),
-    cfg_edge(Caller,NextBlock,_,_,"fallthrough"),
-    function_inference.in_function(Block,FunctionEntry),
-    function_inference.in_function(ReturnBlock,FunctionEntry),
-    refined_block_control_instruction(ReturnBlock,Insn),
-    (
-        unconditional_return(Insn), Conditional = "false";
-        conditional_return(Insn), Conditional = "true"
-    ).
+    cfg_call_continuation(Block,NextBlock,FunctionEntry),
+    cfg_runtime_range(Block,RuntimeBegin,RuntimeEnd),
+    cfg_function_return(ReturnBlock,FunctionEntry,Conditional),
+    cfg_runtime_range(ReturnBlock,RuntimeBegin,RuntimeEnd).
+
+// Conservative fallback for formats without PE64 unwind data, or for callees
+// which have no valid runtime-function entry.  This preserves the historical
+// ddisasm behavior outside the structurally proven case above.
+cfg_edge(ReturnBlock,NextBlock,Conditional,"false","return"):-
+    cfg_call_continuation(Block,NextBlock,FunctionEntry),
+    !cfg_has_runtime_range(Block),
+    cfg_function_return(ReturnBlock,FunctionEntry,Conditional).
+
+// A mapped callee can still contain a hand-written/unwind-less return block.
+// Retain that old candidate rather than dropping information on malformed or
+// mixed code.  In normal PE64 code this is a small fallback set.
+cfg_edge(ReturnBlock,NextBlock,Conditional,"false","return"):-
+    cfg_call_continuation(Block,NextBlock,FunctionEntry),
+    cfg_has_runtime_range(Block),
+    cfg_function_return(ReturnBlock,FunctionEntry,Conditional),
+    !cfg_has_runtime_range(ReturnBlock).
 
 // Direct calls or jumps to external functions
 // This will typically happen in object files.

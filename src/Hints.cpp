@@ -2169,6 +2169,17 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
                              + "\tdelay-import-name-start\t" + Section);
                 ++Count;
             }
+            // Ghidra models PE32+ UNWIND_INFO, including its optional handler
+            // or chained RUNTIME_FUNCTION payload, as one exact top-level
+            // record.  Publish that extent so ImageBaseOffset32 components are
+            // trusted only inside structurally identified unwind metadata.
+            if(Section == ".rdata" && Type == "PEx64_UnwindInfo")
+            {
+                addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Size)
+                             + "\tpe-unwind-info\t" + Section);
+                ++Count;
+            }
             // Different analyzer versions use either the concrete
             // TerminatedCString name or the generic `string` name for the
             // same object.  In both cases the start is strong evidence for

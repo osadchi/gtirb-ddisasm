@@ -424,6 +424,18 @@ void PeReader::buildSections()
         }
 
         std::string SectionName = Section.name();
+        bool IsExceptionDirectory = false;
+        for(const auto &Directory : Pe->data_directories())
+        {
+            if(std::string(LIEF::PE::to_string(Directory.type())) == "EXCEPTION_TABLE"
+               && Directory.RVA() == Section.virtual_address()
+               && Directory.size() == Section.virtual_size())
+            {
+                IsExceptionDirectory = true;
+                SectionName = "PDATA";
+                break;
+            }
+        }
         if(SectionName == ".rdata" && Initialized && Readable && !Writable && !Executable)
         {
             SectionName = "CONST";
@@ -458,7 +470,14 @@ void PeReader::buildSections()
         {
             // Add allocated section contents to a single, contiguous ByteInterval.
             LIEF::span<const uint8_t> Bytes = Section.content();
-            S->addByteInterval(*Context, Addr, Bytes.begin(), Bytes.end(), Size, Bytes.size());
+            // IMAGE_RUNTIME_FUNCTION_ENTRY arrays are described by VirtualSize.
+            // FileAlignment may leave extra bytes in SizeOfRawData; those bytes
+            // are not part of the exception directory and must not become
+            // printable/symbolizable PDATA records.
+            const uint64_t InitializedSize =
+                IsExceptionDirectory ? std::min<uint64_t>(Bytes.size(), Size) : Bytes.size();
+            S->addByteInterval(*Context, Addr, Bytes.begin(), Bytes.begin() + InitializedSize,
+                               Size, InitializedSize);
         }
         else
         {

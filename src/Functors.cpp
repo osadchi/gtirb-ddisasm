@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cassert>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <unordered_map>
@@ -450,6 +451,16 @@ souffle::RamDomain to_string_hex(souffle::SymbolTable* symbolTable,
 {
     std::stringstream S;
     S << std::hex << Value;
+    return symbolTable->encode(S.str());
+}
+
+souffle::RamDomain to_string_hex32_upper(souffle::SymbolTable* symbolTable,
+                                         [[maybe_unused]] souffle::RecordTable* recordTable,
+                                         souffle::RamDomain Value)
+{
+    std::stringstream S;
+    S << std::uppercase << std::hex << std::setfill('0') << std::setw(8)
+      << static_cast<uint32_t>(Value);
     return symbolTable->encode(S.str());
 }
 

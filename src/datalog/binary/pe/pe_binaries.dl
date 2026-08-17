@@ -48,6 +48,11 @@
 .decl pe_runtime_function(Begin:address,End:address)
 .input pe_runtime_function
 
+// Complete PE32+ IMAGE_RUNTIME_FUNCTION_ENTRY records.  Entry is the address
+// of the 12-byte record; Begin, End, and Unwind are resolved VAs.
+.decl pe_runtime_function_entry(Entry:address,Begin:address,End:address,Unwind:address)
+.input pe_runtime_function_entry
+
 /**
 Table maps PE section attribute names to a bitflag.
 */

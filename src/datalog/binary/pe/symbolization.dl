@@ -370,6 +370,66 @@ pe_image_base_symbol("__ImageBase"):-
     binary_format("PE"),
     !binary_isa("X86").
 
+// PE32+ .pdata is an array of IMAGE_RUNTIME_FUNCTION_ENTRY records.  Its
+// three DWORD fields are RVAs, not ordinary integers.  Preserve them as
+// target-ImageBase expressions so MASM emits IMAGEREL operands and LINK can
+// rebuild valid unwind metadata after code layout changes.
+.decl pe_runtime_target(Target:address)
+
+pe_runtime_target(Begin),
+pe_runtime_target(End),
+pe_runtime_target(Unwind):-
+    pe_runtime_function_entry(_,Begin,End,Unwind).
+
+// Select the normal function/defined symbol when one exists.  Otherwise create
+// a PE-specific fallback used only by the runtime table.  Keeping PD_ as a
+// regular inferred symbol (not a scored special symbol) prevents unrelated
+// expressions to the same VA from changing their established .L_/FUN_ anchor.
+.decl pe_runtime_target_symbol(Target:address,Name:symbol)
+.decl pe_runtime_fallback_target(Target:address)
+
+pe_runtime_target_symbol(Target,Name):-
+    pe_runtime_target(Target),
+    best_func_symbol(Target,Name).
+
+pe_runtime_target_symbol(Target,Name):-
+    pe_runtime_target(Target),
+    !best_func_symbol(Target,_),
+    best_symexpr_symbol(Target,Name,"Beg").
+
+pe_runtime_fallback_target(Target):-
+    pe_runtime_target(Target),
+    !best_func_symbol(Target,_),
+    !best_symexpr_symbol(Target,_,"Beg").
+
+inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+pe_runtime_target_symbol(Target,Name):-
+    pe_runtime_fallback_target(Target),
+    base_address(ImageBase),
+    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
+    Name = cat("PD_",@to_string_hex32_upper(Rva)).
+
+block_needs_splitting_at(Target):-
+    pe_runtime_target(Target),
+    code_in_block(Target,Block),
+    Target != Block.
+
+data_object_boundary(Target):-
+    pe_runtime_target(Target).
+
+.decl pe_runtime_function_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output pe_runtime_function_symbolic_expr
+
+pe_runtime_function_symbolic_expr(EA,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_runtime_function_entry(Entry,Begin,End,Unwind),
+    (
+        EA = Entry, Target = Begin;
+        EA = Entry + 4, Target = End;
+        EA = Entry + 8, Target = Unwind
+    ),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_runtime_target_symbol(Target,TargetSymbol).
+
 reg_has_base_image(EA,Reg):-
     base_address(ImageBase),
     pc_relative_operand(EA,_,ImageBase),

@@ -57,7 +57,9 @@ void PeDataDirectoryLoader(const gtirb::Module &Module, souffle::SouffleProgram 
         // PE32 uses a different exception model and has no such table.
         if(Module.getISA() == gtirb::ISA::X64)
         {
-            if(auto *Relation = Program.getRelation("pe_runtime_function"))
+            auto *Relation = Program.getRelation("pe_runtime_function");
+            auto *EntryRelation = Program.getRelation("pe_runtime_function_entry");
+            if(Relation || EntryRelation)
             {
                 const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
                 for(const auto &[Type, Address, Size] : *DataDirectories)
@@ -104,9 +106,19 @@ void PeDataDirectoryLoader(const gtirb::Module &Module, souffle::SouffleProgram 
                         {
                             continue;
                         }
-                        souffle::tuple Row(Relation);
-                        Row << ImageBase + BeginRVA << ImageBase + EndRVA;
-                        Relation->insert(Row);
+                        if(Relation)
+                        {
+                            souffle::tuple Row(Relation);
+                            Row << ImageBase + BeginRVA << ImageBase + EndRVA;
+                            Relation->insert(Row);
+                        }
+                        if(EntryRelation)
+                        {
+                            souffle::tuple Row(EntryRelation);
+                            Row << Address + Entry << ImageBase + BeginRVA << ImageBase + EndRVA
+                                << ImageBase + UnwindRVA;
+                            EntryRelation->insert(Row);
+                        }
                     }
                 }
             }

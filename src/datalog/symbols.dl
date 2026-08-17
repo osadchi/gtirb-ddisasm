@@ -45,6 +45,11 @@ Format an unsigned integer as a string in its hex representation
 .functor to_string_hex(Value:unsigned):symbol stateful
 
 /**
+Format a PE RVA as eight uppercase hexadecimal digits.
+*/
+.functor to_string_hex32_upper(Value:unsigned):symbol stateful
+
+/**
 A new symbol 'SymbolName' at address 'EA' should be created.
 */
 .decl inferred_symbol(EA:address,SymbolName:symbol,Scope:symbol,Visibility:symbol,Type:symbol,Pos:symbol_position)

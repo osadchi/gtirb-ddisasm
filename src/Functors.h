@@ -104,8 +104,15 @@ extern "C"
     Format an unsigned integer as a string in its hex representation
     */
     EXPORT souffle::RamDomain to_string_hex(souffle::SymbolTable* symbolTable,
-                                            souffle::RecordTable* recordTable,
-                                            souffle::RamDomain Value);
+                                             souffle::RecordTable* recordTable,
+                                             souffle::RamDomain Value);
+
+    /**
+     * Format the low 32 bits as eight uppercase hexadecimal digits.
+     */
+    EXPORT souffle::RamDomain to_string_hex32_upper(souffle::SymbolTable* symbolTable,
+                                                    souffle::RecordTable* recordTable,
+                                                    souffle::RamDomain Value);
 }
 
 class FunctorContextManager

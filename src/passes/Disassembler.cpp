@@ -4924,6 +4924,9 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto AnalyzerImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_image_base_offset_symbolic_expr", Program);
+    auto PeRuntimeFunctionExpressions =
+        convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
+            "pe_runtime_function_symbolic_expr", Program);
     auto AnalyzerDelayImportAbsolute = convertSortedRelation<VectorByEA<SymbolicExpr>>(
         "analyzer_delay_import_absolute_symbolic_expr", Program);
     auto PeIa32TlsExpressions = convertSortedRelation<VectorByEA<SymbolicExpr>>(
@@ -5052,6 +5055,29 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     // analyzer ImageBaseOffset32 expressions that were not already emitted;
     // do not split the descriptor merely to make the expression reachable.
     for(const auto &SymExpr : AnalyzerImageBaseOffsets)
+    {
+        if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
+        {
+            gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+            if(auto Base = ByteInterval.getAddress())
+            {
+                uint64_t BlockOffset = SymExpr.EA - *Base;
+                if(ByteInterval.findSymbolicExpressionsAtOffset(BlockOffset).empty())
+                {
+                    gtirb::Symbol *Sym1 = findFirstSymbol(Module, SymExpr.Symbol1);
+                    gtirb::Symbol *Sym2 = findFirstSymbol(Module, SymExpr.Symbol2);
+                    gtirb::SymAttributeSet Attributes =
+                        buildSymbolicExpressionAttributes(SymExpr.EA, SymbolicExprAttributes);
+                    ByteInterval.addSymbolicExpression<gtirb::SymAddrAddr>(
+                        BlockOffset, static_cast<int64_t>(SymExpr.Scale), SymExpr.Offset, Sym2,
+                        Sym1, Attributes);
+                    gtirb::Offset ExpressionOffset(ByteInterval.getUUID(), BlockOffset);
+                    SymbolicSizes[ExpressionOffset] = SymExpr.Size;
+                }
+            }
+        }
+    }
+    for(const auto &SymExpr : PeRuntimeFunctionExpressions)
     {
         if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
         {
@@ -5981,6 +6007,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildDataBlocks(Context, Module, Program);
     purgeRelations(Program,
                    {"analyzer_image_base_offset_symbolic_expr",
+                    "pe_runtime_function_symbolic_expr",
                     "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
                     "string", "symbol_special_encoding", "data_object_boundary",
                     "initialized_data_segment", "bss_data", "bss_section"});

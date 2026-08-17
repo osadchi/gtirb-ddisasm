@@ -364,6 +364,15 @@ analysis for both registers and stack variables.
     */
     .decl live_var_at_prior_used(EA_used:address,Use:live_use)
 
+    // The record form is compact for storage but its components cannot index
+    // recursive joins directly.  Flatten each new tuple once so downstream
+    // semi-naive variants do not repeatedly unpack the record and decode Var
+    // through the globally locked SymbolTable.
+    .decl live_var_at_prior_used_flat(EA_used:address,BlockUsed:address,Var:T)
+
+    live_var_at_prior_used_flat(EA_used,BlockUsed,Var):-
+        live_var_at_prior_used(EA_used,[BlockUsed,Var]).
+
     live_var_at_prior_used(EA_used,[BlockUsed,Var]):-
         live_var_at_block_end(Block,[BlockUsed,Var]),
         // Block is bound by live_var_at_block_end.  Enumerate the few
@@ -479,7 +488,7 @@ analysis for both registers and stack variables.
 
     // Forward propagate def_used to downstream used
     def_used(EA_def,Var,Next_EA_used,NextIndex):-
-        live_var_at_prior_used(EA_used,[NextUsedBlock,Var]),
+        live_var_at_prior_used_flat(EA_used,NextUsedBlock,Var),
         def_used(EA_def,Var,EA_used,_),
         live_var_used(NextUsedBlock,Var,Var,Next_EA_used,NextIndex,_).
 
@@ -616,7 +625,7 @@ stack_base_reg_move(Block,EA,Src,Dst):-
 
     // Forward propagate def_used to downstream used
     def_used(EA_def,VarDef,Next_EA_used,[VarUsed,NextIndex]):-
-        live_var_at_prior_used(EA_used,[NextUsedBlock,Var]),
+        live_var_at_prior_used_flat(EA_used,NextUsedBlock,Var),
         def_used(EA_def,VarDef,EA_used,[Var,_]),
         live_var_used(NextUsedBlock,Var,VarUsed,Next_EA_used,NextIndex,_).
 

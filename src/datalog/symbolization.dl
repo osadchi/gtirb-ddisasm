@@ -994,12 +994,21 @@ String at EA is followed by another string at Next.
 */
 .decl subsequent_string_candidate(EA:address,Next:address)
 
-subsequent_string_candidate(EA,Next):-
+// Compute the successor once before testing how two adjacent string
+// candidates are separated.  Keeping the aggregate in the rule below makes
+// Souffle enumerate every padding_block_limit for every string candidate
+// before it can test that the limit is the aggregate result.
+.decl next_string_candidate(EA:address,End:address,Next:address)
+
+next_string_candidate(EA,End,Next):-
     string_candidate(EA,End,_),
     Next = min Begin : {
         string_candidate(Begin,_,_),
         Begin >= End
-    },
+    }.
+
+subsequent_string_candidate(EA,Next):-
+    next_string_candidate(EA,End,Next),
     (
         End = Next
         ;

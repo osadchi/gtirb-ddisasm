@@ -2001,6 +2001,73 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
 void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Module,
                                      souffle::SouffleProgram &Program)
 {
+    struct IndexedBlock
+    {
+        gtirb::Addr Begin;
+        gtirb::Addr End;
+        gtirb::UUID Id;
+    };
+    struct ByteIntervalBlockIndex
+    {
+        std::vector<IndexedBlock> Code;
+        std::vector<gtirb::Addr> CodePrefixMaxEnd;
+        std::vector<IndexedBlock> Data;
+        std::vector<gtirb::Addr> DataPrefixMaxEnd;
+    };
+
+    // The relation can be large for analyzer-heavy binaries.  Re-scanning
+    // every block in the byte interval for every tuple makes this pass
+    // quadratic.  Cache an overlap index and invalidate it only when this
+    // pass actually mutates that byte interval.
+    std::map<gtirb::ByteInterval *, ByteIntervalBlockIndex> BlockIndexes;
+    auto GetBlockIndex = [&](gtirb::ByteInterval &ByteInterval)
+        -> ByteIntervalBlockIndex & {
+        auto [It, Inserted] = BlockIndexes.try_emplace(&ByteInterval);
+        if(!Inserted)
+        {
+            return It->second;
+        }
+
+        ByteIntervalBlockIndex &Index = It->second;
+        for(gtirb::CodeBlock &Block : ByteInterval.code_blocks())
+        {
+            if(Block.getAddress())
+            {
+                Index.Code.push_back(
+                    {*Block.getAddress(), *Block.getAddress() + Block.getSize(), Block.getUUID()});
+            }
+        }
+        for(gtirb::DataBlock &Block : ByteInterval.data_blocks())
+        {
+            if(Block.getAddress())
+            {
+                Index.Data.push_back(
+                    {*Block.getAddress(), *Block.getAddress() + Block.getSize(), Block.getUUID()});
+            }
+        }
+
+        auto Prepare = [](std::vector<IndexedBlock> &Blocks,
+                          std::vector<gtirb::Addr> &PrefixMaxEnd) {
+            std::stable_sort(Blocks.begin(), Blocks.end(),
+                             [](const IndexedBlock &A, const IndexedBlock &B) {
+                                 return A.Begin < B.Begin;
+                             });
+            PrefixMaxEnd.reserve(Blocks.size());
+            for(const IndexedBlock &Block : Blocks)
+            {
+                gtirb::Addr MaxEnd = Block.End;
+                if(!PrefixMaxEnd.empty() && MaxEnd < PrefixMaxEnd.back())
+                {
+                    MaxEnd = PrefixMaxEnd.back();
+                }
+                PrefixMaxEnd.push_back(MaxEnd);
+            }
+        };
+        Prepare(Index.Code, Index.CodePrefixMaxEnd);
+        Prepare(Index.Data, Index.DataPrefixMaxEnd);
+        return Index;
+    };
+
     size_t Recovered = 0;
     size_t SkippedPartialOverlap = 0;
     for(auto &Tuple : *Program.getRelation("analyzer_missing_reached_function_span"))
@@ -2036,45 +2103,83 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
         };
         std::vector<PendingDataFragment> PendingDataFragments;
         bool PartialOverlap = false;
-        for(gtirb::CodeBlock &Block : ByteInterval.code_blocks())
+        ByteIntervalBlockIndex &BlockIndex = GetBlockIndex(ByteInterval);
+        const auto CodeHi = std::lower_bound(
+            BlockIndex.Code.begin(), BlockIndex.Code.end(), End,
+            [](const IndexedBlock &Block, gtirb::Addr Limit) { return Block.Begin < Limit; });
+        const size_t CodeHiIndex =
+            static_cast<size_t>(std::distance(BlockIndex.Code.begin(), CodeHi));
+        const auto CodeLo = std::upper_bound(BlockIndex.CodePrefixMaxEnd.begin(),
+                                             BlockIndex.CodePrefixMaxEnd.begin() + CodeHiIndex,
+                                             Address);
+        const size_t CodeLoIndex = static_cast<size_t>(
+            std::distance(BlockIndex.CodePrefixMaxEnd.begin(), CodeLo));
+        for(size_t I = CodeLoIndex; I < CodeHiIndex; ++I)
         {
-            if(!Block.getAddress())
+            const IndexedBlock &Span = BlockIndex.Code[I];
+            if(!(Span.Begin < End && Address < Span.End))
             {
                 continue;
             }
-            const gtirb::Addr BlockEnd = *Block.getAddress() + Block.getSize();
-            if(*Block.getAddress() < End && Address < BlockEnd)
+            auto *Block = gtirb::dyn_cast_or_null<gtirb::CodeBlock>(
+                gtirb::Node::getByUUID(Context, Span.Id));
+            if(!Block || !Block->getAddress())
             {
-                if(*Block.getAddress() < Address || End < BlockEnd)
+                continue;
+            }
+            const gtirb::Addr BlockEnd = *Block->getAddress() + Block->getSize();
+            if(*Block->getAddress() < End && Address < BlockEnd)
+            {
+                if(*Block->getAddress() < Address || End < BlockEnd)
                 {
                     PartialOverlap = true;
                     break;
                 }
-                CodeToRemove.push_back(&Block);
+                CodeToRemove.push_back(Block);
             }
         }
         if(!PartialOverlap)
         {
-            for(gtirb::DataBlock &Block : ByteInterval.data_blocks())
+            const auto DataHi = std::lower_bound(
+                BlockIndex.Data.begin(), BlockIndex.Data.end(), End,
+                [](const IndexedBlock &Block, gtirb::Addr Limit) {
+                    return Block.Begin < Limit;
+                });
+            const size_t DataHiIndex =
+                static_cast<size_t>(std::distance(BlockIndex.Data.begin(), DataHi));
+            const auto DataLo = std::upper_bound(BlockIndex.DataPrefixMaxEnd.begin(),
+                                                 BlockIndex.DataPrefixMaxEnd.begin()
+                                                     + DataHiIndex,
+                                                 Address);
+            const size_t DataLoIndex = static_cast<size_t>(
+                std::distance(BlockIndex.DataPrefixMaxEnd.begin(), DataLo));
+            for(size_t I = DataLoIndex; I < DataHiIndex; ++I)
             {
-                if(!Block.getAddress())
+                const IndexedBlock &Span = BlockIndex.Data[I];
+                if(!(Span.Begin < End && Address < Span.End))
                 {
                     continue;
                 }
-                const gtirb::Addr BlockEnd = *Block.getAddress() + Block.getSize();
-                if(*Block.getAddress() < End && Address < BlockEnd)
+                auto *Block = gtirb::dyn_cast_or_null<gtirb::DataBlock>(
+                    gtirb::Node::getByUUID(Context, Span.Id));
+                if(!Block || !Block->getAddress())
                 {
-                    DataToRemove.push_back(&Block);
-                    if(*Block.getAddress() < Address)
+                    continue;
+                }
+                const gtirb::Addr BlockEnd = *Block->getAddress() + Block->getSize();
+                if(*Block->getAddress() < End && Address < BlockEnd)
+                {
+                    DataToRemove.push_back(Block);
+                    if(*Block->getAddress() < Address)
                     {
                         PendingDataFragments.push_back(
-                            {&Block, *Block.getAddress(),
-                             static_cast<uint64_t>(Address - *Block.getAddress())});
+                            {Block, *Block->getAddress(),
+                             static_cast<uint64_t>(Address - *Block->getAddress())});
                     }
                     if(End < BlockEnd)
                     {
                         PendingDataFragments.push_back(
-                            {&Block, End, static_cast<uint64_t>(BlockEnd - End)});
+                            {Block, End, static_cast<uint64_t>(BlockEnd - End)});
                     }
                 }
             }
@@ -2171,6 +2276,7 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
         {
             (*Alignments)[RecoveredBlock->getUUID()] = *Alignment;
         }
+        BlockIndexes.erase(&ByteInterval);
         ++Recovered;
     }
     if(Recovered != 0 || SkippedPartialOverlap != 0)

@@ -76,11 +76,21 @@ bshru_wrapper(Lhs,Rhs,Res):-
     Lhs_prime = Lhs band as((1 bshl (PtSize*8)) - 1,number),
     Res = Lhs_prime bshru Rhs.
 
-// Connect values that are stored to and then loaded from the stack.
-value_reg_edge(EALoad,Reg2,EAPrev,Reg1,1,0):-
+// Precompute the non-recursive half of stack value forwarding once.  Keeping
+// the two memory-access lookups inside the recursive value_reg_edge rule made
+// every reg_def_use delta iteration rescan the full stack_def_use relation and
+// two nine-column B-trees on large PE images.
+.decl stack_value_transfer(EAStore:address,EALoad:address,
+                           Reg1:register,Reg2:register)
+
+stack_value_transfer(EAStore,EALoad,Reg1,Reg2):-
     stack_def_use.def_used(EAStore,[RegBaseStore,StackPosStore],EALoad,[[RegBaseLoad,StackPosLoad],_]),
     arch.store(EAStore,_,_,Reg1,RegBaseStore,"NONE",_,StackPosStore),
-    arch.load(EALoad,_,_,Reg2,RegBaseLoad,"NONE",_,StackPosLoad),
+    arch.load(EALoad,_,_,Reg2,RegBaseLoad,"NONE",_,StackPosLoad).
+
+// Connect values that are stored to and then loaded from the stack.
+value_reg_edge(EALoad,Reg2,EAPrev,Reg1,1,0):-
+    stack_value_transfer(EAStore,EALoad,Reg1,Reg2),
     reg_def_use.def_used(EAPrev,Reg1,EAStore,_).
 
 //mov reg reg_origin

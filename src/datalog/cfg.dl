@@ -335,12 +335,20 @@ cfg_runtime_lookup_address(EA):-
 
 .decl cfg_runtime_range(EA:address,Begin:address,End:address)
 
-cfg_runtime_range(EA,Begin,End):-
+// Resolve the predecessor runtime-function start independently. If the
+// aggregate and the End lookup share one rule, Souffle may enumerate every
+// runtime-function End for every queried address before applying the max.
+.decl cfg_runtime_begin(EA:address,Begin:address)
+
+cfg_runtime_begin(EA,Begin):-
     cfg_runtime_lookup_address(EA),
     Begin = max Candidate : {
         pe_runtime_function(Candidate,_),
         Candidate <= EA
-    },
+    }.
+
+cfg_runtime_range(EA,Begin,End):-
+    cfg_runtime_begin(EA,Begin),
     pe_runtime_function(Begin,End),
     EA < End.
 

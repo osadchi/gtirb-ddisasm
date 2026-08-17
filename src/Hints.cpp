@@ -830,6 +830,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaStructurePaddingCount = 0;
     uint64_t IdaLinearInstructionCount = 0;
     uint64_t IdaRel32InstructionCount = 0;
+    uint64_t IdaCallFallthroughCount = 0;
     uint64_t IdaRel32CodeRunCount = 0;
     uint64_t IdaSymbolicInstructionCount = 0;
     uint64_t IdaDwordRangeCount = 0;
@@ -857,6 +858,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::vector<IdaProcedureInstruction> IdaAllProcedureInstructions;
     std::vector<std::pair<uint64_t, uint64_t>> IdaCollapsedFunctionRanges;
     std::set<uint64_t> IdaDirectTransferStarts;
+    std::set<uint64_t> IdaDirectCallStarts;
     std::set<uint64_t> IdaProcedureStarts;
     std::set<uint64_t> IdaNoReturnProcedureStarts;
     while(std::getline(Stream, Line))
@@ -1090,6 +1092,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                         PreviousIdaInstruction = DataVa;
                                         if(IsDirectTransfer)
                                             IdaDirectTransferStarts.insert(DataVa);
+                                        if(Mnemonic == "CALL")
+                                            IdaDirectCallStarts.insert(DataVa);
                                         if(containsCaseInsensitive(Rest, " offset "))
                                         {
                                             addTuple(AnalyzerNamespace,
@@ -1508,6 +1512,14 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                          + std::to_string(Instruction.Va + 5) + "\t"
                          + std::to_string(Instruction.Va));
             ++IdaRel32CodeRunCount;
+            if(IdaDirectCallStarts.count(Instruction.Va) != 0)
+            {
+                addTuple(AnalyzerNamespace,
+                         "analyzer_ida_direct_call_fallthrough", Instruction.Line,
+                         std::to_string(Instruction.Va) + "\t"
+                             + std::to_string(Next.Va));
+                ++IdaCallFallthroughCount;
+            }
         }
     }
 
@@ -1961,6 +1973,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaLinearInstructionCount << "\n";
     std::cerr << "Loaded IDA direct rel32 instruction candidates: "
               << IdaRel32InstructionCount << "\n";
+    std::cerr << "Loaded IDA direct-call fallthrough candidates: "
+              << IdaCallFallthroughCount << "\n";
     std::cerr << "Loaded IDA direct rel32 code runs: " << IdaRel32CodeRunCount << "\n";
     std::cerr << "Loaded IDA symbolic instruction candidates: "
               << IdaSymbolicInstructionCount << "\n";

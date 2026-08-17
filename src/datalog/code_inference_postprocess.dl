@@ -541,6 +541,23 @@ analyzer_missing_function_fallthrough_block(Block,Size):-
     !analyzer_jump_table_entry_start(Block),
     !refined_block(Block).
 
+// Keep IDA-only call continuations out of weighted interval selection.  They
+// become late recovery candidates only when ddisasm independently retained
+// the direct E8 call itself as final code and rejected its next instruction.
+// The C++ materializer additionally requires a raw-decode resynchronization
+// proof before changing any block.
+.decl analyzer_missing_ida_call_fallthrough(Call:address,Target:address)
+.output analyzer_missing_ida_call_fallthrough
+
+analyzer_missing_ida_call_fallthrough(Call,Target):-
+    binary_isa("X86"),
+    analyzer_ida_direct_call_fallthrough(Call,Target),
+    Target = Call + 5,
+    data_byte(Call,0xe8),
+    code_in_refined_block(Call,_),
+    !code_in_refined_block(Target,_),
+    !analyzer_jump_table_entry_start(Target).
+
 // Preserve the exact analyzer instruction stream at addresses which did not
 // survive as final code-block starts.  The C++ postprocess uses these facts
 // only when the instructions cover a complete data island between code blocks.

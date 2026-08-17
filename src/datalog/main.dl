@@ -225,6 +225,9 @@ binary_isa(ArchName):-
 .decl analyzer_call_fallthrough_target(EA:address)
 .input analyzer_call_fallthrough_target
 
+.decl analyzer_ida_direct_call_fallthrough(Call:address,Target:address)
+.input analyzer_ida_direct_call_fallthrough
+
 .decl analyzer_consensus_instruction(EA:address,Size:unsigned)
 .input analyzer_consensus_instruction
 

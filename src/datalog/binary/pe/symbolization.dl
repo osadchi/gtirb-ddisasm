@@ -550,9 +550,7 @@ inferred_special_symbol(ImageBase,ImageBaseSymbol,"LOCAL","DEFAULT","NONE","Beg"
 // delay-import directory.
 .decl trusted_analyzer_image_base_offset(EA:address,Target:address,Size:unsigned)
 
-.decl trusted_analyzer_unwind_image_base_offset(EA:address,Target:address,Size:unsigned)
-
-trusted_analyzer_unwind_image_base_offset(EA,Target,Size):-
+trusted_analyzer_image_base_offset(EA,Target,Size):-
     binary_format("PE"),
     analyzer_image_base_offset(EA,Target,Size),
     loaded_section(Beg,End,".didata"),
@@ -561,12 +559,19 @@ trusted_analyzer_unwind_image_base_offset(EA,Target,Size):-
     Beg <= Target,
     Target < End.
 
-trusted_analyzer_image_base_offset(EA,Target,Size):-
+.decl analyzer_pe_metadata_record(Beg:address,Size:unsigned)
+
+analyzer_pe_metadata_record(Beg,Size):-
+    analyzer_data_block(Beg,Size,"pe-unwind-info",".rdata").
+
+.decl trusted_analyzer_pe_metadata_image_base_offset(EA:address,Target:address,Size:unsigned)
+
+trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size):-
     binary_format("PE"),
     !binary_isa("X86"),
     analyzer_image_base_offset(EA,Target,Size),
     Size = 4,
-    analyzer_data_block(Beg,RecordSize,"pe-unwind-info",".rdata"),
+    analyzer_pe_metadata_record(Beg,RecordSize),
     Beg <= EA,
     EA + Size <= Beg + RecordSize,
     loaded_section(TargetBeg,TargetEnd,_),
@@ -578,30 +583,30 @@ labeled_ea(Target):-
 
 data_object_boundary(Beg),
 data_object_boundary(Beg+Size):-
-    analyzer_data_block(Beg,Size,"pe-unwind-info",".rdata").
+    analyzer_pe_metadata_record(Beg,Size).
 
 // Anchor unwind RVAs at an existing containing block start instead of cutting
 // every target into a new block.  The expression addend preserves the exact
 // target VA while leaving unrelated code/data partitioning unchanged.
-.decl analyzer_unwind_target(Target:address)
-.decl analyzer_unwind_anchor_candidate(Target:address,Anchor:address)
-.decl analyzer_unwind_target_anchor(Target:address,Anchor:address,Offset:number)
+.decl analyzer_pe_metadata_target(Target:address)
+.decl analyzer_pe_metadata_anchor_candidate(Target:address,Anchor:address)
+.decl analyzer_pe_metadata_target_anchor(Target:address,Anchor:address,Offset:number)
 
-analyzer_unwind_target(Target):-
-    trusted_analyzer_unwind_image_base_offset(_,Target,_).
+analyzer_pe_metadata_target(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_).
 
-analyzer_unwind_anchor_candidate(Target,Block):-
-    analyzer_unwind_target(Target),
+analyzer_pe_metadata_anchor_candidate(Target,Block):-
+    analyzer_pe_metadata_target(Target),
     code_in_block(Target,Block).
 
-analyzer_unwind_anchor_candidate(Target,Beg):-
-    analyzer_unwind_target(Target),
+analyzer_pe_metadata_anchor_candidate(Target,Beg):-
+    analyzer_pe_metadata_target(Target),
     data_segment(Beg,End),
     Beg <= Target,
     Target < End.
 
-analyzer_unwind_anchor_candidate(Target,Boundary):-
-    analyzer_unwind_target(Target),
+analyzer_pe_metadata_anchor_candidate(Target,Boundary):-
+    analyzer_pe_metadata_target(Target),
     data_segment(Beg,End),
     Beg <= Target,
     Target < End,
@@ -609,13 +614,13 @@ analyzer_unwind_anchor_candidate(Target,Boundary):-
     Beg <= Boundary,
     Boundary <= Target.
 
-analyzer_unwind_target_anchor(Target,Anchor,Offset):-
-    analyzer_unwind_target(Target),
-    Anchor = max Candidate : {analyzer_unwind_anchor_candidate(Target,Candidate)},
+analyzer_pe_metadata_target_anchor(Target,Anchor,Offset):-
+    analyzer_pe_metadata_target(Target),
+    Anchor = max Candidate : {analyzer_pe_metadata_anchor_candidate(Target,Candidate)},
     Offset = as(Target,number) - as(Anchor,number).
 
 labeled_ea(Anchor):-
-    analyzer_unwind_target_anchor(_,Anchor,_).
+    analyzer_pe_metadata_target_anchor(_,Anchor,_).
 
 // Preserve the trusted subset separately so the GTIRB builder can materialize
 // expressions that live inside a larger descriptor DataBlock.
@@ -627,12 +632,12 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Target,TargetSymbol,"Beg").
 
-.decl analyzer_unwind_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
-.output analyzer_unwind_image_base_offset_symbolic_expr
+.decl analyzer_pe_metadata_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output analyzer_pe_metadata_image_base_offset_symbolic_expr
 
-analyzer_unwind_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,Offset):-
-    trusted_analyzer_unwind_image_base_offset(EA,Target,Size),
-    analyzer_unwind_target_anchor(Target,Anchor,Offset),
+analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,Offset):-
+    trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size),
+    analyzer_pe_metadata_target_anchor(Target,Anchor,Offset),
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Anchor,TargetSymbol,"Beg").
 

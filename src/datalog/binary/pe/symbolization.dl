@@ -671,12 +671,34 @@ trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size):-
     TargetBeg <= Target,
     Target < TargetEnd.
 
+// A validated image-relative field in a PE unwind record has an exact target,
+// not merely an address relative to a convenient containing block.  Give it
+// the stable PE RVA symbol used by PDATA so relayout never changes the field's
+// meaning when a FUN_/.L_ alias or the containing block changes.
+pe_runtime_required_pd_target(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_).
+
 labeled_ea(Target):-
     trusted_analyzer_image_base_offset(_,Target,_).
 
 data_object_boundary(Beg),
 data_object_boundary(End):-
     analyzer_pe_metadata_record_owned_end(Beg,End).
+
+// Exact metadata targets are genuine address boundaries.  Preserve an
+// existing code start when possible, split only an interior code target, and
+// delimit non-executable metadata directly at the resolved RVA.
+block_needs_splitting_at(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_),
+    code_in_block(Target,Block),
+    Target != Block.
+
+data_object_boundary(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_),
+    loaded_section(Beg,End,Section),
+    Beg <= Target,
+    Target < End,
+    !section_property(Section,"Executable").
 
 // Anchor unwind RVAs at an existing containing block start instead of cutting
 // every target into a new block.  The expression addend preserves the exact
@@ -820,11 +842,10 @@ pe_optional_metadata_target_symbol(Target,Name):-
 data_object_boundary(Target):-
     pe_optional_metadata_fallback_target(Target).
 
-analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,Offset):-
+analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
     trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size),
-    analyzer_pe_metadata_target_anchor(Target,Anchor,Offset),
     pe_image_base_symbol(ImageBaseSymbol),
-    best_symexpr_symbol(Anchor,TargetSymbol,"Beg").
+    pe_runtime_pd_target_symbol(Target,TargetSymbol).
 
 analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,4,ImageBaseSymbol,TargetSymbol,1,0):-
     pe_unwind_exception_data(EA,Target),

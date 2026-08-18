@@ -666,8 +666,56 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
 .decl pe_optional_metadata_fallback_target(Target:address)
 .decl pe_optional_metadata_target_symbol(Target:address,Name:symbol)
 
+.decl pe_dir64_defined_data_pointer(EA:address,Target:address)
+.decl pe_dir64_defined_data_target(Target:address)
+.decl pe_dir64_defined_data_fallback_target(Target:address)
+.decl pe_dir64_defined_data_target_symbol(Target:address,Name:symbol)
+
+pe_dir64_defined_data_pointer(EA,Target):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    analyzer_defined_data_pointer_slot_section(EA,Target,8,Section),
+    data_section(Section),
+    section_property(Section,"Writable"),
+    relocation(EA,"DIR64",_,_,_,_,_),
+    data_uword(EA,8,RawTarget),
+    Target = as(RawTarget,address),
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    TargetSection != "Headers",
+    TargetBeg <= Target,
+    Target < TargetEnd.
+
+pe_dir64_defined_data_target(Target):-
+    pe_dir64_defined_data_pointer(_,Target).
+
+pe_dir64_defined_data_target_symbol(Target,Name):-
+    pe_dir64_defined_data_target(Target),
+    best_symexpr_symbol(Target,Name,"Beg").
+
+pe_dir64_defined_data_fallback_target(Target):-
+    pe_dir64_defined_data_target(Target),
+    !best_symexpr_symbol(Target,_,"Beg").
+
+inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+pe_dir64_defined_data_target_symbol(Target,Name):-
+    pe_dir64_defined_data_fallback_target(Target),
+    base_address(ImageBase),
+    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
+    Name = cat("PD_",@to_string_hex32_upper(Rva)).
+
+data_object_boundary(Target):-
+    pe_dir64_defined_data_fallback_target(Target).
+
+.decl analyzer_dir64_defined_data_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output analyzer_dir64_defined_data_symbolic_expr
+
+analyzer_dir64_defined_data_symbolic_expr(EA,8,TargetSymbol,0):-
+    pe_dir64_defined_data_pointer(EA,Target),
+    pe_dir64_defined_data_target_symbol(Target,TargetSymbol).
+
 pe_optional_metadata_offset(EA,Target,Size):-
     binary_format("PE"),
+    !binary_isa("X86"),
     analyzer_image_base_offset(EA,Target,Size),
     analyzer_data_block(Beg,RecordSize,Kind,".rdata"),
     (
@@ -719,6 +767,7 @@ analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,4,ImageBaseSymbol,Target
 // after the primary UNWIND anchor relation and never overwrites an expression.
 analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
     binary_format("PE"),
+    !binary_isa("X86"),
     analyzer_image_base_offset(EA,Target,Size),
     analyzer_data_block(Beg,RecordSize,Kind,".rdata"),
     (

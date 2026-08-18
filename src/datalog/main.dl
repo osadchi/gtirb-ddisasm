@@ -291,6 +291,11 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_pointer_slot_section(EA:address,Value:address,Size:unsigned,Section:symbol)
 .input analyzer_pointer_slot_section
 
+// Defined-data values are not generic pointer evidence.  Keep them isolated
+// so PE rules can require an exact loader relocation before promotion.
+.decl analyzer_defined_data_pointer_slot_section(EA:address,Value:address,Size:unsigned,Section:symbol)
+.input analyzer_defined_data_pointer_slot_section
+
 .decl analyzer_image_base_offset(EA:address,Value:address,Size:unsigned)
 .input analyzer_image_base_offset
 

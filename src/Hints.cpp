@@ -2290,6 +2290,7 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
 
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
+    uint64_t DefinedDataCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -2301,6 +2302,7 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
         std::string SlotText;
         std::string TargetText;
         std::string WidthText;
+        std::string Source;
         std::string RefType;
         std::string FunctionEntry;
         std::string BytesText;
@@ -2312,6 +2314,7 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
         if(!getField(Header, Row, "slot_va", SlotText)
            || !getField(Header, Row, "target_va", TargetText)
            || !getField(Header, Row, "width", WidthText)
+           || !getField(Header, Row, "source", Source)
            || !getField(Header, Row, "ref_type", RefType)
            || !getField(Header, Row, "function_entry", FunctionEntry)
            || !getField(Header, Row, "section", Section)
@@ -2327,20 +2330,33 @@ void HintsLoader::readAnalyzerPtrSlots(const std::string &FileName)
         // Ghidra also reports DATA xrefs from instructions outside recognized
         // functions; their instruction bytes do not encode Target at Slot and
         // must not become address_in_data facts.
-        if(RefType != "DATA" || !FunctionEntry.empty() || EncodedTarget != Target)
+        if(!FunctionEntry.empty() || EncodedTarget != Target)
         {
             continue;
         }
 
-        addTuple(AnalyzerNamespace, "analyzer_pointer_slot", LineNumber,
-                 std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
-                     + std::to_string(Width));
-        addTuple(AnalyzerNamespace, "analyzer_pointer_slot_section", LineNumber,
-                 std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
-                     + std::to_string(Width) + "\t" + Section);
-        ++Count;
+        if(RefType == "DATA")
+        {
+            addTuple(AnalyzerNamespace, "analyzer_pointer_slot", LineNumber,
+                     std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
+                         + std::to_string(Width));
+            addTuple(AnalyzerNamespace, "analyzer_pointer_slot_section", LineNumber,
+                     std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
+                         + std::to_string(Width) + "\t" + Section);
+            ++Count;
+        }
+        else if(Source == "defined_data")
+        {
+            addTuple(AnalyzerNamespace,
+                     "analyzer_defined_data_pointer_slot_section", LineNumber,
+                     std::to_string(Slot) + "\t" + std::to_string(Target) + "\t"
+                         + std::to_string(Width) + "\t" + Section);
+            ++DefinedDataCount;
+        }
     }
     std::cerr << "Loaded analyzer pointer slots: " << Count << "\n";
+    std::cerr << "Loaded analyzer defined-data pointer candidates: "
+              << DefinedDataCount << "\n";
 }
 
 void HintsLoader::readAnalyzerXrefs(const std::string &FileName)

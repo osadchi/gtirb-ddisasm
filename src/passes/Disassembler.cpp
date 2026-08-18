@@ -5127,6 +5127,10 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             "pe_runtime_function_symbolic_expr", Program);
     auto AnalyzerDelayImportAbsolute = convertSortedRelation<VectorByEA<SymbolicExpr>>(
         "analyzer_delay_import_absolute_symbolic_expr", Program);
+    auto AnalyzerDir64DefinedData = convertSortedRelation<VectorByEA<SymbolicExpr>>(
+        "analyzer_dir64_defined_data_symbolic_expr", Program);
+    AnalyzerDelayImportAbsolute.insert(AnalyzerDir64DefinedData.begin(),
+                                       AnalyzerDir64DefinedData.end());
     auto PeIa32TlsExpressions = convertSortedRelation<VectorByEA<SymbolicExpr>>(
         "pe_ia32_tls_symbolic_expr", Program);
 
@@ -6207,6 +6211,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                     {"analyzer_image_base_offset_symbolic_expr",
                      "analyzer_pe_metadata_image_base_offset_symbolic_expr",
                      "analyzer_optional_pe_image_base_offset_symbolic_expr",
+                     "analyzer_dir64_defined_data_symbolic_expr",
                     "pe_runtime_function_symbolic_expr",
                     "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
                     "string", "symbol_special_encoding", "data_object_boundary",

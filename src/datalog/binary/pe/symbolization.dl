@@ -661,6 +661,47 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
 .decl analyzer_optional_pe_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
 .output analyzer_optional_pe_image_base_offset_symbolic_expr
 
+.decl pe_optional_metadata_offset(EA:address,Target:address,Size:unsigned)
+.decl pe_optional_metadata_target(Target:address)
+.decl pe_optional_metadata_fallback_target(Target:address)
+.decl pe_optional_metadata_target_symbol(Target:address,Name:symbol)
+
+pe_optional_metadata_offset(EA,Target,Size):-
+    binary_format("PE"),
+    analyzer_image_base_offset(EA,Target,Size),
+    analyzer_data_block(Beg,RecordSize,Kind,".rdata"),
+    (
+        Kind = "pe-delay-import-descriptor";
+        Kind = "pe-image-base-offset64"
+    ),
+    Beg <= EA,
+    EA + Size <= Beg + RecordSize,
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    TargetSection != "Headers",
+    TargetBeg <= Target,
+    Target < TargetEnd.
+
+pe_optional_metadata_target(Target):-
+    pe_optional_metadata_offset(_,Target,_).
+
+pe_optional_metadata_target_symbol(Target,Name):-
+    pe_optional_metadata_target(Target),
+    best_symexpr_symbol(Target,Name,"Beg").
+
+pe_optional_metadata_fallback_target(Target):-
+    pe_optional_metadata_target(Target),
+    !best_symexpr_symbol(Target,_,"Beg").
+
+inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+pe_optional_metadata_target_symbol(Target,Name):-
+    pe_optional_metadata_fallback_target(Target),
+    base_address(ImageBase),
+    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
+    Name = cat("PD_",@to_string_hex32_upper(Rva)).
+
+data_object_boundary(Target):-
+    pe_optional_metadata_fallback_target(Target).
+
 analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,Offset):-
     trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size),
     analyzer_pe_metadata_target_anchor(Target,Anchor,Offset),
@@ -693,6 +734,11 @@ analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,Tar
     Target < TargetEnd,
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_optional_metadata_offset(EA,Target,Size),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_optional_metadata_target_symbol(Target,TargetSymbol).
 
 // The PE delay-load IAT and unload IAT contain paired absolute entries.  Ghidra
 // types the first array as pointer32 and its shadow as ImageBaseOffset32, whose

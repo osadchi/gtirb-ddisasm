@@ -5117,6 +5117,11 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             "analyzer_pe_metadata_image_base_offset_symbolic_expr", Program);
     AnalyzerImageBaseOffsets.insert(AnalyzerPeMetadataImageBaseOffsets.begin(),
                                     AnalyzerPeMetadataImageBaseOffsets.end());
+    auto AnalyzerOptionalPeImageBaseOffsets =
+        convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
+            "analyzer_optional_pe_image_base_offset_symbolic_expr", Program);
+    AnalyzerImageBaseOffsets.insert(AnalyzerOptionalPeImageBaseOffsets.begin(),
+                                    AnalyzerOptionalPeImageBaseOffsets.end());
     auto PeRuntimeFunctionExpressions =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "pe_runtime_function_symbolic_expr", Program);
@@ -6199,8 +6204,9 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     purgeRelations(Program, {"block_information"});
     buildDataBlocks(Context, Module, Program);
     purgeRelations(Program,
-                   {"analyzer_image_base_offset_symbolic_expr",
-                    "analyzer_pe_metadata_image_base_offset_symbolic_expr",
+                    {"analyzer_image_base_offset_symbolic_expr",
+                     "analyzer_pe_metadata_image_base_offset_symbolic_expr",
+                     "analyzer_optional_pe_image_base_offset_symbolic_expr",
                     "pe_runtime_function_symbolic_expr",
                     "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
                     "string", "symbol_special_encoding", "data_object_boundary",

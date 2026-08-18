@@ -2135,7 +2135,8 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
         {
             continue;
         }
-        if(Type == "ImageBaseOffset32" && Size == 4
+        if(((Type == "ImageBaseOffset32" && Size == 4)
+            || (Type == "ImageBaseOffset64" && Size == 8))
            && getField(Header, Row, "value", ValueText) && parseHexUnsigned(ValueText, Value))
         {
             addTuple(AnalyzerNamespace, "analyzer_image_base_offset", LineNumber,
@@ -2179,6 +2180,29 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
                 addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
                          std::to_string(Va) + "\t" + std::to_string(Size)
                              + "\tpe-unwind-info\t" + Section);
+                ++Count;
+            }
+            if(Section == ".rdata"
+               && (Type == "RTTIBaseClassDescriptor"
+                   || Type == "RTTICompleteObjectLocator"))
+            {
+                addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Size)
+                             + "\tpe-rtti-record\t" + Section);
+                ++Count;
+            }
+            if(Section == ".rdata" && Type == "ImgDelayDescr")
+            {
+                addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Size)
+                             + "\tpe-delay-import-descriptor\t" + Section);
+                ++Count;
+            }
+            if(Section == ".rdata" && Type == "ImageBaseOffset64" && Size == 8)
+            {
+                addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                         std::to_string(Va) + "\t" + std::to_string(Size)
+                             + "\tpe-image-base-offset64\t" + Section);
                 ++Count;
             }
             // Different analyzer versions use either the concrete

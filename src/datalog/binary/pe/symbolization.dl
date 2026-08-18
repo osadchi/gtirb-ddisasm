@@ -658,6 +658,9 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
 .decl analyzer_pe_metadata_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
 .output analyzer_pe_metadata_image_base_offset_symbolic_expr
 
+.decl analyzer_optional_pe_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output analyzer_optional_pe_image_base_offset_symbolic_expr
+
 analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,Offset):-
     trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size),
     analyzer_pe_metadata_target_anchor(Target,Anchor,Offset),
@@ -668,6 +671,28 @@ analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,4,ImageBaseSymbol,Target
     pe_unwind_exception_data(EA,Target),
     pe_image_base_symbol(ImageBaseSymbol),
     pe_runtime_target_symbol(Target,TargetSymbol).
+
+// Optional typed PE metadata fields fill only final expression holes.  They do
+// not mint labels or split target blocks: a pre-existing best symbol is an
+// additional independent requirement.  The C++ builder merges this relation
+// after the primary UNWIND anchor relation and never overwrites an expression.
+analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+    binary_format("PE"),
+    analyzer_image_base_offset(EA,Target,Size),
+    analyzer_data_block(Beg,RecordSize,Kind,".rdata"),
+    (
+        Kind = "pe-unwind-info";
+        Kind = "pe-rtti-record";
+        Kind = "pe-delay-import-descriptor";
+        Kind = "pe-image-base-offset64"
+    ),
+    Beg <= EA,
+    EA + Size <= Beg + RecordSize,
+    loaded_section(TargetBeg,TargetEnd,_),
+    TargetBeg <= Target,
+    Target < TargetEnd,
+    pe_image_base_symbol(ImageBaseSymbol),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
 
 // The PE delay-load IAT and unload IAT contain paired absolute entries.  Ghidra
 // types the first array as pointer32 and its shadow as ImageBaseOffset32, whose

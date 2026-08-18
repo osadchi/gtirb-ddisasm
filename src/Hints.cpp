@@ -2227,6 +2227,20 @@ void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
                          + "\tstructured-field\t" + Section);
             ++Count;
         }
+        else if(HaveParent && ParentType == "PEx64_UnwindInfo"
+                && ParentSection == ".rdata" && Section == ParentSection
+                && IsComponent == "True" && Depth == 1 && Size == 1
+                && Type == "ulong[0]" && ComponentPath == "ExceptionData")
+        {
+            // Ghidra represents the zero-length language-specific tail by a
+            // one-byte marker immediately after ExceptionHandler.  The PE
+            // bytes, not this synthetic size, determine whether the following
+            // DWORD is an image RVA; publish only the exact start here.
+            addTuple(AnalyzerNamespace, "analyzer_data_block", LineNumber,
+                     std::to_string(Va) + "\t1\tpe-unwind-exception-data\t"
+                         + Section);
+            ++Count;
+        }
     }
     std::cerr << "Loaded analyzer structured field blocks: " << Count << "\n";
     std::cerr << "Loaded analyzer terminated string ranges: " << StringCount << "\n";

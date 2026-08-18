@@ -376,6 +376,29 @@ pe_image_base_symbol("__ImageBase"):-
 // rebuild valid unwind metadata after code layout changes.
 .decl pe_runtime_target(Target:address)
 
+.decl pe_unwind_exception_data(EA:address,Target:address)
+
+// For PE32+ UNWIND_INFO with a language-specific handler, Ghidra exposes the
+// zero-length ExceptionData tail by its exact start.  Its first DWORD is an
+// image-relative metadata pointer only when the original RVA resolves into a
+// real loaded section.  Scope-table counts and flags stay numeric because
+// their small values resolve into Headers (or outside every section).
+pe_unwind_exception_data(EA,Target):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    analyzer_data_block(EA,1,"pe-unwind-exception-data",".rdata"),
+    base_address(ImageBase),
+    data_uword(EA,4,Rva),
+    Target = as(as(ImageBase,unsigned) + Rva,address),
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    TargetSection != "Headers",
+    !section_property(TargetSection,"Executable"),
+    TargetBeg <= Target,
+    Target < TargetEnd.
+
+pe_runtime_target(Target):-
+    pe_unwind_exception_data(_,Target).
+
 pe_runtime_target(Begin),
 pe_runtime_target(End),
 pe_runtime_target(Unwind):-
@@ -640,6 +663,11 @@ analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,Tar
     analyzer_pe_metadata_target_anchor(Target,Anchor,Offset),
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Anchor,TargetSymbol,"Beg").
+
+analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_unwind_exception_data(EA,Target),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_runtime_target_symbol(Target,TargetSymbol).
 
 // The PE delay-load IAT and unload IAT contain paired absolute entries.  Ghidra
 // types the first array as pointer32 and its shadow as ImageBaseOffset32, whose

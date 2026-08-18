@@ -4279,6 +4279,194 @@ void recoverValidatedIdaCollapsedFunctions(gtirb::Context &Context, gtirb::Modul
                   << " structurally validated IDA-collapsed functions\n";
 }
 
+// Restore analyzer-confirmed PE32+ PC-relative operands without changing the
+// final code/data partition.  The Hints loader publishes a candidate only
+// when one unique DWORD in the exact instruction bytes equals
+// target-next_instruction.  Recheck that arithmetic against the original PE,
+// require the complete instruction span to survive in one final code or data
+// block, and reuse an existing target/containing-block symbol as anchor.
+void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
+                                          souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::X64)
+        return;
+
+    souffle::Relation *Relation = Program.getRelation("analyzer_pcrel_operand_final");
+    if(!Relation)
+        return;
+
+    struct Anchor
+    {
+        uint64_t NamedAddress;
+        gtirb::Symbol *Symbol;
+    };
+    std::map<gtirb::UUID, std::vector<Anchor>> AnchorsByReferent;
+    std::map<uint64_t, std::vector<gtirb::Symbol *>> ExactSymbols;
+    std::map<uint64_t, gtirb::Symbol *> LocalTargets;
+    std::map<uint64_t, gtirb::Symbol *> FunctionTargets;
+    const std::regex LocalPattern(R"(^\.L_([0-9a-fA-F]+)$)");
+    const std::regex FunctionPattern(R"(^FUN_([0-9a-fA-F]+)$)");
+    for(gtirb::Symbol &Symbol : Module.symbols())
+    {
+        if(Symbol.getAddress())
+            ExactSymbols[static_cast<uint64_t>(*Symbol.getAddress())].push_back(&Symbol);
+
+        std::smatch Match;
+        const std::string Name = Symbol.getName();
+        uint64_t NamedAddress = 0;
+        bool IsLocal = false;
+        bool IsFunction = false;
+        if(std::regex_match(Name, Match, LocalPattern))
+        {
+            NamedAddress = std::stoull(Match[1].str(), nullptr, 16);
+            IsLocal = true;
+        }
+        else if(std::regex_match(Name, Match, FunctionPattern))
+        {
+            NamedAddress = std::stoull(Match[1].str(), nullptr, 16);
+            IsFunction = true;
+        }
+        else
+            continue;
+
+        if(IsLocal)
+            LocalTargets.emplace(NamedAddress, &Symbol);
+        if(IsFunction)
+            FunctionTargets.emplace(NamedAddress, &Symbol);
+        if(const auto *Block = Symbol.getReferent<gtirb::CodeBlock>())
+            AnchorsByReferent[Block->getUUID()].push_back({NamedAddress, &Symbol});
+        else if(const auto *Block = Symbol.getReferent<gtirb::DataBlock>())
+            AnchorsByReferent[Block->getUUID()].push_back({NamedAddress, &Symbol});
+    }
+    for(auto &[Referent, Anchors] : AnchorsByReferent)
+    {
+        std::sort(Anchors.begin(), Anchors.end(),
+                  [](const Anchor &Left, const Anchor &Right) {
+                      if(Left.NamedAddress != Right.NamedAddress)
+                          return Left.NamedAddress < Right.NamedAddress;
+                      return Left.Symbol->getName() < Right.Symbol->getName();
+                  });
+    }
+    for(auto &[Address, Symbols] : ExactSymbols)
+    {
+        std::sort(Symbols.begin(), Symbols.end(), [](const auto *Left, const auto *Right) {
+            return Left->getName() < Right->getName();
+        });
+    }
+
+    std::set<uint64_t> Existing;
+    for(const gtirb::ByteInterval &ByteInterval : Module.byte_intervals())
+    {
+        if(!ByteInterval.getAddress())
+            continue;
+        for(auto Expression : ByteInterval.symbolic_expressions())
+            Existing.insert(static_cast<uint64_t>(*ByteInterval.getAddress())
+                            + Expression.getOffset());
+    }
+
+    auto CompleteSpan = [&](gtirb::Addr Instruction, uint64_t Size) {
+        auto Contains = [&](const auto &Blocks) {
+            for(const auto &Block : Blocks)
+            {
+                if(Block.getAddress() && *Block.getAddress() <= Instruction
+                   && Instruction + Size <= *Block.getAddress() + Block.getSize())
+                    return true;
+            }
+            return false;
+        };
+        return Contains(Module.findCodeBlocksOn(Instruction))
+            || Contains(Module.findDataBlocksOn(Instruction));
+    };
+
+    auto ResolveTarget = [&](uint64_t Target, const std::string &Kind)
+        -> std::optional<Anchor> {
+        if(Kind == "call")
+        {
+            if(auto It = FunctionTargets.find(Target); It != FunctionTargets.end())
+                return Anchor{Target, It->second};
+        }
+        else
+        {
+            if(auto It = LocalTargets.find(Target); It != LocalTargets.end())
+                return Anchor{Target, It->second};
+        }
+        if(auto It = ExactSymbols.find(Target); It != ExactSymbols.end()
+           && !It->second.empty())
+            return Anchor{Target, It->second.front()};
+
+        std::optional<Anchor> Best;
+        auto InspectBlocks = [&](const auto &Blocks) {
+            for(const auto &Block : Blocks)
+            {
+                auto It = AnchorsByReferent.find(Block.getUUID());
+                if(It == AnchorsByReferent.end())
+                    continue;
+                for(const Anchor &Candidate : It->second)
+                {
+                    if(Candidate.NamedAddress <= Target
+                       && (!Best || Candidate.NamedAddress > Best->NamedAddress))
+                        Best = Candidate;
+                }
+            }
+        };
+        InspectBlocks(Module.findCodeBlocksOn(gtirb::Addr(Target)));
+        InspectBlocks(Module.findDataBlocksOn(gtirb::Addr(Target)));
+        return Best;
+    };
+
+    ModuleByteReader Reader(Module);
+    size_t Recovered = 0;
+    for(auto &Tuple : *Relation)
+    {
+        gtirb::Addr OperandAddress, TargetAddress, InstructionAddress;
+        uint64_t InstructionSize;
+        std::string Kind;
+        Tuple >> OperandAddress >> TargetAddress >> InstructionAddress
+              >> InstructionSize >> Kind;
+        const uint64_t Operand = static_cast<uint64_t>(OperandAddress);
+        const uint64_t Target = static_cast<uint64_t>(TargetAddress);
+        const uint64_t Instruction = static_cast<uint64_t>(InstructionAddress);
+        if(Existing.count(Operand) != 0 || InstructionSize < 4
+           || Operand < Instruction || Operand + 4 > Instruction + InstructionSize
+           || !CompleteSpan(InstructionAddress, InstructionSize))
+            continue;
+
+        const int64_t Displacement = static_cast<int64_t>(Target)
+                                   - static_cast<int64_t>(Instruction + InstructionSize);
+        if(Displacement < INT32_MIN || Displacement > INT32_MAX)
+            continue;
+        const auto Encoded = Reader.read(Operand, 4);
+        if(!Encoded
+           || static_cast<uint32_t>(*Encoded)
+                  != static_cast<uint32_t>(static_cast<int32_t>(Displacement)))
+            continue;
+
+        auto TargetAnchor = ResolveTarget(Target, Kind);
+        if(!TargetAnchor)
+            continue;
+        auto Intervals = Module.findByteIntervalsOn(OperandAddress);
+        if(Intervals.empty())
+            continue;
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress()
+           || OperandAddress + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
+            continue;
+        const uint64_t Offset = Operand - static_cast<uint64_t>(*ByteInterval.getAddress());
+        ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
+            Offset, static_cast<int64_t>(Target - TargetAnchor->NamedAddress),
+            TargetAnchor->Symbol,
+            gtirb::SymAttributeSet{gtirb::SymAttribute::PCREL});
+        if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+            (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
+        Existing.insert(Operand);
+        ++Recovered;
+    }
+    if(Recovered != 0)
+        std::cerr << "INFO: Recovered " << Recovered
+                  << " analyzer-confirmed PE32+ PC-relative operands\n";
+}
+
 // Direct PE32 E8/E9 operands are relative displacements, so they do not carry
 // base relocations.  If the analyzer decoded the same complete five-byte span
 // to the same target, restore an expression omitted by recursive
@@ -6046,6 +6234,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
+    recoverAnalyzerX64PcRelativeOperands(Module, Program);
     recoverAnalyzerTrailingBssOperands(Module, Program);
     repairMismatchedPeHighlowExpressions(Module);
     removeUnrelocatedWritableDataExpressions(Module);

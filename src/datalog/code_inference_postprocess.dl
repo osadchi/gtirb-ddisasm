@@ -107,6 +107,9 @@
 .decl analyzer_rel32_operand_final(EA:address,Target:address,Kind:symbol)
 .output analyzer_rel32_operand_final
 
+.decl analyzer_pcrel_operand_final(EA:address,Target:address,Instruction:address,InstructionSize:unsigned,Kind:symbol)
+.output analyzer_pcrel_operand_final
+
 .decl analyzer_function_entry_final(EA:address)
 .output analyzer_function_entry_final
 
@@ -133,6 +136,9 @@ analyzer_absolute_operand_final(EA,Target):-
 
 analyzer_rel32_operand_final(EA,Target,Kind):-
     analyzer_rel32_operand(EA,Target,Kind).
+
+analyzer_pcrel_operand_final(EA,Target,Instruction,InstructionSize,Kind):-
+    analyzer_pcrel_operand(EA,Target,Instruction,InstructionSize,Kind).
 
 analyzer_function_entry_final(EA):-
     analyzer_function_entry(EA).

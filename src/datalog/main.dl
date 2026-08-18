@@ -318,6 +318,13 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_rel32_operand(EA:address,Target:address,Kind:symbol)
 .input analyzer_rel32_operand
 
+// Analyzer xrefs whose instruction bytes contain one unique signed disp32
+// equal to Target-next_instruction.  Kept separate from ordinary code facts
+// so a late pass can restore only a missing PC-relative expression without
+// changing the selected code/data partition.
+.decl analyzer_pcrel_operand(EA:address,Target:address,Instruction:address,InstructionSize:unsigned,Kind:symbol)
+.input analyzer_pcrel_operand
+
 .decl analyzer_immediate_address(EA:address)
 .input analyzer_immediate_address
 

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -2329,6 +2330,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t ComputedJumpCount = 0;
     uint64_t AbsoluteOperandCount = 0;
     uint64_t Rel32OperandCount = 0;
+    uint64_t PcRelativeOperandCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -2374,6 +2376,57 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
             addTuple(AnalyzerNamespace, "analyzer_immediate_address", LineNumber,
                      std::to_string(Target));
             ++ImmediateAddressCount;
+        }
+
+        // On x86-64 both direct branches and RIP-relative memory operands
+        // store a signed disp32 relative to the next instruction.  The xref,
+        // exact instruction extent, and one unique matching DWORD together
+        // identify the operand bytes without depending on textual syntax or
+        // an architecture-specific hardcoded opcode list.  A late PE64 pass
+        // rechecks these bytes against the input image before using the fact.
+        if(FromKind == "code"
+           && getField(Header, Row, "instr_size", InstructionSizeText)
+           && getField(Header, Row, "instr_bytes", InstructionBytes)
+           && parseUnsigned(InstructionSizeText, InstructionSize)
+           && InstructionSize >= 4 && InstructionSize <= 15
+           && InstructionBytes.size() == InstructionSize * 2
+           && From + InstructionSize <= static_cast<uint64_t>(INT64_MAX)
+           && Target <= static_cast<uint64_t>(INT64_MAX))
+        {
+            const int64_t Displacement = static_cast<int64_t>(Target)
+                                       - static_cast<int64_t>(From + InstructionSize);
+            if(Displacement >= INT32_MIN && Displacement <= INT32_MAX)
+            {
+                const uint32_t Encoded = static_cast<uint32_t>(
+                    static_cast<int32_t>(Displacement));
+                size_t MatchOffset = 0;
+                size_t MatchCount = 0;
+                for(size_t Offset = 0; Offset + 4 <= InstructionSize; ++Offset)
+                {
+                    uint64_t Value = 0;
+                    if(parseLittleEndianHexValue(InstructionBytes.substr(Offset * 2, 8),
+                                                 4, Value)
+                       && static_cast<uint32_t>(Value) == Encoded)
+                    {
+                        MatchOffset = Offset;
+                        ++MatchCount;
+                    }
+                }
+                if(MatchCount == 1)
+                {
+                    std::string Kind = "data";
+                    if(RefType.find("CALL") != std::string::npos)
+                        Kind = "call";
+                    else if(RefType.find("JUMP") != std::string::npos)
+                        Kind = "jump";
+                    addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
+                             std::to_string(From + MatchOffset) + "\t"
+                                 + std::to_string(Target) + "\t"
+                                 + std::to_string(From) + "\t"
+                                 + std::to_string(InstructionSize) + "\t" + Kind);
+                    ++PcRelativeOperandCount;
+                }
+            }
         }
 
         if(FromKind == "code" && ToSection == ".text" && RefType == "DATA")
@@ -2468,6 +2521,8 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";
     std::cerr << "Loaded analyzer absolute operands: " << AbsoluteOperandCount << "\n";
     std::cerr << "Loaded analyzer rel32 operands: " << Rel32OperandCount << "\n";
+    std::cerr << "Loaded analyzer PC-relative operands: "
+              << PcRelativeOperandCount << "\n";
 }
 
 void HintsLoader::readAnalyzerImports(const std::string &FileName)

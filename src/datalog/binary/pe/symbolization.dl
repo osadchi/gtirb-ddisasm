@@ -508,6 +508,80 @@ pe_runtime_function_symbolic_expr(Entry+8,4,ImageBaseSymbol,TargetSymbol,1,0):-
     pe_image_base_symbol(ImageBaseSymbol),
     pe_runtime_pd_target_symbol(Unwind,TargetSymbol).
 
+// Recover layout-free ThrowInfo roots from the Microsoft x64 calling
+// convention.  block_last_def is an exact intra-block reaching definition and
+// register mapping folds EDX writes (including xor edx,edx) into RDX.  Require
+// an actual 64-bit RDX destination rather than accepting a mapped EDX LEA.
+.decl pe_throw_rdx_image_lea(EA:address,Target:address) inline
+
+pe_throw_rdx_image_lea(EA,Target):-
+    arch.pc_relative_addr(EA,"RDX",Target),
+    instruction_get_dest_op(EA,_,DestOp),
+    op_regdirect(DestOp,"RDX").
+
+// Calls are not modeled as clobbering volatile argument registers by the
+// generic def-use component.  Treat an intervening call as a seed barrier.
+// DH is also a barrier: unlike DL/DX/EDX it is deliberately absent from the
+// alias map, but a high-byte write would still corrupt the RDX pointer.
+.decl pe_throw_seed_barrier(RdxDef:address,Call:address)
+
+pe_throw_seed_barrier(RdxDef,Call):-
+    code_in_block(RdxDef,Block),
+    code_in_block(Call,Block),
+    arch.call(Between,_),
+    code_in_block(Between,Block),
+    RdxDef < Between,
+    Between < Call.
+
+pe_throw_seed_barrier(RdxDef,Call):-
+    code_in_block(RdxDef,Block),
+    code_in_block(Call,Block),
+    register_write(Between,"DH"),
+    code_in_block(Between,Block),
+    RdxDef < Between,
+    Between < Call.
+
+// These predicates mirror only the call-evidence preconditions checked before
+// graph parsing by the C++ decoder.  Do not inspect ThrowInfo contents here:
+// malformed mapped roots must reach the parser and remain negative evidence
+// against accepting their callee family.
+.decl pe_throw_executable_address(EA:address) inline
+
+pe_throw_executable_address(EA):-
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Executable"),
+    Begin <= EA,
+    EA < End,
+    @functor_data_valid(EA,1) = 1.
+
+.decl pe_throw_root_address(EA:address) inline
+
+pe_throw_root_address(EA):-
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Initialized"),
+    !section_property(Section,"Executable"),
+    Begin <= EA,
+    EA < End,
+    EA % 4 = 0,
+    @functor_data_valid(EA,1) = 1.
+
+.decl pe_throw_call_root(Call:address,Callee:address,RdxDef:address,ThrowInfo:address)
+.output pe_throw_call_root
+
+pe_throw_call_root(Call,Callee,RdxDef,ThrowInfo):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    direct_call(Call,Callee),
+    reg_def_use.block_last_def(Call,RdxDef,"RDX"),
+    !reg_def_use.ambiguous_block_last_def(Call,"RDX"),
+    pe_throw_rdx_image_lea(RdxDef,ThrowInfo),
+    RdxDef < Call,
+    pe_throw_executable_address(Call),
+    pe_throw_executable_address(Callee),
+    pe_throw_executable_address(RdxDef),
+    pe_throw_root_address(ThrowInfo),
+    !pe_throw_seed_barrier(RdxDef,Call).
+
 reg_has_base_image(EA,Reg):-
     base_address(ImageBase),
     pc_relative_operand(EA,_,ImageBase),

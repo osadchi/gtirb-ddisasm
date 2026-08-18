@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Disassembler.h"
+#include "PeEhMetadata.h"
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
@@ -5139,6 +5140,21 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         convertSortedRelation<VectorByEA<SymbolSpecialType>>("symbol_special_encoding", Program);
     auto DataBoundary =
         convertSortedRelation<std::set<gtirb::Addr>>("data_object_boundary", Program);
+    const ddisasm::PeEhMetadata EhMetadata = ddisasm::recoverPeEhMetadata(Module);
+    const ddisasm::PeEhIntegrationStats PeEhStats =
+        ddisasm::addPeEhBoundariesAndSourceSymbols(
+            Context, Module, EhMetadata, DataBoundary);
+    if(Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64)
+    {
+        std::cerr << "PE EH4 metadata: " << EhMetadata.Diagnostic;
+        if(EhMetadata.Accepted)
+        {
+            std::cerr << ", boundaries=" << PeEhStats.Boundaries
+                      << ", source symbols=" << PeEhStats.Symbols;
+        }
+        std::cerr << std::endl;
+    }
     auto SymbolicExprAttributes = convertSortedRelation<VectorByEA<SymbolicExprAttribute>>(
         "symbolic_expr_attribute", Program);
 
@@ -5543,6 +5559,115 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
     }
+}
+
+// PE64 unwind metadata lives in data bytes but uses PD_ symbols whose MASM
+// form is a standalone code label.  Preserve that identity with a zero-sized
+// CodeBlock without changing ownership of the real DataBlock.  Code-side
+// PD/FUN/.L ordering is deliberately excluded: it depends on source label
+// order and cannot be inferred from the executable layout alone.
+void materializePeRuntimeTargetAnchors(gtirb::Context &Context,
+                                       gtirb::Module &Module,
+                                       souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() == gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    size_t Added = 0;
+    size_t Reused = 0;
+    size_t MissingInterval = 0;
+    size_t MissingSymbol = 0;
+    for(auto &Tuple : *Program.getRelation("pe_runtime_pd_zero_anchor"))
+    {
+        gtirb::Addr Target;
+        std::string PdName;
+        Tuple >> Target >> PdName;
+
+        // Snapshot the address-indexed range before changing any referent.
+        // setReferent()/setAtEnd() may reindex the symbol even when its
+        // effective address stays unchanged.
+        std::vector<gtirb::Symbol *> Symbols;
+        for(gtirb::Symbol &Symbol : Module.findSymbols(Target))
+        {
+            Symbols.push_back(&Symbol);
+        }
+        std::vector<gtirb::Symbol *> PdSymbols;
+        for(gtirb::Symbol *Symbol : Symbols)
+        {
+            if(Symbol->getName() == PdName)
+            {
+                PdSymbols.push_back(Symbol);
+            }
+        }
+        if(PdSymbols.empty())
+        {
+            ++MissingSymbol;
+            continue;
+        }
+
+        gtirb::ByteInterval *ByteInterval = nullptr;
+        gtirb::CodeBlock *Anchor = nullptr;
+        for(gtirb::Node &Node : Module.findBlocksAt(Target))
+        {
+            if(auto *Code = gtirb::dyn_cast<gtirb::CodeBlock>(&Node))
+            {
+                if(Code->getSize() == 0)
+                {
+                    Anchor = Code;
+                }
+                if(!ByteInterval)
+                {
+                    ByteInterval = Code->getByteInterval();
+                }
+            }
+            else if(auto *Data = gtirb::dyn_cast<gtirb::DataBlock>(&Node))
+            {
+                if(!ByteInterval)
+                {
+                    ByteInterval = Data->getByteInterval();
+                }
+            }
+        }
+
+        if(!ByteInterval)
+        {
+            if(auto Intervals = Module.findByteIntervalsOn(Target); !Intervals.empty())
+            {
+                ByteInterval = &Intervals.front();
+            }
+        }
+        if(!ByteInterval || !ByteInterval->getAddress()
+           || Target < *ByteInterval->getAddress())
+        {
+            ++MissingInterval;
+            continue;
+        }
+
+        if(!Anchor)
+        {
+            const uint64_t Offset =
+                static_cast<uint64_t>(Target - *ByteInterval->getAddress());
+            Anchor = ByteInterval->addBlock<gtirb::CodeBlock>(Context, Offset, 0);
+            ++Added;
+        }
+        else
+        {
+            ++Reused;
+        }
+
+        for(gtirb::Symbol *Symbol : PdSymbols)
+        {
+            Symbol->setReferent(Anchor);
+            Symbol->setAtEnd(false);
+        }
+    }
+
+    std::cerr << "PE runtime data anchors: added " << Added << ", reused " << Reused
+              << ", missing interval " << MissingInterval << ", missing symbol "
+              << MissingSymbol << std::endl;
 }
 
 void buildFunctions(gtirb::Module &Module, souffle::SouffleProgram &Program)
@@ -6268,6 +6393,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     {
         shiftThumbBlocks(Module);
     }
+    materializePeRuntimeTargetAnchors(Context, Module, Program);
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

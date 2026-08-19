@@ -781,14 +781,6 @@ data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"analyzer jump table"):-
     analyzer_jump_table_entry(_,EA,Size).
 
-// A fully validated inline RVA table is one structural object.  Keep its
-// interior DWORD expressions inside a single DataBlock instead of turning
-// every source address into a separate four-byte block.
-data_block_candidate(TableStart,Span),
-known_block(TableStart,"data",Span,"exact IDA inline RVA jump table"):-
-    analyzer_ida_inline_rva_jump_table(_,TableStart,Count,_),
-    Span = Count * 4.
-
 // A pointer value whose bytes exactly encode its analyzer-reported target is
 // data even when it is embedded in an executable section.  This covers
 // compiler-emitted pointer tables that otherwise happen to decode as code.
@@ -1581,16 +1573,6 @@ discarded_block(Block,"code",Size,"analyzer jump table",0):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg,
     analyzer_jump_table_entry(_,Data,DataSize),
-    Beg < Data + DataSize,
-    Data < End.
-
-// Validation is all-or-nothing, so the complete trusted span is stronger than
-// any coincidental instruction decoding inside its DWORD bytes.
-discarded_block(Block,"code",Size,"exact IDA inline RVA jump table",0):-
-    block_candidate_boundaries(Block,"code",Beg,End),
-    Size = End - Beg,
-    analyzer_ida_inline_rva_jump_table(_,Data,Count,_),
-    DataSize = Count * 4,
     Beg < Data + DataSize,
     Data < End.
 

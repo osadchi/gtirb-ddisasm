@@ -638,137 +638,6 @@ bool mergeGraph(Graph &Destination, const Graph &Source)
     return true;
 }
 
-struct IntervalLocation
-{
-    gtirb::ByteInterval *Interval{nullptr};
-    uint64_t Offset{0};
-};
-
-std::optional<IntervalLocation> findInitializedNonCodeInterval(gtirb::Module &Module,
-                                                               uint64_t Address,
-                                                               uint64_t Size,
-                                                               std::string &Error)
-{
-    if(Size == 0 || Address > std::numeric_limits<uint64_t>::max() - Size)
-    {
-        Error = "symbolic-expression source extent overflows";
-        return std::nullopt;
-    }
-    std::optional<IntervalLocation> Result;
-    for(gtirb::Section &Section : Module.sections())
-    {
-        for(gtirb::ByteInterval &Interval : Section.byte_intervals())
-        {
-            if(!Interval.getAddress())
-            {
-                continue;
-            }
-            const uint64_t Begin = static_cast<uint64_t>(*Interval.getAddress());
-            const uint64_t InitializedSize = Interval.getInitializedSize();
-            if(Begin > std::numeric_limits<uint64_t>::max() - InitializedSize
-               || Address < Begin || Address + Size > Begin + InitializedSize)
-            {
-                continue;
-            }
-            if(Section.isFlagSet(gtirb::SectionFlag::Executable))
-            {
-                Error = "symbolic-expression source lies in executable bytes";
-                return std::nullopt;
-            }
-            if(Result)
-            {
-                Error = "symbolic-expression source lies in overlapping intervals";
-                return std::nullopt;
-            }
-            Result = IntervalLocation{&Interval, Address - Begin};
-        }
-    }
-    if(!Result)
-    {
-        Error = "symbolic-expression source is not wholly initialized";
-    }
-    return Result;
-}
-
-gtirb::Symbol *findImageBaseProxy(gtirb::Module &Module)
-{
-    gtirb::Symbol *Result = nullptr;
-    for(gtirb::Symbol &Symbol : Module.findSymbols("__ImageBase"))
-    {
-        if(!Symbol.getReferent<gtirb::ProxyBlock>())
-        {
-            continue;
-        }
-        if(Result)
-        {
-            return nullptr;
-        }
-        Result = &Symbol;
-    }
-    return Result;
-}
-
-std::vector<gtirb::Symbol *> exactSymbols(gtirb::Module &Module, uint64_t Address)
-{
-    std::vector<gtirb::Symbol *> Result;
-    for(gtirb::Symbol &Symbol : Module.findSymbols(gtirb::Addr(Address)))
-    {
-        const auto SymbolAddress = Symbol.getAddress();
-        if(SymbolAddress && static_cast<uint64_t>(*SymbolAddress) == Address)
-        {
-            Result.push_back(&Symbol);
-        }
-    }
-    std::sort(Result.begin(), Result.end(),
-              [Address](const gtirb::Symbol *Left, const gtirb::Symbol *Right) {
-                  const std::string Preferred = peEhSourceLabel(Address);
-                  const bool LeftPreferred = Left->getName() == Preferred;
-                  const bool RightPreferred = Right->getName() == Preferred;
-                  if(LeftPreferred != RightPreferred)
-                  {
-                      return LeftPreferred;
-                  }
-                  return Left->getName() < Right->getName();
-              });
-    return Result;
-}
-
-bool labelNameAvailable(gtirb::Module &Module, uint64_t Address)
-{
-    const std::string Name = peEhSourceLabel(Address);
-    for(gtirb::Symbol &Symbol : Module.findSymbols(Name))
-    {
-        const auto ExistingAddress = Symbol.getAddress();
-        if(!ExistingAddress || static_cast<uint64_t>(*ExistingAddress) != Address)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool isExpectedExpression(const gtirb::SymbolicExpression &Expression, uint64_t Target,
-                          const gtirb::Symbol *ImageBaseSymbol)
-{
-    const auto *Value = std::get_if<gtirb::SymAddrAddr>(&Expression);
-    if(!Value || Value->Scale != 1 || Value->Offset != 0 || !Value->Attributes.empty()
-       || !Value->Sym1 || !Value->Sym2 || Value->Sym2 != ImageBaseSymbol)
-    {
-        return false;
-    }
-    const auto TargetAddress = Value->Sym1->getAddress();
-    return TargetAddress && static_cast<uint64_t>(*TargetAddress) == Target;
-}
-
-struct ExpressionPlan
-{
-    const PeEhRvaField *Field{nullptr};
-    gtirb::ByteInterval *Interval{nullptr};
-    uint64_t Offset{0};
-    gtirb::Offset Key;
-    bool Existing{false};
-};
-
 } // namespace
 
 PeEhMetadata recoverPeEhMetadata(const gtirb::Module &Module)
@@ -1025,234 +894,47 @@ std::string peEhSourceLabel(uint64_t Source)
     return Name.str();
 }
 
-PeEhIntegrationStats addPeEhMetadata(
-    gtirb::Context &Context, gtirb::Module &Module, const PeEhMetadata &Metadata,
-    std::set<gtirb::Addr> &DataBoundaries,
-    std::map<gtirb::Offset, uint64_t> &SymbolicExpressionSizes)
+PeEhIntegrationStats addPeEhBoundariesAndSourceSymbols(
+    gtirb::Context &Context, gtirb::Module &Module,
+    const PeEhMetadata &Metadata, std::set<gtirb::Addr> &DataBoundaries)
 {
     PeEhIntegrationStats Stats;
     if(!Metadata.Accepted)
     {
-        Stats.Diagnostic = "FH4 metadata was not accepted";
         return Stats;
     }
-    if(Module.getFileFormat() != gtirb::FileFormat::PE
-       || Module.getISA() != gtirb::ISA::X64)
-    {
-        Stats.Diagnostic = "FH4 integration requires PE32+ x64";
-        return Stats;
-    }
-
-    gtirb::Symbol *ImageBaseSymbol = findImageBaseProxy(Module);
-    if(!ImageBaseSymbol)
-    {
-        Stats.Diagnostic = "FH4 integration requires one __ImageBase proxy symbol";
-        return Stats;
-    }
-
-    std::set<uint64_t> BoundaryCandidates;
+    std::set<gtirb::Addr> Boundaries;
+    std::set<gtirb::Addr> LabelCandidates;
     for(const PeEhObject &Object : Metadata.Objects)
     {
-        BoundaryCandidates.insert(Object.Address);
+        // Every validated FH4 map is an independently RVA-addressed,
+        // self-delimiting metadata object.  Its boundary is intrinsic to the
+        // PE encoding and does not depend on an analyzer/source label.
+        Boundaries.insert(gtirb::Addr(Object.Address));
     }
-    std::set<uint64_t> Sources;
-    std::set<uint64_t> Targets;
     for(const PeEhRvaField &Field : Metadata.Fields)
     {
         if(Field.Kind != PeEhFieldKind::UnwindFuncInfo)
         {
-            BoundaryCandidates.insert(Field.Source);
-            Sources.insert(Field.Source);
-            Targets.insert(Field.Target);
-
-            if(!Field.CodeTarget)
-            {
-                std::string Error;
-                if(!findInitializedNonCodeInterval(Module, Field.Target, 1, Error))
-                {
-                    Stats.Diagnostic = "FH4 metadata target is not initialized non-code data: "
-                                       + Error;
-                    return Stats;
-                }
-                BoundaryCandidates.insert(Field.Target);
-                continue;
-            }
-
-            size_t ExactPositiveBlocks = 0;
-            for(gtirb::CodeBlock &Block :
-                Module.findCodeBlocksAt(gtirb::Addr(Field.Target)))
-            {
-                if(!Block.getAddress()
-                   || static_cast<uint64_t>(*Block.getAddress()) != Field.Target)
-                {
-                    continue;
-                }
-                if(Block.getSize() != 0)
-                {
-                    ++ExactPositiveBlocks;
-                }
-            }
-            if(ExactPositiveBlocks != 1)
-            {
-                Stats.Diagnostic =
-                    "FH4 code target was not materialized as one exact CodeBlock";
-                return Stats;
-            }
+            Boundaries.insert(gtirb::Addr(Field.Source));
+            LabelCandidates.insert(gtirb::Addr(Field.Source));
         }
     }
-    Stats.BoundaryCandidates = BoundaryCandidates.size();
-
-    std::optional<uint64_t> PreviousSource;
-    for(uint64_t Source : Sources)
+    for(gtirb::Addr Boundary : Boundaries)
     {
-        if(PreviousSource && Source - *PreviousSource < 4)
+        const bool Inserted = DataBoundaries.insert(Boundary).second;
+        if(Inserted)
         {
-            Stats.Diagnostic = "FH4 four-byte RVA fields overlap";
-            return Stats;
+            ++Stats.Boundaries;
         }
-        PreviousSource = Source;
-    }
-
-    const auto *ExistingSizes =
-        Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
-    std::vector<ExpressionPlan> Plans;
-    Plans.reserve(Sources.size());
-    for(const PeEhRvaField &Field : Metadata.Fields)
-    {
-        if(Field.Kind == PeEhFieldKind::UnwindFuncInfo)
+        if(Inserted && LabelCandidates.count(Boundary) != 0
+           && Module.findSymbols(Boundary).empty())
         {
-            continue;
-        }
-        std::string Error;
-        const auto Location =
-            findInitializedNonCodeInterval(Module, Field.Source, 4, Error);
-        if(!Location)
-        {
-            Stats.Diagnostic = Error;
-            return Stats;
-        }
-        const gtirb::Offset Key(Location->Interval->getUUID(), Location->Offset);
-        bool Existing = false;
-        size_t ExpressionCount = 0;
-        for(auto Expression :
-            Location->Interval->findSymbolicExpressionsAtOffset(Location->Offset))
-        {
-            ++ExpressionCount;
-            if(!isExpectedExpression(Expression.getSymbolicExpression(), Field.Target,
-                                     ImageBaseSymbol))
-            {
-                Stats.Diagnostic = "FH4 source has a conflicting symbolic expression";
-                return Stats;
-            }
-            Existing = true;
-        }
-        if(ExpressionCount > 1)
-        {
-            Stats.Diagnostic = "FH4 source has multiple symbolic expressions";
-            return Stats;
-        }
-        if(ExistingSizes)
-        {
-            if(auto Size = ExistingSizes->find(Key);
-               Size != ExistingSizes->end() && Size->second != 4)
-            {
-                Stats.Diagnostic = "existing FH4 symbolic expression is not four bytes";
-                return Stats;
-            }
-        }
-        if(auto Size = SymbolicExpressionSizes.find(Key);
-           Size != SymbolicExpressionSizes.end() && Size->second != 4)
-        {
-            Stats.Diagnostic = "planned FH4 symbolic expression size conflicts";
-            return Stats;
-        }
-        Plans.push_back(
-            ExpressionPlan{&Field, Location->Interval, Location->Offset, Key, Existing});
-    }
-
-    std::set<uint64_t> LabelsToAdd;
-    std::map<uint64_t, gtirb::Symbol *> TargetSymbols;
-    for(uint64_t Source : Sources)
-    {
-        if(exactSymbols(Module, Source).empty())
-        {
-            LabelsToAdd.insert(Source);
+            Module.addSymbol(Context, Boundary,
+                             peEhSourceLabel(static_cast<uint64_t>(Boundary)));
+            ++Stats.Symbols;
         }
     }
-    for(uint64_t Target : Targets)
-    {
-        const auto Symbols = exactSymbols(Module, Target);
-        if(Symbols.empty())
-        {
-            LabelsToAdd.insert(Target);
-        }
-        else
-        {
-            TargetSymbols.emplace(Target, Symbols.front());
-        }
-    }
-    for(uint64_t Address : LabelsToAdd)
-    {
-        if(!labelNameAvailable(Module, Address))
-        {
-            Stats.Diagnostic = "FH4 local-label name is already used elsewhere";
-            return Stats;
-        }
-    }
-
-    // No validation below this point: the complete graph has passed preflight.
-    for(uint64_t Boundary : BoundaryCandidates)
-    {
-        if(DataBoundaries.insert(gtirb::Addr(Boundary)).second)
-        {
-            ++Stats.BoundariesAdded;
-        }
-    }
-    for(uint64_t Source : Sources)
-    {
-        if(exactSymbols(Module, Source).empty())
-        {
-            gtirb::Symbol *Symbol =
-                Module.addSymbol(Context, gtirb::Addr(Source), peEhSourceLabel(Source));
-            ++Stats.SourceSymbols;
-            if(Targets.count(Source) != 0)
-            {
-                TargetSymbols.emplace(Source, Symbol);
-            }
-        }
-    }
-    for(uint64_t Target : Targets)
-    {
-        if(TargetSymbols.find(Target) == TargetSymbols.end())
-        {
-            gtirb::Symbol *Symbol =
-                Module.addSymbol(Context, gtirb::Addr(Target), peEhSourceLabel(Target));
-            TargetSymbols.emplace(Target, Symbol);
-            ++Stats.TargetSymbols;
-        }
-    }
-    for(const ExpressionPlan &Plan : Plans)
-    {
-        SymbolicExpressionSizes[Plan.Key] = 4;
-        if(Plan.Existing)
-        {
-            ++Stats.ExistingSymbolicExpressions;
-            continue;
-        }
-        Plan.Interval->addSymbolicExpression<gtirb::SymAddrAddr>(
-            Plan.Offset, int64_t{1}, int64_t{0}, TargetSymbols.at(Plan.Field->Target),
-            ImageBaseSymbol, gtirb::SymAttributeSet{});
-        ++Stats.SymbolicExpressions;
-    }
-
-    Stats.Applied = true;
-    std::ostringstream Message;
-    Message << "integrated FH4 topology: boundary_candidates="
-            << Stats.BoundaryCandidates << " boundaries_added=" << Stats.BoundariesAdded
-            << " source_symbols=" << Stats.SourceSymbols
-            << " target_symbols=" << Stats.TargetSymbols
-            << " expressions=" << Stats.SymbolicExpressions;
-    Stats.Diagnostic = Message.str();
     return Stats;
 }
 

@@ -27,9 +27,7 @@
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
-#include <array>
 #include <initializer_list>
-#include <limits>
 #include <regex>
 #include <sstream>
 
@@ -878,392 +876,6 @@ class ModuleByteReader
     };
     std::vector<View> Intervals;
 };
-
-namespace
-{
-    constexpr size_t MaxPeThrowLeaSeeds = 1000000;
-    constexpr size_t MaxPeThrowInstructionsPerSeed = 64;
-    constexpr uint64_t MaxPeThrowBytesPerSeed = 256;
-    constexpr size_t MaxPeThrowDecodedInstructions = 4000000;
-
-    bool isPeThrowExecutableAddress(const gtirb::Module &Module,
-                                    const ModuleByteReader &Reader,
-                                    uint64_t Address)
-    {
-        if(!Reader.mapped(Address))
-        {
-            return false;
-        }
-        for(const gtirb::Section &Section :
-            Module.findSectionsOn(gtirb::Addr(Address)))
-        {
-            if(Section.isFlagSet(gtirb::SectionFlag::Loaded)
-               && Section.isFlagSet(gtirb::SectionFlag::Initialized)
-               && Section.isFlagSet(gtirb::SectionFlag::Executable))
-            {
-                for(const gtirb::ByteInterval &Interval :
-                    Section.findByteIntervalsOn(gtirb::Addr(Address)))
-                {
-                    if(Interval.getAddress()
-                       && Address >= static_cast<uint64_t>(*Interval.getAddress())
-                       && Address - static_cast<uint64_t>(*Interval.getAddress())
-                              < Interval.getInitializedSize())
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    bool isRdxFamilyRegister(unsigned int Register)
-    {
-        switch(Register)
-        {
-            case X86_REG_RDX:
-            case X86_REG_EDX:
-            case X86_REG_DX:
-            case X86_REG_DL:
-            case X86_REG_DH:
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    // Failure to enumerate register effects is itself a barrier.  Conditional
-    // writes and partial writes are barriers too: neither proves that the
-    // original 64-bit metadata pointer reaches the call unchanged.
-    bool peThrowInstructionWritesRdx(csh Handle,
-                                     const cs_insn &Instruction)
-    {
-        cs_regs RegistersRead{}, RegistersWritten{};
-        uint8_t ReadCount = 0;
-        uint8_t WriteCount = 0;
-        if(cs_regs_access(Handle, &Instruction, RegistersRead, &ReadCount,
-                          RegistersWritten, &WriteCount)
-           != CS_ERR_OK)
-        {
-            return true;
-        }
-        for(uint8_t Index = 0; Index < WriteCount; ++Index)
-        {
-            if(isRdxFamilyRegister(RegistersWritten[Index]))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool checkedPeThrowLeaTarget(const cs_insn &Instruction,
-                                 uint64_t &Target)
-    {
-        if(Instruction.id != X86_INS_LEA || !Instruction.detail
-           || Instruction.address
-                  > std::numeric_limits<uint64_t>::max() - Instruction.size)
-        {
-            return false;
-        }
-        const cs_x86 &X86 = Instruction.detail->x86;
-        if(X86.op_count != 2 || X86.operands[0].type != X86_OP_REG
-           || X86.operands[0].reg != X86_REG_RDX
-           || X86.operands[0].size != 8
-           || X86.operands[1].type != X86_OP_MEM
-           || X86.operands[1].mem.segment != X86_REG_INVALID
-           || X86.operands[1].mem.base != X86_REG_RIP
-           || X86.operands[1].mem.index != X86_REG_INVALID
-           || X86.operands[1].mem.scale != 1)
-        {
-            return false;
-        }
-
-        const uint64_t Next = Instruction.address + Instruction.size;
-        const int64_t Displacement = X86.operands[1].mem.disp;
-        if(Displacement >= 0)
-        {
-            const uint64_t Positive = static_cast<uint64_t>(Displacement);
-            if(Next > std::numeric_limits<uint64_t>::max() - Positive)
-            {
-                return false;
-            }
-            Target = Next + Positive;
-        }
-        else
-        {
-            const uint64_t Magnitude =
-                static_cast<uint64_t>(-(Displacement + 1)) + 1;
-            if(Next < Magnitude)
-            {
-                return false;
-            }
-            Target = Next - Magnitude;
-        }
-        return true;
-    }
-
-    std::vector<ddisasm::PeThrowCallSite>
-    collectPeThrowCallSites(const gtirb::Module &Module,
-                            souffle::SouffleProgram &Program)
-    {
-        std::vector<ddisasm::PeThrowCallSite> Result;
-        if(Module.getFileFormat() != gtirb::FileFormat::PE
-           || Module.getISA() != gtirb::ISA::X64)
-        {
-            return Result;
-        }
-
-        souffle::Relation *Seeds = Program.getRelation("pe_throw_lea_seed");
-        if(!Seeds)
-        {
-            std::cerr << "PE ThrowInfo seed scan: relation unavailable\n";
-            return Result;
-        }
-        if(Seeds->size() > MaxPeThrowLeaSeeds)
-        {
-            std::cerr << "PE ThrowInfo seed scan: candidate budget exceeded\n";
-            return Result;
-        }
-
-        csh Handle = 0;
-        if(cs_open(CS_ARCH_X86, CS_MODE_64, &Handle) != CS_ERR_OK)
-        {
-            std::cerr << "PE ThrowInfo seed scan: Capstone unavailable\n";
-            return Result;
-        }
-        cs_option(Handle, CS_OPT_DETAIL, CS_OPT_ON);
-
-        const ModuleByteReader Reader(Module);
-        size_t DecodedInstructions = 0;
-        size_t CallSiteObservations = 0;
-        size_t RejectedSeeds = 0;
-        bool BudgetExceeded = false;
-        std::map<uint64_t, ddisasm::PeThrowCallSite> UniqueCallSites;
-        std::set<uint64_t> AmbiguousNearestCallSites;
-        const auto SameEvidence =
-            [](const ddisasm::PeThrowCallSite &Left,
-               const ddisasm::PeThrowCallSite &Right) {
-                return Left.Call == Right.Call && Left.Callee == Right.Callee
-                       && Left.LastRdxDefinition == Right.LastRdxDefinition
-                       && Left.ThrowInfo == Right.ThrowInfo
-                       && Left.RdxDefinitionKind == Right.RdxDefinitionKind
-                       && Left.DirectCall == Right.DirectCall
-                       && Left.InterveningCall == Right.InterveningCall
-                       && Left.InterveningRdxWrite
-                              == Right.InterveningRdxWrite;
-            };
-        for(auto &Tuple : *Seeds)
-        {
-            gtirb::Addr DefinitionAddress, ThrowInfoAddress;
-            Tuple >> DefinitionAddress >> ThrowInfoAddress;
-            const uint64_t Definition =
-                static_cast<uint64_t>(DefinitionAddress);
-            const uint64_t ThrowInfo =
-                static_cast<uint64_t>(ThrowInfoAddress);
-
-            const gtirb::CodeBlock *Block = nullptr;
-            bool AmbiguousBlock = false;
-            for(const gtirb::CodeBlock &Candidate :
-                Module.findCodeBlocksOn(DefinitionAddress))
-            {
-                if(!Candidate.getAddress())
-                {
-                    continue;
-                }
-                const uint64_t Begin =
-                    static_cast<uint64_t>(*Candidate.getAddress());
-                if(Candidate.getSize()
-                       > std::numeric_limits<uint64_t>::max() - Begin
-                   || Definition < Begin
-                   || Definition >= Begin + Candidate.getSize())
-                {
-                    continue;
-                }
-                if(Block && Block != &Candidate)
-                {
-                    AmbiguousBlock = true;
-                    break;
-                }
-                Block = &Candidate;
-            }
-            if(!Block || AmbiguousBlock || !Block->getAddress())
-            {
-                ++RejectedSeeds;
-                continue;
-            }
-            const uint64_t BlockBegin =
-                static_cast<uint64_t>(*Block->getAddress());
-            const uint64_t BlockEnd = BlockBegin + Block->getSize();
-
-            uint64_t Cursor = Definition;
-            bool FirstInstruction = true;
-            bool SeedRejected = true;
-            for(size_t InstructionIndex = 0;
-                InstructionIndex < MaxPeThrowInstructionsPerSeed
-                && Cursor < BlockEnd && Cursor - Definition < MaxPeThrowBytesPerSeed;
-                ++InstructionIndex)
-            {
-                if(DecodedInstructions == MaxPeThrowDecodedInstructions)
-                {
-                    BudgetExceeded = true;
-                    break;
-                }
-
-                std::array<uint8_t, 15> Bytes{};
-                size_t Available = 0;
-                const uint64_t Remaining = BlockEnd - Cursor;
-                const size_t Requested = static_cast<size_t>(
-                    std::min<uint64_t>(Bytes.size(), Remaining));
-                for(; Available < Requested; ++Available)
-                {
-                    const auto Byte = Reader.read(Cursor + Available, 1);
-                    if(!Byte)
-                    {
-                        break;
-                    }
-                    Bytes[Available] = static_cast<uint8_t>(*Byte);
-                }
-                if(Available == 0)
-                {
-                    break;
-                }
-
-                cs_insn *Decoded = nullptr;
-                const size_t Count = cs_disasm(
-                    Handle, Bytes.data(), Available, Cursor, 1, &Decoded);
-                if(Count != 1 || !Decoded || !Decoded->detail
-                   || Decoded->address != Cursor || Decoded->size == 0
-                   || Decoded->size > Available
-                   || Decoded->size > BlockEnd - Cursor)
-                {
-                    if(Decoded)
-                    {
-                        cs_free(Decoded, Count);
-                    }
-                    break;
-                }
-                ++DecodedInstructions;
-
-                if(FirstInstruction)
-                {
-                    uint64_t RawTarget = 0;
-                    const bool ExactSeed =
-                        checkedPeThrowLeaTarget(*Decoded, RawTarget)
-                        && RawTarget == ThrowInfo;
-                    const uint64_t Size = Decoded->size;
-                    cs_free(Decoded, Count);
-                    if(!ExactSeed)
-                    {
-                        break;
-                    }
-                    FirstInstruction = false;
-                    Cursor += Size;
-                    continue;
-                }
-
-                const bool IsCall =
-                    cs_insn_group(Handle, Decoded, CS_GRP_CALL);
-                if(IsCall)
-                {
-                    const cs_x86 &X86 = Decoded->detail->x86;
-                    if(X86.op_count != 0
-                       && X86.operands[0].type == X86_OP_IMM
-                       && X86.encoding.imm_size != 0)
-                    {
-                        const uint64_t Callee =
-                            static_cast<uint64_t>(X86.operands[0].imm);
-                        if(isPeThrowExecutableAddress(Module, Reader, Callee))
-                        {
-                            const ddisasm::PeThrowCallSite Evidence{
-                                Cursor, Callee, Definition, ThrowInfo,
-                                ddisasm::PeThrowRdxDefinitionKind::ImageAddressLea,
-                                true, false, false};
-                            ++CallSiteObservations;
-                            auto [It, Inserted] =
-                                UniqueCallSites.emplace(Cursor, Evidence);
-                            if(!Inserted)
-                            {
-                                // The old Datalog consumer used block_last_def:
-                                // only the nearest reaching RDX definition is
-                                // evidence for this call.  A raw scan can also
-                                // reach the call from an earlier overlapping
-                                // instruction stream, so retain the closest
-                                // definition and fail closed only when that
-                                // nearest position itself has conflicting
-                                // evidence.
-                                if(Definition > It->second.LastRdxDefinition)
-                                {
-                                    It->second = Evidence;
-                                    AmbiguousNearestCallSites.erase(Cursor);
-                                }
-                                else if(Definition
-                                            == It->second.LastRdxDefinition
-                                        && !SameEvidence(It->second, Evidence))
-                                {
-                                    AmbiguousNearestCallSites.insert(Cursor);
-                                }
-                            }
-                            SeedRejected = false;
-                        }
-                    }
-                    cs_free(Decoded, Count);
-                    break;
-                }
-
-                const bool IsControlBarrier =
-                    cs_insn_group(Handle, Decoded, CS_GRP_JUMP)
-                    || cs_insn_group(Handle, Decoded, CS_GRP_RET)
-                    || cs_insn_group(Handle, Decoded, CS_GRP_INT)
-                    || Decoded->id == X86_INS_HLT
-                    || Decoded->id == X86_INS_UD2
-                    || Decoded->id == X86_INS_SYSCALL
-                    || Decoded->id == X86_INS_SYSENTER;
-                const bool WritesRdx =
-                    peThrowInstructionWritesRdx(Handle, *Decoded);
-                const uint64_t Size = Decoded->size;
-                cs_free(Decoded, Count);
-                if(IsControlBarrier || WritesRdx)
-                {
-                    break;
-                }
-                Cursor += Size;
-            }
-            if(BudgetExceeded)
-            {
-                break;
-            }
-            if(SeedRejected)
-            {
-                ++RejectedSeeds;
-            }
-        }
-        cs_close(&Handle);
-
-        if(BudgetExceeded)
-        {
-            Result.clear();
-            std::cerr << "PE ThrowInfo seed scan: decode budget exceeded\n";
-            return Result;
-        }
-        Result.reserve(UniqueCallSites.size());
-        for(const auto &[Call, Evidence] : UniqueCallSites)
-        {
-            if(AmbiguousNearestCallSites.count(Call) == 0)
-            {
-                Result.push_back(Evidence);
-            }
-        }
-        std::cerr << "PE ThrowInfo seed scan: seeds=" << Seeds->size()
-                  << ", decoded_instructions=" << DecodedInstructions
-                  << ", call_site_observations=" << CallSiteObservations
-                  << ", call_sites=" << Result.size()
-                  << ", ambiguous_nearest_calls="
-                  << AmbiguousNearestCallSites.size()
-                  << ", rejected_seeds=" << RejectedSeeds << "\n";
-        return Result;
-    }
-} // namespace
 
 // Recover complete Delphi tkClass TypeInfo records.  The record is accepted
 // only when its class/parent pointers are mapped, its unit name is printable,
@@ -3335,389 +2947,18 @@ void recoverAnalyzerUd2Blocks(gtirb::Context &Context, gtirb::Module &Module,
                   << " analyzer-confirmed UD2 blocks as code\n";
 }
 
-// The analyzer's defined-data relation is intentionally kept out of generic
-// pointer inference.  Writable PE32+ slots are handled by a small Datalog
-// rule, but the analyzer calls the original .rdata section by its PE
-// name while PeReader exposes it as CONST.  Recover the remaining read-only
-// fields only after the final blocks and symbols exist.  This pass creates no
-// block boundary and never replaces or overlaps an existing expression.  If
-// an exact positive target block has no usable anchor, it may bind an existing
-// integral target symbol or create one local target symbol on that block.
-void recoverAnalyzerReadonlyDir64DataPointers(gtirb::Context &Context,
-                                               gtirb::Module &Module,
-                                               souffle::SouffleProgram &Program)
+// An absolute address stored in PE32 data must be covered by a HIGHLOW base
+// relocation when the image has a relocation table.  This remains true for
+// Delphi metadata and literal pools placed in executable sections: the loader
+// relocates addresses, not section permissions.  Pointer inference can
+// otherwise mistake ordinary integer fields for addresses.  Keep code
+// operands, resource-directory fields, and attributed expressions intact;
+// remove only plain SymAddrConst expressions which live exclusively in final
+// data blocks.
+void removeUnrelocatedWritableDataExpressions(gtirb::Module &Module)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
-       || Module.getISA() != gtirb::ISA::X64)
-    {
-        return;
-    }
-
-    souffle::Relation *Relation =
-        Program.getRelation("analyzer_defined_data_pointer_slot_section");
-    const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>();
-    auto *ExpressionSizes =
-        Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
-    if(!Relation || !Relocations || !ExpressionSizes)
-    {
-        std::cerr << "PE read-only DIR64 fill-only recovery: expressions=0\n";
-        return;
-    }
-
-    std::set<uint64_t> Dir64Relocations;
-    for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
-        *Relocations)
-    {
-        if(Type == "DIR64")
-        {
-            Dir64Relocations.insert(RawAddress);
-        }
-    }
-
-    std::set<uint64_t> ExistingExpressionAddresses;
-    std::vector<std::pair<uint64_t, uint64_t>> ExpressionRanges;
-    for(const gtirb::ByteInterval &ByteInterval : Module.byte_intervals())
-    {
-        if(!ByteInterval.getAddress())
-        {
-            continue;
-        }
-        const uint64_t IntervalAddress =
-            static_cast<uint64_t>(*ByteInterval.getAddress());
-        for(auto Expression : ByteInterval.symbolic_expressions())
-        {
-            const uint64_t Begin = IntervalAddress + Expression.getOffset();
-            ExistingExpressionAddresses.insert(Begin);
-            uint64_t Size = 1;
-            const gtirb::Offset Key(ByteInterval.getUUID(), Expression.getOffset());
-            if(auto It = ExpressionSizes->find(Key);
-               It != ExpressionSizes->end() && It->second != 0)
-            {
-                Size = It->second;
-            }
-            const uint64_t End =
-                Begin > std::numeric_limits<uint64_t>::max() - Size
-                    ? std::numeric_limits<uint64_t>::max()
-                    : Begin + Size;
-            ExpressionRanges.emplace_back(Begin, End);
-        }
-    }
-    std::sort(ExpressionRanges.begin(), ExpressionRanges.end());
-    std::vector<std::pair<uint64_t, uint64_t>> MergedExpressionRanges;
-    for(const auto &Range : ExpressionRanges)
-    {
-        if(MergedExpressionRanges.empty()
-           || MergedExpressionRanges.back().second < Range.first)
-        {
-            MergedExpressionRanges.push_back(Range);
-        }
-        else
-        {
-            MergedExpressionRanges.back().second =
-                std::max(MergedExpressionRanges.back().second, Range.second);
-        }
-    }
-
-    const auto OverlapsExistingExpression =
-        [&](uint64_t Begin, uint64_t End) {
-            auto It = std::lower_bound(
-                MergedExpressionRanges.begin(), MergedExpressionRanges.end(), Begin,
-                [](const auto &Range, uint64_t Address) {
-                    return Range.first < Address;
-                });
-            if(It != MergedExpressionRanges.begin())
-            {
-                const auto Previous = std::prev(It);
-                if(Previous->second > Begin)
-                {
-                    return true;
-                }
-            }
-            return It != MergedExpressionRanges.end() && It->first < End;
-        };
-
-    const ModuleByteReader Reader(Module);
-    std::vector<std::pair<uint64_t, uint64_t>> RecoveredRanges;
-    size_t CandidateRows = 0;
-    size_t ExistingOrWrongSize = 0;
-    size_t MissingRelocation = 0;
-    size_t InvalidSource = 0;
-    size_t SourceConflict = 0;
-    size_t RawMismatch = 0;
-    size_t InvalidTarget = 0;
-    size_t Recovered = 0;
-    for(auto &Tuple : *Relation)
-    {
-        ++CandidateRows;
-        gtirb::Addr SourceAddress, TargetAddress;
-        uint64_t Size;
-        std::string AnalyzerSection;
-        Tuple >> SourceAddress >> TargetAddress >> Size >> AnalyzerSection;
-        (void)AnalyzerSection;
-
-        const uint64_t Source = static_cast<uint64_t>(SourceAddress);
-        const uint64_t Target = static_cast<uint64_t>(TargetAddress);
-        if(Size != 8 || Source > std::numeric_limits<uint64_t>::max() - 8
-           || ExistingExpressionAddresses.count(Source) != 0)
-        {
-            ++ExistingOrWrongSize;
-            continue;
-        }
-        if(Dir64Relocations.count(Source) == 0)
-        {
-            ++MissingRelocation;
-            continue;
-        }
-
-        gtirb::Section *SourceSection = nullptr;
-        gtirb::ByteInterval *SourceInterval = nullptr;
-        bool AmbiguousSource = false;
-        for(gtirb::Section &Section : Module.findSectionsOn(SourceAddress))
-        {
-            for(gtirb::ByteInterval &Interval :
-                Section.findByteIntervalsOn(SourceAddress))
-            {
-                if(!Interval.getAddress())
-                {
-                    continue;
-                }
-                const uint64_t IntervalBegin =
-                    static_cast<uint64_t>(*Interval.getAddress());
-                if(Source < IntervalBegin
-                   || Source - IntervalBegin > Interval.getInitializedSize()
-                   || 8 > Interval.getInitializedSize() - (Source - IntervalBegin))
-                {
-                    continue;
-                }
-                if(SourceInterval && SourceInterval != &Interval)
-                {
-                    AmbiguousSource = true;
-                }
-                SourceSection = &Section;
-                SourceInterval = &Interval;
-            }
-        }
-        if(!SourceSection || !SourceInterval || AmbiguousSource
-           || !SourceSection->isFlagSet(gtirb::SectionFlag::Loaded)
-           || !SourceSection->isFlagSet(gtirb::SectionFlag::Initialized)
-           || SourceSection->isFlagSet(gtirb::SectionFlag::Executable)
-           || SourceSection->isFlagSet(gtirb::SectionFlag::Writable))
-        {
-            ++InvalidSource;
-            continue;
-        }
-
-        const uint64_t End = Source + 8;
-        bool HasCodeOverlap = false;
-        for(uint64_t Address = Source; Address < End; ++Address)
-        {
-            if(!Module.findCodeBlocksOn(gtirb::Addr(Address)).empty())
-            {
-                HasCodeOverlap = true;
-                break;
-            }
-        }
-        if(HasCodeOverlap || OverlapsExistingExpression(Source, End))
-        {
-            ++SourceConflict;
-            continue;
-        }
-        bool OverlapsRecovered = false;
-        for(const auto &[RecoveredBegin, RecoveredEnd] : RecoveredRanges)
-        {
-            if(Source < RecoveredEnd && RecoveredBegin < End)
-            {
-                OverlapsRecovered = true;
-                break;
-            }
-        }
-        if(OverlapsRecovered)
-        {
-            ++SourceConflict;
-            continue;
-        }
-
-        const auto RawTarget = Reader.read(Source, 8);
-        if(!RawTarget || *RawTarget != Target)
-        {
-            ++RawMismatch;
-            continue;
-        }
-
-        bool TargetIsLoaded = false;
-        for(const gtirb::Section &Section : Module.findSectionsOn(TargetAddress))
-        {
-            if(Section.getName() != "Headers"
-               && Section.isFlagSet(gtirb::SectionFlag::Loaded))
-            {
-                TargetIsLoaded = true;
-                break;
-            }
-        }
-        if(!TargetIsLoaded)
-        {
-            ++InvalidTarget;
-            continue;
-        }
-
-        std::set<gtirb::UUID> ExactTargetBlocks;
-        gtirb::CodeBlock *UniqueCodeTarget = nullptr;
-        gtirb::DataBlock *UniqueDataTarget = nullptr;
-        bool AmbiguousPositiveTarget = false;
-        for(gtirb::Node &Node : Module.findBlocksAt(TargetAddress))
-        {
-            if(auto *Code = gtirb::dyn_cast<gtirb::CodeBlock>(&Node))
-            {
-                ExactTargetBlocks.insert(Code->getUUID());
-                if(Code->getSize() != 0)
-                {
-                    if(UniqueCodeTarget || UniqueDataTarget)
-                    {
-                        AmbiguousPositiveTarget = true;
-                    }
-                    UniqueCodeTarget = Code;
-                }
-            }
-            else if(auto *Data = gtirb::dyn_cast<gtirb::DataBlock>(&Node))
-            {
-                ExactTargetBlocks.insert(Data->getUUID());
-                if(Data->getSize() != 0)
-                {
-                    if(UniqueCodeTarget || UniqueDataTarget)
-                    {
-                        AmbiguousPositiveTarget = true;
-                    }
-                    UniqueDataTarget = Data;
-                }
-            }
-        }
-        if(ExactTargetBlocks.empty() || AmbiguousPositiveTarget
-           || (!UniqueCodeTarget && !UniqueDataTarget))
-        {
-            ++InvalidTarget;
-            continue;
-        }
-
-        std::vector<gtirb::Symbol *> TargetSymbols;
-        std::vector<gtirb::Symbol *> UnboundTargetSymbols;
-        for(gtirb::Symbol &Symbol : Module.findSymbols(TargetAddress))
-        {
-            if(Symbol.getAtEnd())
-            {
-                continue;
-            }
-            const gtirb::CodeBlock *Code =
-                Symbol.getReferent<gtirb::CodeBlock>();
-            const gtirb::DataBlock *Data =
-                Symbol.getReferent<gtirb::DataBlock>();
-            if((Code && ExactTargetBlocks.count(Code->getUUID()) != 0)
-               || (Data && ExactTargetBlocks.count(Data->getUUID()) != 0))
-            {
-                TargetSymbols.push_back(&Symbol);
-            }
-            else if(!Code && !Data && Symbol.getAddress()
-                    && *Symbol.getAddress() == TargetAddress)
-            {
-                UnboundTargetSymbols.push_back(&Symbol);
-            }
-        }
-        if(TargetSymbols.empty())
-        {
-            std::sort(UnboundTargetSymbols.begin(), UnboundTargetSymbols.end(),
-                      [](const auto *Left, const auto *Right) {
-                          const bool LeftPd =
-                              Left->getName().rfind("PD_", 0) == 0;
-                          const bool RightPd =
-                              Right->getName().rfind("PD_", 0) == 0;
-                          return LeftPd != RightPd ? LeftPd
-                                                   : Left->getName()
-                                                         < Right->getName();
-                      });
-            if(!UnboundTargetSymbols.empty())
-            {
-                gtirb::Symbol *Symbol = UnboundTargetSymbols.front();
-                if(UniqueCodeTarget)
-                {
-                    Symbol->setReferent(UniqueCodeTarget);
-                }
-                else
-                {
-                    Symbol->setReferent(UniqueDataTarget);
-                }
-                TargetSymbols.push_back(Symbol);
-            }
-            else
-            {
-                std::ostringstream Name;
-                Name << ".L_" << std::hex << Target;
-                if(!Module.findSymbols(Name.str()).empty())
-                {
-                    ++InvalidTarget;
-                    continue;
-                }
-                gtirb::Symbol *Symbol =
-                    Module.addSymbol(Context, TargetAddress, Name.str());
-                if(UniqueCodeTarget)
-                {
-                    Symbol->setReferent(UniqueCodeTarget);
-                }
-                else
-                {
-                    Symbol->setReferent(UniqueDataTarget);
-                }
-                TargetSymbols.push_back(Symbol);
-            }
-        }
-        std::sort(TargetSymbols.begin(), TargetSymbols.end(),
-                  [](const auto *Left, const auto *Right) {
-                      return Left->getName() < Right->getName();
-                  });
-
-        const uint64_t Offset =
-            Source - static_cast<uint64_t>(*SourceInterval->getAddress());
-        SourceInterval->addSymbolicExpression<gtirb::SymAddrConst>(
-            Offset, 0, TargetSymbols.front(), gtirb::SymAttributeSet{});
-        (*ExpressionSizes)[gtirb::Offset(SourceInterval->getUUID(), Offset)] = 8;
-        ExistingExpressionAddresses.insert(Source);
-        RecoveredRanges.emplace_back(Source, End);
-        ++Recovered;
-    }
-
-    std::cerr << "PE read-only DIR64 fill-only recovery: expressions="
-              << Recovered << ", candidates=" << CandidateRows
-              << ", existing_or_wrong_size=" << ExistingOrWrongSize
-              << ", missing_relocation=" << MissingRelocation
-              << ", invalid_source=" << InvalidSource
-              << ", source_conflict=" << SourceConflict
-              << ", raw_mismatch=" << RawMismatch
-              << ", invalid_target=" << InvalidTarget << "\n";
-}
-
-// An absolute address stored in PE data must be covered by the architecture's
-// base relocation when the image has a relocation table: HIGHLOW for PE32 and
-// DIR64 for PE32+.  This remains true for metadata and literal pools placed in
-// executable sections because the loader relocates addresses, not section
-// permissions.  Pointer inference can otherwise mistake ordinary integer
-// fields for addresses.  Keep code operands, resource-directory fields, and
-// attributed expressions intact; remove only plain SymAddrConst expressions
-// which live exclusively in final data blocks.
-void removeUnrelocatedPeDataExpressions(gtirb::Module &Module)
-{
-    if(Module.getFileFormat() != gtirb::FileFormat::PE)
-    {
-        return;
-    }
-
-    std::string RequiredRelocation;
-    if(Module.getISA() == gtirb::ISA::IA32)
-    {
-        RequiredRelocation = "HIGHLOW";
-    }
-    else if(Module.getISA() == gtirb::ISA::X64)
-    {
-        RequiredRelocation = "DIR64";
-    }
-    else
+       || Module.getISA() != gtirb::ISA::IA32)
     {
         return;
     }
@@ -3727,16 +2968,16 @@ void removeUnrelocatedPeDataExpressions(gtirb::Module &Module)
     {
         return;
     }
-    std::set<uint64_t> BaseRelocations;
+    std::set<uint64_t> HighlowRelocations;
     for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
         *Relocations)
     {
-        if(Type == RequiredRelocation)
+        if(Type == "HIGHLOW")
         {
-            BaseRelocations.insert(RawAddress);
+            HighlowRelocations.insert(RawAddress);
         }
     }
-    if(BaseRelocations.empty())
+    if(HighlowRelocations.empty())
     {
         return;
     }
@@ -3759,7 +3000,7 @@ void removeUnrelocatedPeDataExpressions(gtirb::Module &Module)
             {
                 const uint64_t Offset = Expression.getOffset();
                 const gtirb::Addr Address = *ByteInterval.getAddress() + Offset;
-                if(BaseRelocations.count(static_cast<uint64_t>(Address)) != 0
+                if(HighlowRelocations.count(static_cast<uint64_t>(Address)) != 0
                    || Module.findDataBlocksOn(Address).empty()
                    || !Module.findCodeBlocksOn(Address).empty())
                 {
@@ -3787,7 +3028,7 @@ void removeUnrelocatedPeDataExpressions(gtirb::Module &Module)
     if(Removed != 0)
     {
         std::cerr << "INFO: Removed " << Removed
-                  << " unrelocated symbolic expressions from PE data\n";
+                  << " unrelocated symbolic expressions from writable PE data\n";
     }
 }
 
@@ -5045,12 +4286,8 @@ void recoverValidatedIdaCollapsedFunctions(gtirb::Context &Context, gtirb::Modul
 // when one unique DWORD in the exact instruction bytes equals
 // target-next_instruction.  Recheck that arithmetic against the original PE,
 // require the complete instruction span to survive in one final code or data
-// block, and reuse an existing target/containing-block symbol as anchor.  A
-// data operand may also name one exact nonempty DataBlock at its target; in
-// that case create an exact local block symbol only after the complete source
-// operand has passed preflight.
-void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
-                                          gtirb::Module &Module,
+// block, and reuse an existing target/containing-block symbol as anchor.
+void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
                                           souffle::SouffleProgram &Program)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
@@ -5207,52 +4444,15 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
                   != static_cast<uint32_t>(static_cast<int32_t>(Displacement)))
             continue;
 
+        auto TargetAnchor = ResolveTarget(Target, Kind);
+        if(!TargetAnchor)
+            continue;
         auto Intervals = Module.findByteIntervalsOn(OperandAddress);
         if(Intervals.empty())
             continue;
         gtirb::ByteInterval &ByteInterval = *Intervals.begin();
         if(!ByteInterval.getAddress()
            || OperandAddress + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
-            continue;
-
-        auto TargetAnchor = ResolveTarget(Target, Kind);
-        if(!TargetAnchor && Kind == "data")
-        {
-            gtirb::DataBlock *ExactDataTarget = nullptr;
-            bool Ambiguous = false;
-            for(gtirb::DataBlock &Block :
-                Module.findDataBlocksAt(gtirb::Addr(Target)))
-            {
-                if(!Block.getAddress()
-                   || static_cast<uint64_t>(*Block.getAddress()) != Target
-                   || Block.getSize() == 0)
-                {
-                    continue;
-                }
-                if(ExactDataTarget)
-                {
-                    Ambiguous = true;
-                    break;
-                }
-                ExactDataTarget = &Block;
-            }
-            if(ExactDataTarget && !Ambiguous)
-            {
-                std::ostringstream Name;
-                Name << ".L_" << std::hex << Target;
-                if(!Module.findSymbols(Name.str()).empty())
-                {
-                    continue;
-                }
-                gtirb::Symbol *Symbol =
-                    Module.addSymbol(Context, gtirb::Addr(Target), Name.str());
-                Symbol->setReferent(ExactDataTarget);
-                TargetAnchor = Anchor{Target, Symbol};
-                LocalTargets.emplace(Target, Symbol);
-                ExactSymbols[Target].push_back(Symbol);
-            }
-        }
-        if(!TargetAnchor)
             continue;
         const uint64_t Offset = Operand - static_cast<uint64_t>(*ByteInterval.getAddress());
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
@@ -5914,11 +5114,6 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto AnalyzerImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_image_base_offset_symbolic_expr", Program);
-    auto AnalyzerIdaInlineRvaJumpTableExpressions =
-        convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
-            "analyzer_ida_inline_rva_jump_table_symbolic_expr", Program);
-    AnalyzerImageBaseOffsets.insert(AnalyzerIdaInlineRvaJumpTableExpressions.begin(),
-                                    AnalyzerIdaInlineRvaJumpTableExpressions.end());
     auto AnalyzerPeMetadataImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_pe_metadata_image_base_offset_symbolic_expr", Program);
@@ -5941,8 +5136,18 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto PeIa32TlsExpressions = convertSortedRelation<VectorByEA<SymbolicExpr>>(
         "pe_ia32_tls_symbolic_expr", Program);
 
-    const std::vector<ddisasm::PeThrowCallSite> PeThrowCallSites =
-        collectPeThrowCallSites(Module, Program);
+    std::vector<ddisasm::PeThrowCallSite> PeThrowCallSites;
+    for(auto &Tuple : *Program.getRelation("pe_throw_call_root"))
+    {
+        gtirb::Addr Call, Callee, RdxDefinition, ThrowInfo;
+        Tuple >> Call >> Callee >> RdxDefinition >> ThrowInfo;
+        PeThrowCallSites.push_back(ddisasm::PeThrowCallSite{
+            static_cast<uint64_t>(Call), static_cast<uint64_t>(Callee),
+            static_cast<uint64_t>(RdxDefinition),
+            static_cast<uint64_t>(ThrowInfo),
+            ddisasm::PeThrowRdxDefinitionKind::ImageAddressLea, true, false,
+            false});
+    }
 
     auto DataStrings = convertSortedRelation<VectorByEA<StringDataObject>>("string", Program);
     auto SymbolSpecialTypes =
@@ -5950,64 +5155,18 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto DataBoundary =
         convertSortedRelation<std::set<gtirb::Addr>>("data_object_boundary", Program);
     std::map<gtirb::Offset, uint64_t> SymbolicSizes;
-
-    const auto HasPendingSymbolicExpression =
-        [&](gtirb::Addr Source) {
-            return SymbolicExprs.find(Source) != SymbolicExprs.end()
-                   || SymbolMinusSymbol.find(Source) != SymbolMinusSymbol.end()
-                   || AnalyzerImageBaseOffsets.find(Source)
-                          != AnalyzerImageBaseOffsets.end()
-                   || PeRuntimeFunctionExpressions.find(Source)
-                          != PeRuntimeFunctionExpressions.end()
-                   || AnalyzerDelayImportAbsolute.find(Source)
-                          != AnalyzerDelayImportAbsolute.end()
-                   || PeIa32TlsExpressions.find(Source)
-                          != PeIa32TlsExpressions.end();
-        };
-
     const ddisasm::PeEhMetadata EhMetadata = ddisasm::recoverPeEhMetadata(Module);
-    bool PeEhExpressionConflict = false;
-    if(EhMetadata.Accepted)
-    {
-        for(const ddisasm::PeEhRvaField &Field : EhMetadata.Fields)
-        {
-            if(Field.Kind != ddisasm::PeEhFieldKind::UnwindFuncInfo
-               && HasPendingSymbolicExpression(gtirb::Addr(Field.Source)))
-            {
-                PeEhExpressionConflict = true;
-                break;
-            }
-        }
-    }
-    ddisasm::PeEhIntegrationStats PeEhStats;
-    if(PeEhExpressionConflict)
-    {
-        PeEhStats.Diagnostic =
-            "FH4 source conflicts with a pending Datalog symbolic expression";
-    }
-    else
-    {
-        PeEhStats = ddisasm::addPeEhMetadata(
-            Context, Module, EhMetadata, DataBoundary, SymbolicSizes);
-    }
+    const ddisasm::PeEhIntegrationStats PeEhStats =
+        ddisasm::addPeEhBoundariesAndSourceSymbols(
+            Context, Module, EhMetadata, DataBoundary);
     if(Module.getFileFormat() == gtirb::FileFormat::PE
        && Module.getISA() == gtirb::ISA::X64)
     {
         std::cerr << "PE EH4 metadata: " << EhMetadata.Diagnostic;
         if(EhMetadata.Accepted)
         {
-            std::cerr << ", boundary candidates="
-                      << PeEhStats.BoundaryCandidates
-                      << ", boundaries added=" << PeEhStats.BoundariesAdded
-                      << ", source symbols=" << PeEhStats.SourceSymbols
-                      << ", target symbols=" << PeEhStats.TargetSymbols
-                      << ", expressions=" << PeEhStats.SymbolicExpressions
-                      << ", existing expressions="
-                      << PeEhStats.ExistingSymbolicExpressions;
-            if(!PeEhStats.Applied)
-            {
-                std::cerr << ", integration declined=" << PeEhStats.Diagnostic;
-            }
+            std::cerr << ", boundaries=" << PeEhStats.Boundaries
+                      << ", source symbols=" << PeEhStats.Symbols;
         }
         std::cerr << std::endl;
     }
@@ -6022,7 +5181,17 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             {
                 continue;
             }
-            if(HasPendingSymbolicExpression(gtirb::Addr(Field.Source)))
+            const gtirb::Addr Source(Field.Source);
+            if(SymbolicExprs.find(Source) != SymbolicExprs.end()
+               || SymbolMinusSymbol.find(Source) != SymbolMinusSymbol.end()
+               || AnalyzerImageBaseOffsets.find(Source)
+                      != AnalyzerImageBaseOffsets.end()
+               || PeRuntimeFunctionExpressions.find(Source)
+                      != PeRuntimeFunctionExpressions.end()
+               || AnalyzerDelayImportAbsolute.find(Source)
+                      != AnalyzerDelayImportAbsolute.end()
+               || PeIa32TlsExpressions.find(Source)
+                      != PeIa32TlsExpressions.end())
             {
                 PeThrowExpressionConflict = true;
                 break;
@@ -7243,14 +6412,12 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildDataBlocks(Context, Module, Program);
     purgeRelations(Program,
                     {"analyzer_image_base_offset_symbolic_expr",
-                     "analyzer_ida_inline_rva_jump_table_symbolic_expr",
                      "analyzer_pe_metadata_image_base_offset_symbolic_expr",
                      "analyzer_optional_pe_image_base_offset_symbolic_expr",
                      "analyzer_dir64_defined_data_symbolic_expr",
                     "pe_runtime_function_symbolic_expr",
                     "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
-                    "pe_throw_lea_seed", "string", "symbol_special_encoding",
-                    "data_object_boundary",
+                    "string", "symbol_special_encoding", "data_object_boundary",
                     "initialized_data_segment", "bss_data", "bss_section"});
     buildAlignments(Module, Program);
     purgeRelations(Program, {"alignment"});
@@ -7281,14 +6448,10 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildFunctions(Module, Program);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
-    recoverAnalyzerReadonlyDir64DataPointers(Context, Module, Program);
+    recoverAnalyzerX64PcRelativeOperands(Module, Program);
     recoverAnalyzerTrailingBssOperands(Module, Program);
     repairMismatchedPeHighlowExpressions(Module);
-    removeUnrelocatedPeDataExpressions(Module);
-    // Restore PC-relative operands after pruning unrelocated absolute data
-    // expressions.  A valid PC-relative operand does not require a PE base
-    // relocation and may itself live in a final DataBlock.
-    recoverAnalyzerX64PcRelativeOperands(Context, Module, Program);
+    removeUnrelocatedWritableDataExpressions(Module);
     // Analyzer-confirmed E8/E9 operands are PC-relative and therefore do not
     // carry PE HIGHLOW relocations.  Restore them only after pruning plain
     // absolute expressions from data blocks, otherwise the pruning pass can

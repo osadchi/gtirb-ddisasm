@@ -91,13 +91,7 @@ void DatalogAnalysisPass::analyzeImpl(AnalysisPassResult& Result, const gtirb::M
                 for(souffle::Relation* Relation : Program->getInputRelations())
                 {
                     const std::string Name = Relation->getName();
-                    // The read-only DIR64 fill-only pass consumes this exact
-                    // analyzer relation after final block construction.
-                    // It is also declared as an output relation so Souffle
-                    // retains it through runAll().
-                    const bool KeepForLateRecovery =
-                        Name == "analyzer_defined_data_pointer_slot_section";
-                    if(Name.rfind("analyzer_", 0) == 0 && !KeepForLateRecovery)
+                    if(Name.rfind("analyzer_", 0) == 0)
                     {
                         Relation->purge();
                     }

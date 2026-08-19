@@ -418,10 +418,6 @@ A candidate for a symbol-symbol in data (includes jump tables and other relative
 
 symbol_minus_symbol_candidate(EA,Size,Symbol1,Symbol2,as(Scale,unsigned),Offset):-
     relative_jump_table_entry(EA,_,Size,Reference,Dest,Scale,Offset),
-    // Exact IDA inline RVA tables are materialized by a dedicated late output
-    // relation.  Suppressing the generic candidate avoids one DataBlock
-    // boundary per DWORD while preserving every per-slot expression.
-    !analyzer_ida_inline_rva_jump_table_trusted_entry(_,_,_,_,_,EA,_),
     (
         Scale > 0, Symbol1 = Reference, Symbol2 = Dest;
         Scale < 0, Symbol1 = Dest, Symbol2 = Reference
@@ -1593,14 +1589,6 @@ symbolic_expr(EA,Size,Symbol,Offset):-
 symbolic_expr_symbol_minus_symbol(EA,Size,SymbolName1,SymbolName2,Scale,Offset):-
     symbol_minus_symbol_from_relocation(EA,Size,SymbolName1,SymbolName2,Scale,Offset).
 
-// A non-relocation SymAddrAddr represents an integral symbol difference
-// divided by Scale.  For PE64, reject byte-table coincidences whose two
-// selected symbol addresses cannot encode an integer value at that scale.
-// Relocation-backed expressions remain authoritative and bypass this
-// inference-only check.  Other formats/ISAs retain their existing policy;
-// some architecture relations encode a negative scale through this unsigned
-// interface and need a separate signed cleanup before sharing the predicate.
-
 // Symbol-Symbol
 symbolic_expr_symbol_minus_symbol(EA,Size,SymbolName1,SymbolName2,Scale,FinalOffset):-
     symbol_minus_symbol(EA,Size,Symbol1,Symbol2,Scale,Offset),
@@ -1622,17 +1610,6 @@ symbolic_expr_symbol_minus_symbol(EA,Size,SymbolName1,SymbolName2,Scale,FinalOff
         !moved_data_label(EA,_,Symbol2,_),
         NewSymbol2 = Symbol2,
         FinalOffset = Offset1
-    ),
-    (
-        !binary_format("PE");
-        !binary_isa("X64");
-        Scale = 1;
-        binary_format("PE"),
-        binary_isa("X64"),
-        Scale > 1,
-        Delta = as(NewSymbol2,number) - as(NewSymbol1,number),
-        Remainder = Delta % as(Scale,number),
-        Remainder = 0
     ),
     (
         NewSymbol1 = NewSymbol2, Symbol1Loc = Symbol2Loc;

@@ -27,10 +27,8 @@
 #include "../gtirb-decoder/Relations.h"
 #include "../gtirb-decoder/core/ModuleLoader.h"
 #include "Disassembler.h"
-#include "PeEhMetadata.h"
 
 #include <fstream>
-#include <set>
 
 std::map<DisassemblyPass::Target, DisassemblyPass::Factory>& DisassemblyPass::loaders()
 {
@@ -56,9 +54,9 @@ void DisassemblyPass::loadImpl(AnalysisPassResult& Result, const gtirb::Context&
                    << binaryISA(Module.getISA()) << "-" << binaryEndianness(Module.getByteOrder())
                    << "\n\nAvailable targets:\n";
 
-        for(auto [AvailableTarget, Loader] : Factories)
+        for(auto [Target, Loader] : Factories)
         {
-            auto [FileFormat, Arch, ByteOrder] = AvailableTarget;
+            auto [FileFormat, Arch, ByteOrder] = Target;
             StrBuilder << "\t" << binaryFormat(FileFormat) << "-" << binaryISA(Arch) << "-"
                        << binaryEndianness(ByteOrder) << "\n";
         }
@@ -70,29 +68,6 @@ void DisassemblyPass::loadImpl(AnalysisPassResult& Result, const gtirb::Context&
         std::vector<std::string> Options;
         Options.push_back("no-cfi-directives");
         relations::insert(*Program, "option", Options);
-    }
-
-    // Publish intrinsic FH4 targets before code inference so ordinary block
-    // splitting, function membership, and CFG construction all see the same
-    // exact entry points.  The decoder is fail-closed; an unaccepted graph
-    // contributes no facts.
-    if(Program && Module.getFileFormat() == gtirb::FileFormat::PE
-       && Module.getISA() == gtirb::ISA::X64)
-    {
-        const ddisasm::PeEhMetadata Metadata =
-            ddisasm::recoverPeEhMetadata(Module);
-        if(Metadata.Accepted)
-        {
-            std::set<gtirb::Addr> CodeTargets;
-            std::set<gtirb::Addr> DataTargets;
-            for(const ddisasm::PeEhRvaField &Field : Metadata.Fields)
-            {
-                (Field.CodeTarget ? CodeTargets : DataTargets)
-                    .insert(gtirb::Addr(Field.Target));
-            }
-            relations::insert(*Program, "pe_eh_code_target", CodeTargets);
-            relations::insert(*Program, "pe_eh_data_target", DataTargets);
-        }
     }
 }
 

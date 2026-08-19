@@ -803,43 +803,6 @@ data_object_boundary(Target):-
     Target < End,
     !section_property(Section,"Executable").
 
-// Anchor unwind RVAs at an existing containing block start instead of cutting
-// every target into a new block.  The expression addend preserves the exact
-// target VA while leaving unrelated code/data partitioning unchanged.
-.decl analyzer_pe_metadata_target(Target:address)
-.decl analyzer_pe_metadata_anchor_candidate(Target:address,Anchor:address)
-.decl analyzer_pe_metadata_target_anchor(Target:address,Anchor:address,Offset:number)
-
-analyzer_pe_metadata_target(Target):-
-    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_).
-
-analyzer_pe_metadata_anchor_candidate(Target,Block):-
-    analyzer_pe_metadata_target(Target),
-    code_in_block(Target,Block).
-
-analyzer_pe_metadata_anchor_candidate(Target,Beg):-
-    analyzer_pe_metadata_target(Target),
-    data_segment(Beg,End),
-    Beg <= Target,
-    Target < End.
-
-analyzer_pe_metadata_anchor_candidate(Target,Boundary):-
-    analyzer_pe_metadata_target(Target),
-    data_segment(Beg,End),
-    Beg <= Target,
-    Target < End,
-    analyzer_data_block(Boundary,_,_,_),
-    Beg <= Boundary,
-    Boundary <= Target.
-
-analyzer_pe_metadata_target_anchor(Target,Anchor,Offset):-
-    analyzer_pe_metadata_target(Target),
-    Anchor = max Candidate : {analyzer_pe_metadata_anchor_candidate(Target,Candidate)},
-    Offset = as(Target,number) - as(Anchor,number).
-
-labeled_ea(Anchor):-
-    analyzer_pe_metadata_target_anchor(_,Anchor,_).
-
 // Preserve the trusted subset separately so the GTIRB builder can materialize
 // expressions that live inside a larger descriptor DataBlock.
 .decl analyzer_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)

@@ -5526,13 +5526,18 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
         auto [Node, AtEnd] = T;
         if(gtirb::CodeBlock *CodeBlock = gtirb::dyn_cast_or_null<gtirb::CodeBlock>(Node))
         {
-            Symbol->setReferent(CodeBlock);
+            // Integral symbols ignore AtEnd when computing their address.
+            // Set the flag before attaching the block so setReferent() makes
+            // the observer index the final effective address.  Reversing this
+            // order leaves Module's by-address symbol index stale because
+            // setAtEnd() itself does not notify the observer.
             Symbol->setAtEnd(AtEnd);
+            Symbol->setReferent(CodeBlock);
         }
         else if(gtirb::DataBlock *DataBlock = gtirb::dyn_cast_or_null<gtirb::DataBlock>(Node))
         {
-            Symbol->setReferent(DataBlock);
             Symbol->setAtEnd(AtEnd);
+            Symbol->setReferent(DataBlock);
         }
     }
     // Connect remaining undefined external symbols to `ProxyBlocks'.
@@ -5775,6 +5780,298 @@ void materializePeRuntimeBeginLocalAnchors(gtirb::Context &Context,
               << ", missing positive code block " << MissingPositiveCodeBlock
               << ", ambiguous positive code block " << AmbiguousPositiveCodeBlock
               << std::endl;
+}
+
+// MASM cannot emit two independent labels as one data-definition prefix.  If
+// a shared PDATA Begin/End address has exact .L_ and PD_ symbols attached to
+// the same executable DataBlock, keep the local alias on the real data object
+// and move only PD_ to a zero-sized CodeBlock at the identical ByteInterval
+// offset.  The local alias remains valid in memory operands while PD_ remains
+// valid for PDATA image-relative fields.
+void materializePeRuntimeBeginDataAliasAnchors(
+    gtirb::Context &Context, gtirb::Module &Module,
+    souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() == gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    size_t Added = 0;
+    size_t Reused = 0;
+    size_t MissingSymbol = 0;
+    size_t AmbiguousSymbol = 0;
+    size_t NotSameDataBlock = 0;
+    size_t PositiveCodeConflict = 0;
+    size_t AmbiguousZero = 0;
+    size_t MissingInterval = 0;
+
+    for(auto &Tuple : *Program.getRelation("pe_runtime_begin_data_alias_zero_anchor"))
+    {
+        gtirb::Addr Target;
+        std::string LocalName, PdName;
+        Tuple >> Target >> LocalName >> PdName;
+
+        std::vector<gtirb::Symbol *> LocalSymbols, PdSymbols;
+        for(gtirb::Symbol &Symbol : Module.findSymbols(Target))
+        {
+            if(Symbol.getName() == LocalName)
+            {
+                LocalSymbols.push_back(&Symbol);
+            }
+            if(Symbol.getName() == PdName)
+            {
+                PdSymbols.push_back(&Symbol);
+            }
+        }
+        if(LocalSymbols.empty() || PdSymbols.empty())
+        {
+            ++MissingSymbol;
+            continue;
+        }
+        if(LocalSymbols.size() != 1 || PdSymbols.size() != 1
+           || LocalSymbols.front() == PdSymbols.front())
+        {
+            ++AmbiguousSymbol;
+            continue;
+        }
+
+        gtirb::Symbol *Local = LocalSymbols.front();
+        gtirb::Symbol *Pd = PdSymbols.front();
+        auto *LocalData = Local->getReferent<gtirb::DataBlock>();
+        auto *PdData = Pd->getReferent<gtirb::DataBlock>();
+        if(Local->getAtEnd() || Pd->getAtEnd() || !LocalData || !PdData
+           || LocalData != PdData || LocalData->getSize() == 0
+           || !LocalData->getAddress() || *LocalData->getAddress() != Target)
+        {
+            ++NotSameDataBlock;
+            continue;
+        }
+
+        bool HasPositiveCode = false;
+        gtirb::CodeBlock *Anchor = nullptr;
+        bool MultipleZeros = false;
+        for(gtirb::Node &Node : Module.findBlocksAt(Target))
+        {
+            auto *Code = gtirb::dyn_cast<gtirb::CodeBlock>(&Node);
+            if(!Code)
+            {
+                continue;
+            }
+            if(Code->getSize() != 0)
+            {
+                HasPositiveCode = true;
+            }
+            else if(Anchor)
+            {
+                MultipleZeros = true;
+            }
+            else
+            {
+                Anchor = Code;
+            }
+        }
+        if(HasPositiveCode)
+        {
+            ++PositiveCodeConflict;
+            continue;
+        }
+        if(MultipleZeros)
+        {
+            ++AmbiguousZero;
+            continue;
+        }
+
+        gtirb::ByteInterval *ByteInterval = LocalData->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress()
+           || Target < *ByteInterval->getAddress()
+           || static_cast<uint64_t>(Target - *ByteInterval->getAddress())
+                  > ByteInterval->getSize())
+        {
+            ++MissingInterval;
+            continue;
+        }
+        if(Anchor && Anchor->getByteInterval() != ByteInterval)
+        {
+            ++AmbiguousZero;
+            continue;
+        }
+        if(!Anchor)
+        {
+            const uint64_t Offset =
+                static_cast<uint64_t>(Target - *ByteInterval->getAddress());
+            Anchor = ByteInterval->addBlock<gtirb::CodeBlock>(Context, Offset, 0);
+            ++Added;
+        }
+        else
+        {
+            ++Reused;
+        }
+        Pd->setReferent(Anchor);
+        Pd->setAtEnd(false);
+    }
+
+    std::cerr << "PE runtime Begin data-alias anchors: added " << Added
+              << ", reused " << Reused << ", missing symbol " << MissingSymbol
+              << ", ambiguous symbol " << AmbiguousSymbol
+              << ", not same data block " << NotSameDataBlock
+              << ", positive code conflict " << PositiveCodeConflict
+              << ", ambiguous zero " << AmbiguousZero
+              << ", missing interval " << MissingInterval << std::endl;
+}
+
+// When an EndAddress-only PD_ symbol has no positive CodeBlock ending at its
+// target, retain the executable data bytes and give the PD_ identity a
+// zero-sized code anchor at the same exact ByteInterval offset.  Existing
+// predecessors are deliberately left untouched: changing their ownership is
+// a separate representation policy, not required to preserve the EndAddress.
+void materializePeRuntimeEndPdReferents(gtirb::Context &Context,
+                                        gtirb::Module &Module,
+                                        souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() == gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    size_t SkippedPredecessor = 0;
+    size_t AddedZero = 0;
+    size_t ReusedZero = 0;
+    size_t MissingSymbol = 0;
+    size_t AmbiguousSymbol = 0;
+    size_t NonDataSymbol = 0;
+    size_t AmbiguousPredecessor = 0;
+    size_t AmbiguousZero = 0;
+    size_t MissingInterval = 0;
+
+    for(auto &Tuple : *Program.getRelation("pe_runtime_end_pd_referent"))
+    {
+        gtirb::Addr Target;
+        std::string PdName;
+        Tuple >> Target >> PdName;
+
+        // Only repair the ownership class proven by the final IR: one exact
+        // PD_ symbol currently attached to a positive DataBlock beginning at
+        // this executable EndAddress.
+        std::vector<gtirb::Symbol *> PdSymbols;
+        for(gtirb::Symbol &Symbol : Module.findSymbols(Target))
+        {
+            if(Symbol.getName() == PdName)
+            {
+                PdSymbols.push_back(&Symbol);
+            }
+        }
+        if(PdSymbols.empty())
+        {
+            ++MissingSymbol;
+            continue;
+        }
+        if(PdSymbols.size() != 1)
+        {
+            ++AmbiguousSymbol;
+            continue;
+        }
+
+        gtirb::Symbol *PdSymbol = PdSymbols.front();
+        auto *Data = PdSymbol->getReferent<gtirb::DataBlock>();
+        if(PdSymbol->getAtEnd() || !Data || Data->getSize() == 0 || !Data->getAddress()
+           || *Data->getAddress() != Target)
+        {
+            ++NonDataSymbol;
+            continue;
+        }
+
+        gtirb::CodeBlock *Predecessor = nullptr;
+        bool MultiplePredecessors = false;
+        if(Target != gtirb::Addr(0))
+        {
+            for(gtirb::CodeBlock &Code : Module.findCodeBlocksOn(Target - 1))
+            {
+                const std::optional<gtirb::Addr> Address = Code.getAddress();
+                if(Code.getSize() == 0 || !Address || *Address > Target
+                   || Code.getSize() != static_cast<uint64_t>(Target - *Address))
+                {
+                    continue;
+                }
+                if(Predecessor && Predecessor != &Code)
+                {
+                    MultiplePredecessors = true;
+                }
+                else
+                {
+                    Predecessor = &Code;
+                }
+            }
+        }
+        if(MultiplePredecessors)
+        {
+            ++AmbiguousPredecessor;
+            continue;
+        }
+        if(Predecessor)
+        {
+            ++SkippedPredecessor;
+            continue;
+        }
+
+        gtirb::ByteInterval *ByteInterval = Data->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress()
+           || Target < *ByteInterval->getAddress()
+           || static_cast<uint64_t>(Target - *ByteInterval->getAddress())
+                  > ByteInterval->getSize())
+        {
+            ++MissingInterval;
+            continue;
+        }
+
+        gtirb::CodeBlock *Anchor = nullptr;
+        bool MultipleZeros = false;
+        for(gtirb::Node &Node : Module.findBlocksAt(Target))
+        {
+            auto *Code = gtirb::dyn_cast<gtirb::CodeBlock>(&Node);
+            if(!Code || Code->getSize() != 0)
+            {
+                continue;
+            }
+            if(Anchor || Code->getByteInterval() != ByteInterval)
+            {
+                MultipleZeros = true;
+            }
+            else
+            {
+                Anchor = Code;
+            }
+        }
+        if(MultipleZeros)
+        {
+            ++AmbiguousZero;
+            continue;
+        }
+        if(!Anchor)
+        {
+            const uint64_t Offset =
+                static_cast<uint64_t>(Target - *ByteInterval->getAddress());
+            Anchor = ByteInterval->addBlock<gtirb::CodeBlock>(Context, Offset, 0);
+            ++AddedZero;
+        }
+        else
+        {
+            ++ReusedZero;
+        }
+        PdSymbol->setReferent(Anchor);
+        PdSymbol->setAtEnd(false);
+    }
+
+    std::cerr << "PE runtime End PD zero anchors: skipped predecessor "
+              << SkippedPredecessor << ", added zero " << AddedZero
+              << ", reused zero " << ReusedZero << ", missing symbol "
+              << MissingSymbol << ", ambiguous symbol " << AmbiguousSymbol
+              << ", non-data symbol " << NonDataSymbol
+              << ", ambiguous predecessor " << AmbiguousPredecessor
+              << ", ambiguous zero " << AmbiguousZero
+              << ", missing interval " << MissingInterval << std::endl;
 }
 
 void buildFunctions(gtirb::Module &Module, souffle::SouffleProgram &Program)
@@ -6502,6 +6799,8 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     }
     materializePeRuntimeTargetAnchors(Context, Module, Program);
     materializePeRuntimeBeginLocalAnchors(Context, Module, Program);
+    materializePeRuntimeBeginDataAliasAnchors(Context, Module, Program);
+    materializePeRuntimeEndPdReferents(Context, Module, Program);
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

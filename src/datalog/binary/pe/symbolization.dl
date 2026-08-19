@@ -472,6 +472,46 @@ pe_runtime_pd_target_symbol(Target,Name):-
 .decl pe_runtime_begin_local_zero_anchor(Target:address,Name:symbol)
 .output pe_runtime_begin_local_zero_anchor
 
+.decl pe_runtime_begin_data_alias_zero_anchor(Target:address,LocalName:symbol,PdName:symbol)
+.output pe_runtime_begin_data_alias_zero_anchor
+
+// A PDATA address shared by Begin and End can also be the start of an inline
+// executable data object.  When both the synthesized local alias and exact
+// PD_ identity exist, export the pair for a late same-DataBlock collision
+// check.  Separating the PD_ identity onto a zero-sized CodeBlock keeps the
+// local alias data-addressable while preventing MASM from emitting two labels
+// in one data directive, without changing any bytes.
+pe_runtime_begin_data_alias_zero_anchor(Target,LocalName,PdName):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    pe_runtime_function_begin_target(Target),
+    pe_runtime_function_end_target(Target),
+    inferred_symbol(Target,LocalName,"LOCAL","DEFAULT","NONE","Beg"),
+    LocalName = cat(".L_",@to_string_hex(Target)),
+    pe_runtime_pd_target_symbol(Target,PdName),
+    loaded_section(Beg,End,Section),
+    Beg <= Target,
+    Target < End,
+    section_property(Section,"Executable").
+
+.decl pe_runtime_end_pd_referent(Target:address,Name:symbol)
+.output pe_runtime_end_pd_referent
+
+// An EndAddress that is not also another runtime function's BeginAddress is
+// an exclusive code boundary.  Export its exact PD_ identity so the late pass
+// can add an independent zero-sized code anchor only when no positive
+// CodeBlock already ends at the target.
+pe_runtime_end_pd_referent(Target,Name):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    pe_runtime_function_end_target(Target),
+    !pe_runtime_function_begin_target(Target),
+    pe_runtime_pd_target_symbol(Target,Name),
+    loaded_section(Beg,End,Section),
+    Beg <= Target,
+    Target < End,
+    section_property(Section,"Executable").
+
 pe_runtime_begin_local_zero_anchor(Target,Name):-
     binary_format("PE"),
     !binary_isa("X86"),
@@ -483,6 +523,27 @@ pe_runtime_begin_local_zero_anchor(Target,Name):-
     Beg <= Target,
     Target < End,
     section_property(Section,"Executable").
+
+// When one address is both the end of a preceding runtime function and the
+// beginning of another, a direct branch to that address proves that the local
+// BeginAddress label has its own code identity.  Keep it on the same
+// zero-sized alias anchor without changing either function's real CodeBlock.
+pe_runtime_begin_local_zero_anchor(Target,Name):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    pe_runtime_function_begin_target(Target),
+    pe_runtime_function_end_target(Target),
+    analyzer_direct_jump_xref(From,Target),
+    loaded_section(FromBeg,FromEnd,FromSection),
+    FromBeg <= From,
+    From < FromEnd,
+    section_property(FromSection,"Executable"),
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    TargetBeg <= Target,
+    Target < TargetEnd,
+    section_property(TargetSection,"Executable"),
+    inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+    Name = cat(".L_",@to_string_hex(Target)).
 
 pe_runtime_pd_zero_anchor(Target,Name):-
     pe_runtime_function_unwind_target(Target),

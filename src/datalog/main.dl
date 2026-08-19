@@ -314,6 +314,9 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_strong_flow_target(EA:address)
 .input analyzer_strong_flow_target
 
+.decl analyzer_direct_jump_xref(From:address,Target:address)
+.input analyzer_direct_jump_xref
+
 .decl analyzer_data_xref(From:address,To:address)
 .input analyzer_data_xref
 

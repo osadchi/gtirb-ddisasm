@@ -29,6 +29,7 @@
 #include <initializer_list>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 
 #include "../AuxDataSchema.h"
 #include "../gtirb-decoder/Relations.h"
@@ -6133,11 +6134,10 @@ void materializePeRuntimeBeginFunPdReferents(
               << ", missing interval " << MissingInterval << std::endl;
 }
 
-// When an EndAddress-only PD_ symbol has no positive CodeBlock ending at its
-// target, retain the executable data bytes and give the PD_ identity a
-// zero-sized code anchor at the same exact ByteInterval offset.  Existing
-// predecessors are deliberately left untouched: changing their ownership is
-// a separate representation policy, not required to preserve the EndAddress.
+// Bind an EndAddress-only PD_ identity to the unique positive CodeBlock ending
+// at its target.  If no such predecessor exists, retain the executable data
+// bytes and give the PD_ identity a zero-sized code anchor at the same exact
+// ByteInterval offset.
 void materializePeRuntimeEndPdReferents(gtirb::Context &Context,
                                         gtirb::Module &Module,
                                         souffle::SouffleProgram &Program)
@@ -6148,7 +6148,31 @@ void materializePeRuntimeEndPdReferents(gtirb::Context &Context,
         return;
     }
 
-    size_t SkippedPredecessor = 0;
+    auto CountPointerSymbols = [&Module]() {
+        size_t Count = 0;
+        for([[maybe_unused]] gtirb::Symbol &Symbol : Module.symbols())
+        {
+            ++Count;
+        }
+        return Count;
+    };
+    auto CountAddressSymbols = [&Module]() {
+        size_t Count = 0;
+        for([[maybe_unused]] gtirb::Symbol &Symbol : Module.symbols_by_addr())
+        {
+            ++Count;
+        }
+        return Count;
+    };
+
+    const size_t PointerBefore = CountPointerSymbols();
+    const size_t AddressBefore = CountAddressSymbols();
+    if(PointerBefore != AddressBefore)
+    {
+        throw std::runtime_error("PE runtime End PD input symbol indexes disagree");
+    }
+
+    size_t ReboundPredecessor = 0;
     size_t AddedZero = 0;
     size_t ReusedZero = 0;
     size_t MissingSymbol = 0;
@@ -6157,6 +6181,7 @@ void materializePeRuntimeEndPdReferents(gtirb::Context &Context,
     size_t AmbiguousPredecessor = 0;
     size_t AmbiguousZero = 0;
     size_t MissingInterval = 0;
+    size_t ReindexFailure = 0;
 
     for(auto &Tuple : *Program.getRelation("pe_runtime_end_pd_referent"))
     {
@@ -6224,7 +6249,33 @@ void materializePeRuntimeEndPdReferents(gtirb::Context &Context,
         }
         if(Predecessor)
         {
-            ++SkippedPredecessor;
+            // Symbol::setAtEnd() does not notify Module's multi-index.  Detach
+            // first, establish the final payload while no observer is active,
+            // then reinsert the same Symbol/UUID under its final effective
+            // address.
+            if(!Module.removeSymbol(PdSymbol))
+            {
+                ++ReindexFailure;
+                continue;
+            }
+            PdSymbol->setAtEnd(true);
+            PdSymbol->setReferent(Predecessor);
+            Module.addSymbol(PdSymbol);
+
+            bool IndexedAtTarget = false;
+            for(gtirb::Symbol &Symbol : Module.findSymbols(Target))
+            {
+                if(&Symbol == PdSymbol)
+                {
+                    IndexedAtTarget = true;
+                    break;
+                }
+            }
+            if(!IndexedAtTarget)
+            {
+                ++ReindexFailure;
+            }
+            ++ReboundPredecessor;
             continue;
         }
 
@@ -6276,14 +6327,25 @@ void materializePeRuntimeEndPdReferents(gtirb::Context &Context,
         PdSymbol->setAtEnd(false);
     }
 
-    std::cerr << "PE runtime End PD zero anchors: skipped predecessor "
-              << SkippedPredecessor << ", added zero " << AddedZero
+    const size_t PointerAfter = CountPointerSymbols();
+    const size_t AddressAfter = CountAddressSymbols();
+    std::cerr << "PE runtime End PD referents: predecessor "
+              << ReboundPredecessor << ", added zero " << AddedZero
               << ", reused zero " << ReusedZero << ", missing symbol "
               << MissingSymbol << ", ambiguous symbol " << AmbiguousSymbol
               << ", non-data symbol " << NonDataSymbol
               << ", ambiguous predecessor " << AmbiguousPredecessor
               << ", ambiguous zero " << AmbiguousZero
-              << ", missing interval " << MissingInterval << std::endl;
+              << ", missing interval " << MissingInterval
+              << ", reindex failure " << ReindexFailure
+              << ", symbols before " << PointerBefore << "/" << AddressBefore
+              << ", symbols after " << PointerAfter << "/" << AddressAfter
+              << std::endl;
+    if(ReindexFailure != 0 || PointerAfter != PointerBefore
+       || AddressAfter != AddressBefore || PointerAfter != AddressAfter)
+    {
+        throw std::runtime_error("PE runtime End PD symbol reindex failed");
+    }
 }
 
 void buildFunctions(gtirb::Module &Module, souffle::SouffleProgram &Program)

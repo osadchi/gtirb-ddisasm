@@ -23,7 +23,6 @@
 
 #include "Disassembler.h"
 #include "PeEhMetadata.h"
-#include "PeThrowMetadata.h"
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
@@ -5136,25 +5135,11 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto PeIa32TlsExpressions = convertSortedRelation<VectorByEA<SymbolicExpr>>(
         "pe_ia32_tls_symbolic_expr", Program);
 
-    std::vector<ddisasm::PeThrowCallSite> PeThrowCallSites;
-    for(auto &Tuple : *Program.getRelation("pe_throw_call_root"))
-    {
-        gtirb::Addr Call, Callee, RdxDefinition, ThrowInfo;
-        Tuple >> Call >> Callee >> RdxDefinition >> ThrowInfo;
-        PeThrowCallSites.push_back(ddisasm::PeThrowCallSite{
-            static_cast<uint64_t>(Call), static_cast<uint64_t>(Callee),
-            static_cast<uint64_t>(RdxDefinition),
-            static_cast<uint64_t>(ThrowInfo),
-            ddisasm::PeThrowRdxDefinitionKind::ImageAddressLea, true, false,
-            false});
-    }
-
     auto DataStrings = convertSortedRelation<VectorByEA<StringDataObject>>("string", Program);
     auto SymbolSpecialTypes =
         convertSortedRelation<VectorByEA<SymbolSpecialType>>("symbol_special_encoding", Program);
     auto DataBoundary =
         convertSortedRelation<std::set<gtirb::Addr>>("data_object_boundary", Program);
-    std::map<gtirb::Offset, uint64_t> SymbolicSizes;
     const ddisasm::PeEhMetadata EhMetadata = ddisasm::recoverPeEhMetadata(Module);
     const ddisasm::PeEhIntegrationStats PeEhStats =
         ddisasm::addPeEhBoundariesAndSourceSymbols(
@@ -5170,75 +5155,12 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         std::cerr << std::endl;
     }
-    const ddisasm::PeThrowMetadata ThrowMetadata =
-        ddisasm::recoverPeThrowMetadata(Module, PeThrowCallSites);
-    bool PeThrowExpressionConflict = false;
-    if(ThrowMetadata.Accepted)
-    {
-        for(const ddisasm::PeThrowRvaField &Field : ThrowMetadata.Fields)
-        {
-            if(Field.Target == 0)
-            {
-                continue;
-            }
-            const gtirb::Addr Source(Field.Source);
-            if(SymbolicExprs.find(Source) != SymbolicExprs.end()
-               || SymbolMinusSymbol.find(Source) != SymbolMinusSymbol.end()
-               || AnalyzerImageBaseOffsets.find(Source)
-                      != AnalyzerImageBaseOffsets.end()
-               || PeRuntimeFunctionExpressions.find(Source)
-                      != PeRuntimeFunctionExpressions.end()
-               || AnalyzerDelayImportAbsolute.find(Source)
-                      != AnalyzerDelayImportAbsolute.end()
-               || PeIa32TlsExpressions.find(Source)
-                      != PeIa32TlsExpressions.end())
-            {
-                PeThrowExpressionConflict = true;
-                break;
-            }
-        }
-    }
-    ddisasm::PeThrowIntegrationStats PeThrowStats;
-    if(PeThrowExpressionConflict)
-    {
-        PeThrowStats.Diagnostic =
-            "ThrowInfo source conflicts with a pending Datalog symbolic expression";
-    }
-    else
-    {
-        PeThrowStats = ddisasm::addPeThrowMetadata(
-            Context, Module, ThrowMetadata, DataBoundary, SymbolicSizes);
-    }
-    if(Module.getFileFormat() == gtirb::FileFormat::PE
-       && Module.getISA() == gtirb::ISA::X64)
-    {
-        std::cerr << "PE ThrowInfo metadata: " << ThrowMetadata.Diagnostic;
-        if(ThrowMetadata.Accepted)
-        {
-            std::cerr << ", qualified calls="
-                      << ThrowMetadata.QualifiedCallSites
-                      << ", candidate callees=" << ThrowMetadata.CandidateCallees
-                      << ", candidate roots=" << ThrowMetadata.CandidateRoots
-                      << ", rejected graphs=" << ThrowMetadata.RejectedGraphs
-                      << ", runner-up graphs=" << ThrowMetadata.RunnerUpGraphs
-                      << ", boundary candidates="
-                      << PeThrowStats.BoundaryCandidates
-                      << ", boundaries added=" << PeThrowStats.BoundariesAdded
-                      << ", source symbols=" << PeThrowStats.SourceSymbols
-                      << ", target symbols=" << PeThrowStats.TargetSymbols
-                      << ", expressions=" << PeThrowStats.SymbolicExpressions;
-            if(!PeThrowStats.Applied)
-            {
-                std::cerr << ", integration declined="
-                          << PeThrowStats.Diagnostic;
-            }
-        }
-        std::cerr << std::endl;
-    }
     auto SymbolicExprAttributes = convertSortedRelation<VectorByEA<SymbolicExprAttribute>>(
         "symbolic_expr_attribute", Program);
 
     std::map<gtirb::UUID, std::string> TypesTable;
+
+    std::map<gtirb::Offset, uint64_t> SymbolicSizes;
 
     for(auto &Output : *Program.getRelation("initialized_data_segment"))
     {

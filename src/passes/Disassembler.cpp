@@ -5921,6 +5921,218 @@ void materializePeRuntimeBeginDataAliasAnchors(
               << ", missing interval " << MissingInterval << std::endl;
 }
 
+// Begin-only inferred FUN_ symbols may need a separate PD_ identity without
+// changing the FUN_-based PDATA expression.  Create PD_ only after all names
+// and block ownership have been preflighted: use the exclusive end of one
+// predecessor when it exists, otherwise a zero-sized anchor on the function's
+// own ByteInterval.
+void materializePeRuntimeBeginFunPdReferents(
+    gtirb::Context &Context, gtirb::Module &Module,
+    souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() == gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    size_t PredecessorCreated = 0;
+    size_t ZeroAdded = 0;
+    size_t ZeroReused = 0;
+    size_t ExistingPd = 0;
+    size_t NameCollision = 0;
+    size_t MissingFun = 0;
+    size_t AmbiguousFun = 0;
+    size_t NonPositiveFun = 0;
+    size_t AmbiguousPositive = 0;
+    size_t AmbiguousPredecessor = 0;
+    size_t AmbiguousZero = 0;
+    size_t MissingInterval = 0;
+
+    for(auto &Tuple :
+        *Program.getRelation("pe_runtime_begin_fun_synthetic_pd_referent"))
+    {
+        gtirb::Addr Target;
+        std::string PdName, FunName;
+        Tuple >> Target >> PdName >> FunName;
+
+        std::vector<gtirb::Symbol *> ExistingPdSymbols;
+        for(gtirb::Symbol &Symbol : Module.findSymbols(PdName))
+        {
+            ExistingPdSymbols.push_back(&Symbol);
+        }
+        if(!ExistingPdSymbols.empty())
+        {
+            bool AllAtTarget = true;
+            for(gtirb::Symbol *Symbol : ExistingPdSymbols)
+            {
+                if(!Symbol->getAddress() || *Symbol->getAddress() != Target)
+                {
+                    AllAtTarget = false;
+                }
+            }
+            if(AllAtTarget)
+            {
+                ++ExistingPd;
+            }
+            else
+            {
+                ++NameCollision;
+            }
+            continue;
+        }
+
+        std::vector<gtirb::Symbol *> FunSymbols;
+        for(gtirb::Symbol &Symbol : Module.findSymbols(FunName))
+        {
+            FunSymbols.push_back(&Symbol);
+        }
+        if(FunSymbols.empty())
+        {
+            ++MissingFun;
+            continue;
+        }
+        if(FunSymbols.size() != 1)
+        {
+            ++AmbiguousFun;
+            continue;
+        }
+        gtirb::Symbol *Fun = FunSymbols.front();
+        auto *FunBlock = Fun->getReferent<gtirb::CodeBlock>();
+        if(Fun->getAtEnd() || !Fun->getAddress() || *Fun->getAddress() != Target
+           || !FunBlock || FunBlock->getSize() == 0 || !FunBlock->getAddress()
+           || *FunBlock->getAddress() != Target)
+        {
+            ++NonPositiveFun;
+            continue;
+        }
+
+        gtirb::CodeBlock *Positive = nullptr;
+        bool MultiplePositive = false;
+        gtirb::CodeBlock *Anchor = nullptr;
+        bool MultipleZeros = false;
+        for(gtirb::Node &Node : Module.findBlocksAt(Target))
+        {
+            auto *Code = gtirb::dyn_cast<gtirb::CodeBlock>(&Node);
+            if(!Code)
+            {
+                continue;
+            }
+            if(Code->getSize() == 0)
+            {
+                if(Anchor)
+                {
+                    MultipleZeros = true;
+                }
+                else
+                {
+                    Anchor = Code;
+                }
+            }
+            else if(Positive && Positive != Code)
+            {
+                MultiplePositive = true;
+            }
+            else
+            {
+                Positive = Code;
+            }
+        }
+        if(MultiplePositive || Positive != FunBlock)
+        {
+            ++AmbiguousPositive;
+            continue;
+        }
+        if(MultipleZeros)
+        {
+            ++AmbiguousZero;
+            continue;
+        }
+
+        gtirb::CodeBlock *Predecessor = nullptr;
+        bool MultiplePredecessors = false;
+        if(Target != gtirb::Addr(0))
+        {
+            for(gtirb::CodeBlock &Code : Module.findCodeBlocksOn(Target - 1))
+            {
+                const std::optional<gtirb::Addr> Address = Code.getAddress();
+                if(Code.getSize() == 0 || !Address || *Address > Target
+                   || Code.getSize() != static_cast<uint64_t>(Target - *Address))
+                {
+                    continue;
+                }
+                if(Predecessor && Predecessor != &Code)
+                {
+                    MultiplePredecessors = true;
+                }
+                else
+                {
+                    Predecessor = &Code;
+                }
+            }
+        }
+        if(MultiplePredecessors)
+        {
+            ++AmbiguousPredecessor;
+            continue;
+        }
+        if(Predecessor && Anchor)
+        {
+            ++AmbiguousZero;
+            continue;
+        }
+
+        gtirb::ByteInterval *FunInterval = FunBlock->getByteInterval();
+        if(!FunInterval || !FunInterval->getAddress()
+           || Target < *FunInterval->getAddress()
+           || static_cast<uint64_t>(Target - *FunInterval->getAddress())
+                  > FunInterval->getSize())
+        {
+            ++MissingInterval;
+            continue;
+        }
+        if(Anchor && Anchor->getByteInterval() != FunInterval)
+        {
+            ++AmbiguousZero;
+            continue;
+        }
+
+        if(Predecessor)
+        {
+            gtirb::Symbol *Pd = Module.addSymbol(Context, PdName);
+            Pd->setAtEnd(true);
+            Pd->setReferent(Predecessor);
+            ++PredecessorCreated;
+            continue;
+        }
+        if(!Anchor)
+        {
+            const uint64_t Offset =
+                static_cast<uint64_t>(Target - *FunInterval->getAddress());
+            Anchor = FunInterval->addBlock<gtirb::CodeBlock>(Context, Offset, 0);
+            ++ZeroAdded;
+        }
+        else
+        {
+            ++ZeroReused;
+        }
+        gtirb::Symbol *Pd = Module.addSymbol(Context, PdName);
+        Pd->setAtEnd(false);
+        Pd->setReferent(Anchor);
+    }
+
+    std::cerr << "PE runtime Begin FUN synthetic PD: predecessor "
+              << PredecessorCreated << ", added zero " << ZeroAdded
+              << ", reused zero " << ZeroReused << ", existing PD "
+              << ExistingPd << ", name collision " << NameCollision
+              << ", missing FUN " << MissingFun << ", ambiguous FUN "
+              << AmbiguousFun << ", non-positive FUN " << NonPositiveFun
+              << ", ambiguous positive " << AmbiguousPositive
+              << ", ambiguous predecessor " << AmbiguousPredecessor
+              << ", ambiguous zero " << AmbiguousZero
+              << ", missing interval " << MissingInterval << std::endl;
+}
+
 // When an EndAddress-only PD_ symbol has no positive CodeBlock ending at its
 // target, retain the executable data bytes and give the PD_ identity a
 // zero-sized code anchor at the same exact ByteInterval offset.  Existing
@@ -6800,6 +7012,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     materializePeRuntimeTargetAnchors(Context, Module, Program);
     materializePeRuntimeBeginLocalAnchors(Context, Module, Program);
     materializePeRuntimeBeginDataAliasAnchors(Context, Module, Program);
+    materializePeRuntimeBeginFunPdReferents(Context, Module, Program);
     materializePeRuntimeEndPdReferents(Context, Module, Program);
 }
 

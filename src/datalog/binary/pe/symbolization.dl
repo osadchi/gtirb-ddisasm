@@ -475,6 +475,28 @@ pe_runtime_pd_target_symbol(Target,Name):-
 .decl pe_runtime_begin_data_alias_zero_anchor(Target:address,LocalName:symbol,PdName:symbol)
 .output pe_runtime_begin_data_alias_zero_anchor
 
+.decl pe_runtime_begin_fun_synthetic_pd_referent(Target:address,PdName:symbol,FunName:symbol)
+.output pe_runtime_begin_fun_synthetic_pd_referent
+
+// A Begin-only inferred FUN_ can still need an independent PD_ identity for
+// source-level runtime metadata ownership.  Export only targets for which no
+// other PE metadata rule already requires PD_; the late pass creates the name
+// atomically after final block construction and never changes PDATA operands.
+pe_runtime_begin_fun_synthetic_pd_referent(Target,PdName,FunName):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    pe_runtime_function_begin_target(Target),
+    !pe_runtime_function_end_target(Target),
+    pe_runtime_inferred_function_symbol(Target,FunName),
+    !pe_runtime_required_pd_target(Target),
+    loaded_section(Beg,End,Section),
+    Beg <= Target,
+    Target < End,
+    section_property(Section,"Executable"),
+    base_address(ImageBase),
+    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
+    PdName = cat("PD_",@to_string_hex32_upper(Rva)).
+
 // A PDATA address shared by Begin and End can also be the start of an inline
 // executable data object.  When both the synthesized local alias and exact
 // PD_ identity exist, export the pair for a late same-DataBlock collision

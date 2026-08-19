@@ -295,6 +295,7 @@ analyzer_ida_procedure_candidate(EA):-
 // so PE rules can require an exact loader relocation before promotion.
 .decl analyzer_defined_data_pointer_slot_section(EA:address,Value:address,Size:unsigned,Section:symbol)
 .input analyzer_defined_data_pointer_slot_section
+.output analyzer_defined_data_pointer_slot_section
 
 .decl analyzer_image_base_offset(EA:address,Value:address,Size:unsigned)
 .input analyzer_image_base_offset
@@ -397,6 +398,21 @@ analyzer_ida_aligned_double_candidate(EA):-
 // data-run relations, this fact never crosses a subsequent listing item.
 .decl analyzer_ida_exact_data_item(EA:address,Size:unsigned)
 .input analyzer_ida_exact_data_item
+
+// Exact IDA grammar for an inline PE64 DWORD RVA jump table.  The listing
+// reader emits these tuples only after matching one unique load to one unique
+// definition with Count ordered `dd offset` entries and one common reference.
+.decl analyzer_ida_inline_rva_jump_table_entry(Jump:address,Index:unsigned,Count:unsigned,Reference:address,Destination:address)
+.input analyzer_ida_inline_rva_jump_table_entry
+
+// Intrinsic targets from the fail-closed MSVC FH4 decoder.  These are loaded
+// before the fixed point so normal block splitting and data partitioning own
+// the resulting topology instead of a late C++ repair.
+.decl pe_eh_code_target(EA:address)
+.input pe_eh_code_target
+
+.decl pe_eh_data_target(EA:address)
+.input pe_eh_data_target
 
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target

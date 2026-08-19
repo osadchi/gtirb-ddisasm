@@ -41,9 +41,9 @@ namespace ddisasm
     ///  * that definition is an image-address LEA whose value is ThrowInfo; and
     ///  * no call or RDX/EDX write occurs between the definition and Call.
     ///
-    /// A later Souffle/decoder integration can fill this structure from a compact
-    /// output relation without making this PE metadata decoder depend on Souffle
-    /// or on a second instruction decoder.
+    /// A caller may fill this structure from compact instruction evidence
+    /// without making the PE metadata graph decoder depend on Souffle or on an
+    /// analyzer-specific control-flow model.
     struct PeThrowCallSite
     {
         uint64_t Call{0};

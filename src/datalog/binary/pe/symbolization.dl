@@ -464,6 +464,26 @@ pe_runtime_pd_target_symbol(Target,Name):-
 .decl pe_runtime_pd_zero_anchor(Target:address,Name:symbol)
 .output pe_runtime_pd_zero_anchor
 
+// A synthesized local label at a PDATA BeginAddress is a distinct alias of
+// the runtime-function identity.  Keep that alias on a zero-sized code anchor
+// so the real CodeBlock retains FUN_/PD_ ownership.  This changes no bytes or
+// control-flow topology and gives the local label an independent referent that
+// remains attached to the same ByteInterval offset during relayout.
+.decl pe_runtime_begin_local_zero_anchor(Target:address,Name:symbol)
+.output pe_runtime_begin_local_zero_anchor
+
+pe_runtime_begin_local_zero_anchor(Target,Name):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    pe_runtime_function_begin_target(Target),
+    !pe_runtime_function_end_target(Target),
+    inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+    Name = cat(".L_",@to_string_hex(Target)),
+    loaded_section(Beg,End,Section),
+    Beg <= Target,
+    Target < End,
+    section_property(Section,"Executable").
+
 pe_runtime_pd_zero_anchor(Target,Name):-
     pe_runtime_function_unwind_target(Target),
     pe_runtime_pd_target_symbol(Target,Name),

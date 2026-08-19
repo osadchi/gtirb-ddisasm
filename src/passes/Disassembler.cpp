@@ -5670,6 +5670,113 @@ void materializePeRuntimeTargetAnchors(gtirb::Context &Context,
               << MissingSymbol << std::endl;
 }
 
+// PDATA BeginAddress labels synthesized as .L_<VA> are aliases, not the
+// primary identity of the real code block.  Give only that local alias an
+// independent zero-sized referent at the exact positive CodeBlock start.  The
+// operation does not split bytes, alter CFG edges, or change function
+// membership.
+void materializePeRuntimeBeginLocalAnchors(gtirb::Context &Context,
+                                           gtirb::Module &Module,
+                                           souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() == gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    size_t Added = 0;
+    size_t Reused = 0;
+    size_t MissingSymbol = 0;
+    size_t MissingPositiveCodeBlock = 0;
+    size_t AmbiguousPositiveCodeBlock = 0;
+
+    for(auto &Tuple : *Program.getRelation("pe_runtime_begin_local_zero_anchor"))
+    {
+        gtirb::Addr Target;
+        std::string LocalName;
+        Tuple >> Target >> LocalName;
+
+        // Snapshot before changing referents because setReferent() updates the
+        // module's address index.
+        std::vector<gtirb::Symbol *> LocalSymbols;
+        for(gtirb::Symbol &Symbol : Module.findSymbols(Target))
+        {
+            if(Symbol.getName() == LocalName)
+            {
+                LocalSymbols.push_back(&Symbol);
+            }
+        }
+        if(LocalSymbols.empty())
+        {
+            ++MissingSymbol;
+            continue;
+        }
+
+        gtirb::CodeBlock *Positive = nullptr;
+        gtirb::CodeBlock *Anchor = nullptr;
+        bool AmbiguousPositive = false;
+        for(gtirb::Node &Node : Module.findBlocksAt(Target))
+        {
+            auto *Code = gtirb::dyn_cast<gtirb::CodeBlock>(&Node);
+            if(!Code)
+            {
+                continue;
+            }
+            if(Code->getSize() == 0)
+            {
+                Anchor = Code;
+            }
+            else if(Positive)
+            {
+                AmbiguousPositive = true;
+            }
+            else
+            {
+                Positive = Code;
+            }
+        }
+
+        if(AmbiguousPositive)
+        {
+            ++AmbiguousPositiveCodeBlock;
+            continue;
+        }
+        if(!Positive || !Positive->getByteInterval()
+           || !Positive->getByteInterval()->getAddress()
+           || Target < *Positive->getByteInterval()->getAddress())
+        {
+            ++MissingPositiveCodeBlock;
+            continue;
+        }
+
+        if(!Anchor)
+        {
+            gtirb::ByteInterval *ByteInterval = Positive->getByteInterval();
+            const uint64_t Offset =
+                static_cast<uint64_t>(Target - *ByteInterval->getAddress());
+            Anchor = ByteInterval->addBlock<gtirb::CodeBlock>(Context, Offset, 0);
+            ++Added;
+        }
+        else
+        {
+            ++Reused;
+        }
+
+        for(gtirb::Symbol *Symbol : LocalSymbols)
+        {
+            Symbol->setReferent(Anchor);
+            Symbol->setAtEnd(false);
+        }
+    }
+
+    std::cerr << "PE runtime Begin local anchors: added " << Added << ", reused "
+              << Reused << ", missing symbol " << MissingSymbol
+              << ", missing positive code block " << MissingPositiveCodeBlock
+              << ", ambiguous positive code block " << AmbiguousPositiveCodeBlock
+              << std::endl;
+}
+
 void buildFunctions(gtirb::Module &Module, souffle::SouffleProgram &Program)
 {
     std::map<gtirb::UUID, std::set<gtirb::UUID>> FunctionEntries;
@@ -6394,6 +6501,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
         shiftThumbBlocks(Module);
     }
     materializePeRuntimeTargetAnchors(Context, Module, Program);
+    materializePeRuntimeBeginLocalAnchors(Context, Module, Program);
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

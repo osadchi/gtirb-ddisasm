@@ -1720,11 +1720,25 @@ dense_code_block_heuristic(Block,[Size,"analyzer code"]):-
 
 dense_code_block_heuristic(Block,[Size,"analyzer flow target"]):-
     unresolved_block(Block,"code",Size),
-    analyzer_flow_target(Block).
+    analyzer_flow_target(Block),
+    !analyzer_strong_flow_target(Block).
 
-dense_code_block_heuristic(Block,[Size,"analyzer strong flow target"]):-
+// Strong targets are also ordinary analyzer flow targets. Emit one points
+// tuple carrying the sum of both configured weights instead of duplicating
+// two high-cardinality dense heuristics and two block_points tuples.
+block_points(Block,"code",Size,0,FlowWeight + StrongWeight,
+             "analyzer strong flow target"):-
     unresolved_block(Block,"code",Size),
-    analyzer_strong_flow_target(Block).
+    analyzer_strong_flow_target(Block),
+    analyzer_flow_target(Block),
+    heuristic_weight("analyzer flow target",SIMPLE_WEIGHT,FlowWeight),
+    heuristic_weight("analyzer strong flow target",SIMPLE_WEIGHT,StrongWeight).
+
+block_points(Block,"code",Size,0,StrongWeight,"analyzer strong flow target"):-
+    unresolved_block(Block,"code",Size),
+    analyzer_strong_flow_target(Block),
+    !analyzer_flow_target(Block),
+    heuristic_weight("analyzer strong flow target",SIMPLE_WEIGHT,StrongWeight).
 
 // Both analyzers decoded the same instruction at this address, and Ghidra
 // places it in a function body.  Apply this only to unresolved code/data

@@ -6447,19 +6447,29 @@ std::map<gtirb::Addr, std::string> getPltBlocks(gtirb::Module &Module,
 void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SouffleProgram &Program)
 {
     auto &Cfg = Module.getIR()->getCFG();
+    std::optional<gtirb::Addr> LastSourceAddress;
+    const gtirb::CodeBlock *LastSourceBlock = nullptr;
+    auto FindSourceBlock = [&](gtirb::Addr Address) -> const gtirb::CodeBlock * {
+        if(!LastSourceAddress || *LastSourceAddress != Address)
+        {
+            LastSourceAddress = Address;
+            auto Blocks = Module.findCodeBlocksOn(Address);
+            LastSourceBlock = Blocks.empty() ? nullptr : &*Blocks.begin();
+        }
+        return LastSourceBlock;
+    };
     for(auto &Output : *Program.getRelation("cfg_edge"))
     {
         gtirb::Addr SrcAddr, DestAddr;
         std::string Conditional, Indirect, Type;
         Output >> SrcAddr >> DestAddr >> Conditional >> Indirect >> Type;
 
-        auto SrcBlocks = Module.findCodeBlocksOn(SrcAddr);
+        const gtirb::CodeBlock *Src = FindSourceBlock(SrcAddr);
         auto DestBlocks = Module.findCodeBlocksOn(DestAddr);
-        if(SrcBlocks.empty() || DestBlocks.empty())
+        if(!Src || DestBlocks.empty())
         {
             continue;
         }
-        const gtirb::CodeBlock *Src = &*SrcBlocks.begin();
         const gtirb::CodeBlock *Dest = &*DestBlocks.begin();
 
         auto IsConditional = Conditional == "true" ? gtirb::ConditionalEdge::OnTrue
@@ -6472,17 +6482,18 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         Cfg[*E] = std::make_tuple(IsConditional, IsIndirect, edgeType);
     }
     auto *TopBlock = Module.addProxyBlock(Context);
+    LastSourceAddress.reset();
+    LastSourceBlock = nullptr;
     for(auto &Output : *Program.getRelation("cfg_edge_to_top"))
     {
         gtirb::Addr SrcAddr;
         std::string Conditional, Type;
         Output >> SrcAddr >> Conditional >> Type;
-        auto SrcBlocks = Module.findCodeBlocksOn(SrcAddr);
-        if(SrcBlocks.empty())
+        const gtirb::CodeBlock *Src = FindSourceBlock(SrcAddr);
+        if(!Src)
         {
             continue;
         }
-        const gtirb::CodeBlock *Src = &*SrcBlocks.begin();
         auto isConditional = Conditional == "true" ? gtirb::ConditionalEdge::OnTrue
                                                    : gtirb::ConditionalEdge::OnFalse;
         gtirb::EdgeType EdgeType = getEdgeType(Type);
@@ -6490,6 +6501,8 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         Cfg[*E] = std::make_tuple(isConditional, gtirb::DirectEdge::IsIndirect, EdgeType);
     }
     auto PltBlocks = getPltBlocks(Module, Program);
+    LastSourceAddress.reset();
+    LastSourceBlock = nullptr;
     for(auto &T : *Program.getRelation("cfg_edge_to_symbol"))
     {
         gtirb::Addr EA;
@@ -6497,12 +6510,11 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         std::string Conditional, Indirect, Type;
         T >> EA >> Name >> Conditional >> Indirect >> Type;
 
-        auto CodeBlocks = Module.findCodeBlocksOn(EA);
-        if(CodeBlocks.empty())
+        const gtirb::CodeBlock *CodeBlock = FindSourceBlock(EA);
+        if(!CodeBlock)
         {
             continue;
         }
-        const gtirb::CodeBlock *CodeBlock = &*CodeBlocks.begin();
         auto It = Module.findSymbols(Name);
         if(It.empty())
         {

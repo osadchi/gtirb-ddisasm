@@ -23,6 +23,7 @@
 #include <fcntl.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -60,6 +61,18 @@
 
 namespace fs = boost::filesystem;
 namespace po = boost::program_options;
+
+static void configureOpenMpWaitPolicy()
+{
+#if defined(_WIN32)
+    // LLVM's OpenMP runtime otherwise keeps workers spinning after each of the
+    // many short generated Datalog regions. Preserve an explicit user choice.
+    if(std::getenv("KMP_BLOCKTIME") == nullptr)
+    {
+        _putenv_s("KMP_BLOCKTIME", "0");
+    }
+#endif
+}
 
 static bool isStdoutATerminal()
 {
@@ -126,6 +139,8 @@ static void checkOutputParamIsWritable(const po::variables_map &Vars, const std:
 
 int main(int argc, char **argv)
 {
+    configureOpenMpWaitPolicy();
+
     registerAuxDataTypes();
     registerDatalogLoaders();
     gtirb_pprint::registerPrettyPrinters();

@@ -5459,6 +5459,8 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
             IntegralSymbolWarningSamples.push_back(Symbol.getName());
         }
     };
+    std::optional<gtirb::Addr> LastExactBlockAddress;
+    gtirb::Node *LastExactBlock = nullptr;
     for(auto &Symbol : Module.symbols_by_addr())
     {
         if(Symbol.getAddress())
@@ -5475,10 +5477,15 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
             else
             {
-                if(auto BlockIt = Module.findBlocksAt(Addr); !BlockIt.empty())
+                if(!LastExactBlockAddress || *LastExactBlockAddress != Addr)
                 {
-                    gtirb::Node &Block = BlockIt.front();
-                    ConnectToBlock[&Symbol] = {&Block, false};
+                    LastExactBlockAddress = Addr;
+                    auto Blocks = Module.findBlocksAt(Addr);
+                    LastExactBlock = Blocks.empty() ? nullptr : &Blocks.front();
+                }
+                if(LastExactBlock)
+                {
+                    ConnectToBlock[&Symbol] = {LastExactBlock, false};
                     continue;
                 }
 

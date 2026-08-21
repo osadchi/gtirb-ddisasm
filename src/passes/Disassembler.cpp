@@ -5449,6 +5449,16 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
 
     std::map<gtirb::Symbol *, std::tuple<gtirb::Node *, bool>> ConnectToBlock;
+    size_t IntegralSymbolWarnings = 0;
+    std::vector<std::string> IntegralSymbolWarningSamples;
+    constexpr size_t MaxIntegralSymbolWarningSamples = 5;
+    auto RecordIntegralSymbolWarning = [&](const gtirb::Symbol &Symbol) {
+        ++IntegralSymbolWarnings;
+        if(IntegralSymbolWarningSamples.size() < MaxIntegralSymbolWarningSamples)
+        {
+            IntegralSymbolWarningSamples.push_back(Symbol.getName());
+        }
+    };
     for(auto &Symbol : Module.symbols_by_addr())
     {
         if(Symbol.getAddress())
@@ -5489,8 +5499,7 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 gtirb::CodeBlock &Block = It.front();
                 if(Addr > *Block.getAddress())
                 {
-                    std::cerr << "WARNING: Found integral symbol pointing into existing block:"
-                              << Symbol.getName() << std::endl;
+                    RecordIntegralSymbolWarning(Symbol);
                     continue;
                 }
             }
@@ -5499,8 +5508,7 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 gtirb::DataBlock &Block = It.front();
                 if(Addr > *Block.getAddress())
                 {
-                    std::cerr << "WARNING: Found integral symbol pointing into existing block: "
-                              << Symbol.getName() << std::endl;
+                    RecordIntegralSymbolWarning(Symbol);
                     continue;
                 }
             }
@@ -5521,6 +5529,21 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 }
             }
         }
+    }
+    if(IntegralSymbolWarnings != 0)
+    {
+        std::cerr << "WARNING: Found " << IntegralSymbolWarnings
+                  << " integral symbols pointing into existing blocks";
+        if(!IntegralSymbolWarningSamples.empty())
+        {
+            std::cerr << " (samples:";
+            for(const std::string &Name : IntegralSymbolWarningSamples)
+            {
+                std::cerr << ' ' << Name;
+            }
+            std::cerr << ')';
+        }
+        std::cerr << '\n';
     }
     for(auto [Symbol, T] : ConnectToBlock)
     {

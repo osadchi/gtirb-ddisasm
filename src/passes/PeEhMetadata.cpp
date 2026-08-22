@@ -1203,6 +1203,11 @@ PeEhIntegrationStats addPeEhMetadata(
     {
         if(Symbol.getAtEnd() || !Symbol.getAddress())
             continue;
+        // PD_ identities describe PE runtime-function topology.  They are
+        // valid referents, but not stable anchors for unrelated FH4 RVAs:
+        // prefer the ordinary local/function identity that preceded them.
+        if(Symbol.getName().rfind("PD_", 0) == 0)
+            continue;
         gtirb::Section *Owner = nullptr;
         bool Ambiguous = false;
         for(gtirb::Section &Section : Module.findSectionsOn(*Symbol.getAddress()))
@@ -1275,7 +1280,10 @@ PeEhIntegrationStats addPeEhMetadata(
     for(uint64_t Target : Targets)
     {
         const auto Symbols = exactSymbols(Module, Target);
-        if(Symbols.empty())
+        auto Exact = std::find_if(Symbols.begin(), Symbols.end(), [](const auto *Symbol) {
+            return Symbol->getName().rfind("PD_", 0) != 0;
+        });
+        if(Exact == Symbols.end())
         {
             if(auto Anchor = PrecedingAnchor(Target))
                 TargetAnchors.emplace(Target, *Anchor);
@@ -1284,7 +1292,7 @@ PeEhIntegrationStats addPeEhMetadata(
         }
         else
         {
-            TargetAnchors.emplace(Target, ExpressionAnchor{Symbols.front(), 0});
+            TargetAnchors.emplace(Target, ExpressionAnchor{*Exact, 0});
         }
     }
     for(uint64_t Address : LabelsToAdd)

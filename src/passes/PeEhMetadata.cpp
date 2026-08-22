@@ -751,14 +751,26 @@ bool isExpectedExpression(const gtirb::SymbolicExpression &Expression, uint64_t 
                           const gtirb::Symbol *ImageBaseSymbol)
 {
     const auto *Value = std::get_if<gtirb::SymAddrAddr>(&Expression);
-    if(!Value || Value->Scale != 1 || Value->Offset != 0 || !Value->Attributes.empty()
+    if(!Value || Value->Scale != 1 || !Value->Attributes.empty()
        || !Value->Sym1 || !Value->Sym2 || Value->Sym2 != ImageBaseSymbol)
     {
         return false;
     }
     const auto TargetAddress = Value->Sym1->getAddress();
-    return TargetAddress && static_cast<uint64_t>(*TargetAddress) == Target;
+    if(!TargetAddress)
+    {
+        return false;
+    }
+    const int64_t Resolved = static_cast<int64_t>(static_cast<uint64_t>(*TargetAddress))
+                           + Value->Offset;
+    return Resolved >= 0 && static_cast<uint64_t>(Resolved) == Target;
 }
+
+struct ExpressionAnchor
+{
+    gtirb::Symbol *Symbol{nullptr};
+    int64_t Offset{0};
+};
 
 struct ExpressionPlan
 {
@@ -1170,8 +1182,89 @@ PeEhIntegrationStats addPeEhMetadata(
             ExpressionPlan{&Field, Location->Interval, Location->Offset, Key, Existing});
     }
 
+    struct AddressedSymbol
+    {
+        uint64_t Address{0};
+        gtirb::Symbol *Symbol{nullptr};
+    };
+    auto SymbolRank = [](const std::string &Name) {
+        if(Name.rfind(".L_", 0) == 0)
+            return 0;
+        if(Name.rfind("FUN_", 0) == 0)
+            return 1;
+        if(Name.rfind("PD_", 0) == 0)
+            return 2;
+        if(Name.rfind("$L_", 0) == 0)
+            return 3;
+        return 4;
+    };
+    std::map<gtirb::UUID, std::vector<AddressedSymbol>> SymbolsBySection;
+    for(gtirb::Symbol &Symbol : Module.symbols())
+    {
+        if(Symbol.getAtEnd() || !Symbol.getAddress())
+            continue;
+        gtirb::Section *Owner = nullptr;
+        bool Ambiguous = false;
+        for(gtirb::Section &Section : Module.findSectionsOn(*Symbol.getAddress()))
+        {
+            if(Owner && Owner != &Section)
+                Ambiguous = true;
+            else
+                Owner = &Section;
+        }
+        if(Owner && !Ambiguous)
+        {
+            SymbolsBySection[Owner->getUUID()].push_back(
+                {static_cast<uint64_t>(*Symbol.getAddress()), &Symbol});
+        }
+    }
+    for(auto &[Section, Symbols] : SymbolsBySection)
+    {
+        std::sort(Symbols.begin(), Symbols.end(), [&](const AddressedSymbol &Left,
+                                                      const AddressedSymbol &Right) {
+            if(Left.Address != Right.Address)
+                return Left.Address < Right.Address;
+            const int LeftRank = SymbolRank(Left.Symbol->getName());
+            const int RightRank = SymbolRank(Right.Symbol->getName());
+            if(LeftRank != RightRank)
+                return LeftRank < RightRank;
+            return Left.Symbol->getName() < Right.Symbol->getName();
+        });
+    }
+
+    auto PrecedingAnchor = [&](uint64_t Target) -> std::optional<ExpressionAnchor> {
+        gtirb::Section *Owner = nullptr;
+        bool Ambiguous = false;
+        for(gtirb::Section &Section : Module.findSectionsOn(gtirb::Addr(Target)))
+        {
+            if(Owner && Owner != &Section)
+                Ambiguous = true;
+            else
+                Owner = &Section;
+        }
+        if(!Owner || Ambiguous)
+            return std::nullopt;
+        auto Found = SymbolsBySection.find(Owner->getUUID());
+        if(Found == SymbolsBySection.end())
+            return std::nullopt;
+        auto It = std::lower_bound(
+            Found->second.begin(), Found->second.end(), Target,
+            [](const AddressedSymbol &Candidate, uint64_t Address) {
+                return Candidate.Address < Address;
+            });
+        if(It == Found->second.begin())
+            return std::nullopt;
+        const uint64_t Address = std::prev(It)->Address;
+        auto First = std::lower_bound(
+            Found->second.begin(), It, Address,
+            [](const AddressedSymbol &Candidate, uint64_t Value) {
+                return Candidate.Address < Value;
+            });
+        return ExpressionAnchor{First->Symbol, static_cast<int64_t>(Target - Address)};
+    };
+
     std::set<uint64_t> LabelsToAdd;
-    std::map<uint64_t, gtirb::Symbol *> TargetSymbols;
+    std::map<uint64_t, ExpressionAnchor> TargetAnchors;
     for(uint64_t Source : Sources)
     {
         if(exactSymbols(Module, Source).empty())
@@ -1184,11 +1277,14 @@ PeEhIntegrationStats addPeEhMetadata(
         const auto Symbols = exactSymbols(Module, Target);
         if(Symbols.empty())
         {
-            LabelsToAdd.insert(Target);
+            if(auto Anchor = PrecedingAnchor(Target))
+                TargetAnchors.emplace(Target, *Anchor);
+            else
+                LabelsToAdd.insert(Target);
         }
         else
         {
-            TargetSymbols.emplace(Target, Symbols.front());
+            TargetAnchors.emplace(Target, ExpressionAnchor{Symbols.front(), 0});
         }
     }
     for(uint64_t Address : LabelsToAdd)
@@ -1217,17 +1313,17 @@ PeEhIntegrationStats addPeEhMetadata(
             ++Stats.SourceSymbols;
             if(Targets.count(Source) != 0)
             {
-                TargetSymbols.emplace(Source, Symbol);
+                TargetAnchors.emplace(Source, ExpressionAnchor{Symbol, 0});
             }
         }
     }
     for(uint64_t Target : Targets)
     {
-        if(TargetSymbols.find(Target) == TargetSymbols.end())
+        if(TargetAnchors.find(Target) == TargetAnchors.end())
         {
             gtirb::Symbol *Symbol =
                 Module.addSymbol(Context, gtirb::Addr(Target), peEhSourceLabel(Target));
-            TargetSymbols.emplace(Target, Symbol);
+            TargetAnchors.emplace(Target, ExpressionAnchor{Symbol, 0});
             ++Stats.TargetSymbols;
         }
     }
@@ -1239,9 +1335,10 @@ PeEhIntegrationStats addPeEhMetadata(
             ++Stats.ExistingSymbolicExpressions;
             continue;
         }
+        const ExpressionAnchor &Anchor = TargetAnchors.at(Plan.Field->Target);
         Plan.Interval->addSymbolicExpression<gtirb::SymAddrAddr>(
-            Plan.Offset, int64_t{1}, int64_t{0}, TargetSymbols.at(Plan.Field->Target),
-            ImageBaseSymbol, gtirb::SymAttributeSet{});
+            Plan.Offset, int64_t{1}, Anchor.Offset, Anchor.Symbol, ImageBaseSymbol,
+            gtirb::SymAttributeSet{});
         ++Stats.SymbolicExpressions;
     }
 

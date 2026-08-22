@@ -26,16 +26,53 @@
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
+#include <chrono>
 #include <initializer_list>
+#include <iostream>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 #include "../AuxDataSchema.h"
 #include "../gtirb-decoder/Relations.h"
 
 using ImmOp = int64_t;
 using IndirectOp = relations::IndirectOp;
+
+class TransformStageTimer
+{
+public:
+    explicit TransformStageTimer(std::string StageName, std::optional<size_t> TupleCount = {})
+        : Name(std::move(StageName)), Start(std::chrono::steady_clock::now())
+    {
+        std::cerr << "TRANSFORM_STAGE_BEGIN " << Name;
+        if(TupleCount)
+        {
+            std::cerr << " tuples=" << *TupleCount;
+        }
+        std::cerr << "\n";
+    }
+
+    ~TransformStageTimer()
+    {
+        const auto Elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - Start);
+        std::cerr << "TRANSFORM_STAGE_END " << Name << " [" << Elapsed.count() << "ms]\n";
+    }
+
+private:
+    std::string Name;
+    std::chrono::steady_clock::time_point Start;
+};
+
+template <typename Function>
+static void runTransformStage(const char *Name, Function &&Fn)
+{
+    TransformStageTimer Timer(Name);
+    std::forward<Function>(Fn)();
+}
 
 souffle::tuple &operator>>(souffle::tuple &t, gtirb::Addr &ea)
 {
@@ -301,6 +338,7 @@ void purgeRelations(souffle::SouffleProgram &Program,
     {
         if(souffle::Relation *Relation = Program.getRelation(Name))
         {
+            TransformStageTimer Timer(std::string("purgeRelations:") + Name, Relation->size());
             Relation->purge();
         }
     }
@@ -7041,43 +7079,56 @@ void removePreviousModuleContent(gtirb::Module &Module)
 void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                        souffle::SouffleProgram &Program, bool SelfDiagnose)
 {
-    removeSectionSymbols(Context, Module);
-    removeEntryPoint(Module);
-    removePreviousModuleContent(Module);
-    buildInferredSymbols(Context, Module, Program);
+    TransformStageTimer TotalTimer("disassembleModule");
+    runTransformStage("removeSectionSymbols", [&] { removeSectionSymbols(Context, Module); });
+    runTransformStage("removeEntryPoint", [&] { removeEntryPoint(Module); });
+    runTransformStage("removePreviousModuleContent", [&] { removePreviousModuleContent(Module); });
+    runTransformStage("buildInferredSymbols",
+                      [&] { buildInferredSymbols(Context, Module, Program); });
     purgeRelations(Program, {"inferred_symbol", "abi_intrinsic"});
-    buildSymbolForwarding(Context, Module, Program);
+    runTransformStage("buildSymbolForwarding",
+                      [&] { buildSymbolForwarding(Context, Module, Program); });
     purgeRelations(Program, {"copy_relocated_symbol"});
     purgeRelations(Program, {"refined_block"});
-    buildCodeBlocks(Context, Module, Program);
+    runTransformStage("buildCodeBlocks", [&] { buildCodeBlocks(Context, Module, Program); });
     purgeRelations(Program, {"block_information"});
-    buildDataBlocks(Context, Module, Program);
+    runTransformStage("buildDataBlocks", [&] { buildDataBlocks(Context, Module, Program); });
     purgeRelations(Program,
                     {"analyzer_image_base_offset_symbolic_expr",
                      "analyzer_pe_metadata_image_base_offset_symbolic_expr",
                      "analyzer_optional_pe_image_base_offset_symbolic_expr",
                      "analyzer_dir64_defined_data_symbolic_expr",
-                    "pe_runtime_function_symbolic_expr",
-                    "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
-                    "string", "symbol_special_encoding", "data_object_boundary",
-                    "initialized_data_segment", "bss_data", "bss_section"});
-    buildAlignments(Module, Program);
+                     "pe_runtime_function_symbolic_expr",
+                     "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
+                     "string", "symbol_special_encoding", "data_object_boundary",
+                     "initialized_data_segment", "bss_data", "bss_section"});
+    runTransformStage("buildAlignments", [&] { buildAlignments(Module, Program); });
     purgeRelations(Program, {"alignment"});
-    buildCodeSymbolicInformation(Module, Program);
+    runTransformStage("buildCodeSymbolicInformation",
+                      [&] { buildCodeSymbolicInformation(Module, Program); });
     purgeRelations(Program,
                    {"code_in_refined_block", "symbolic_expr",
                     "symbolic_expr_symbol_minus_symbol", "symbolic_expr_attribute", "op_immediate",
                     "op_indirect", "instruction"});
-    retypeDelphiMetadataBlocks(Context, Module, Program);
-    recoverAnalyzerStrongFlowBlocks(Context, Module, Program);
-    recoverAnalyzerMissingFunctions(Context, Module, Program);
-    recoverAnalyzerCodeDataIslands(Context, Module, Program);
-    recoverAnalyzerConsensusDataRuns(Context, Module, Program);
-    recoverAnalyzerFunctionFallthroughBlocks(Context, Module, Program);
-    recoverAnalyzerUd2Blocks(Context, Module, Program);
-    recoverIdaCallFallthroughResynchronizations(Context, Module, Program);
-    recoverIdaRel32TerminatedCodeBlocks(Context, Module, Program);
-    buildCfiDirectives(Module, Program);
+    runTransformStage("retypeDelphiMetadataBlocks",
+                      [&] { retypeDelphiMetadataBlocks(Context, Module, Program); });
+    runTransformStage("recoverAnalyzerStrongFlowBlocks",
+                      [&] { recoverAnalyzerStrongFlowBlocks(Context, Module, Program); });
+    runTransformStage("recoverAnalyzerMissingFunctions",
+                      [&] { recoverAnalyzerMissingFunctions(Context, Module, Program); });
+    runTransformStage("recoverAnalyzerCodeDataIslands",
+                      [&] { recoverAnalyzerCodeDataIslands(Context, Module, Program); });
+    runTransformStage("recoverAnalyzerConsensusDataRuns",
+                      [&] { recoverAnalyzerConsensusDataRuns(Context, Module, Program); });
+    runTransformStage("recoverAnalyzerFunctionFallthroughBlocks",
+                      [&] { recoverAnalyzerFunctionFallthroughBlocks(Context, Module, Program); });
+    runTransformStage("recoverAnalyzerUd2Blocks",
+                      [&] { recoverAnalyzerUd2Blocks(Context, Module, Program); });
+    runTransformStage("recoverIdaCallFallthroughResynchronizations",
+                      [&] { recoverIdaCallFallthroughResynchronizations(Context, Module, Program); });
+    runTransformStage("recoverIdaRel32TerminatedCodeBlocks",
+                      [&] { recoverIdaRel32TerminatedCodeBlocks(Context, Module, Program); });
+    runTransformStage("buildCfiDirectives", [&] { buildCfiDirectives(Module, Program); });
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus
     // ___safe_se_handler_{table,count} externals, which only exist when the
@@ -7085,39 +7136,52 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // layout-free assembly depend on an out-of-band linker switch.  Omitting
     // it produces the same empty SafeSEH policy as the reassemblable PE
     // references and keeps the generated assembly self-contained.
-    expandSymbolForwarding(Module, Program);
+    runTransformStage("expandSymbolForwarding", [&] { expandSymbolForwarding(Module, Program); });
     purgeRelations(Program, {"got_reference"});
-    buildFunctions(Module, Program);
+    runTransformStage("buildFunctions", [&] { buildFunctions(Module, Program); });
     // This should be done after creating all the symbols.
-    connectSymbolsToBlocks(Context, Module, Program);
-    recoverAnalyzerX64PcRelativeOperands(Module, Program);
-    recoverAnalyzerTrailingBssOperands(Module, Program);
-    repairMismatchedPeHighlowExpressions(Module);
-    removeUnrelocatedWritableDataExpressions(Module);
+    runTransformStage("connectSymbolsToBlocks",
+                      [&] { connectSymbolsToBlocks(Context, Module, Program); });
+    runTransformStage("recoverAnalyzerX64PcRelativeOperands",
+                      [&] { recoverAnalyzerX64PcRelativeOperands(Module, Program); });
+    runTransformStage("recoverAnalyzerTrailingBssOperands",
+                      [&] { recoverAnalyzerTrailingBssOperands(Module, Program); });
+    runTransformStage("repairMismatchedPeHighlowExpressions",
+                      [&] { repairMismatchedPeHighlowExpressions(Module); });
+    runTransformStage("removeUnrelocatedWritableDataExpressions",
+                      [&] { removeUnrelocatedWritableDataExpressions(Module); });
     // Analyzer-confirmed E8/E9 operands are PC-relative and therefore do not
     // carry PE HIGHLOW relocations.  Restore them only after pruning plain
     // absolute expressions from data blocks, otherwise the pruning pass can
     // erase a valid rel32 expression it has no relocation-based way to
     // distinguish from an absolute pointer.
-    recoverAnalyzerRel32Operands(Context, Module, Program);
+    runTransformStage("recoverAnalyzerRel32Operands",
+                      [&] { recoverAnalyzerRel32Operands(Context, Module, Program); });
     // These functions should not create additional symbols.
-    buildCFG(Context, Module, Program);
-    recoverValidatedIdaCollapsedFunctions(Context, Module, Program);
-    buildPadding(Module, Program);
-    buildComments(Module, Program, SelfDiagnose);
-    buildDynamicAuxdata(Module);
-    updateEntryPoint(Module, Program);
-    removeSymbolVersionsFromNames(Module);
-    buildArchInfo(Module, Program);
+    runTransformStage("buildCFG", [&] { buildCFG(Context, Module, Program); });
+    runTransformStage("recoverValidatedIdaCollapsedFunctions",
+                      [&] { recoverValidatedIdaCollapsedFunctions(Context, Module, Program); });
+    runTransformStage("buildPadding", [&] { buildPadding(Module, Program); });
+    runTransformStage("buildComments", [&] { buildComments(Module, Program, SelfDiagnose); });
+    runTransformStage("buildDynamicAuxdata", [&] { buildDynamicAuxdata(Module); });
+    runTransformStage("updateEntryPoint", [&] { updateEntryPoint(Module, Program); });
+    runTransformStage("removeSymbolVersionsFromNames",
+                      [&] { removeSymbolVersionsFromNames(Module); });
+    runTransformStage("buildArchInfo", [&] { buildArchInfo(Module, Program); });
     if(Module.getISA() == gtirb::ISA::ARM)
     {
-        shiftThumbBlocks(Module);
+        runTransformStage("shiftThumbBlocks", [&] { shiftThumbBlocks(Module); });
     }
-    materializePeRuntimeTargetAnchors(Context, Module, Program);
-    materializePeRuntimeBeginLocalAnchors(Context, Module, Program);
-    materializePeRuntimeBeginDataAliasAnchors(Context, Module, Program);
-    materializePeRuntimeBeginFunPdReferents(Context, Module, Program);
-    materializePeRuntimeEndPdReferents(Context, Module, Program);
+    runTransformStage("materializePeRuntimeTargetAnchors",
+                      [&] { materializePeRuntimeTargetAnchors(Context, Module, Program); });
+    runTransformStage("materializePeRuntimeBeginLocalAnchors",
+                      [&] { materializePeRuntimeBeginLocalAnchors(Context, Module, Program); });
+    runTransformStage("materializePeRuntimeBeginDataAliasAnchors",
+                      [&] { materializePeRuntimeBeginDataAliasAnchors(Context, Module, Program); });
+    runTransformStage("materializePeRuntimeBeginFunPdReferents",
+                      [&] { materializePeRuntimeBeginFunPdReferents(Context, Module, Program); });
+    runTransformStage("materializePeRuntimeEndPdReferents",
+                      [&] { materializePeRuntimeEndPdReferents(Context, Module, Program); });
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

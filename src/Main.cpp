@@ -74,6 +74,27 @@ static void configureOpenMpWaitPolicy()
 #endif
 }
 
+class SerializationStageTimer
+{
+public:
+    explicit SerializationStageTimer(const char *StageName)
+        : Name(StageName), Start(std::chrono::steady_clock::now())
+    {
+        std::cerr << "SERIALIZATION_STAGE_BEGIN " << Name << "\n";
+    }
+
+    ~SerializationStageTimer()
+    {
+        const auto Elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - Start);
+        std::cerr << "SERIALIZATION_STAGE_END " << Name << " [" << Elapsed.count() << "ms]\n";
+    }
+
+private:
+    const char *Name;
+    std::chrono::steady_clock::time_point Start;
+};
+
 static bool isStdoutATerminal()
 {
 #if defined(_MSC_VER)
@@ -299,6 +320,7 @@ int main(int argc, char **argv)
     // Output raw GTIRB file.
     if(vm.count("no-analysis") && vm.count("ir"))
     {
+        SerializationStageTimer Timer("gtirb");
         std::string name = vm["ir"].as<std::string>();
         if(name == "-")
         {
@@ -426,6 +448,7 @@ int main(int argc, char **argv)
     // Output GTIRB
     if(vm.count("ir") != 0)
     {
+        SerializationStageTimer Timer("gtirb");
         std::string name = vm["ir"].as<std::string>();
         if(name == "-")
         {
@@ -441,6 +464,7 @@ int main(int argc, char **argv)
     // Output json GTIRB
     if(vm.count("json") != 0)
     {
+        SerializationStageTimer Timer("gtirb-json");
         std::string name = vm["json"].as<std::string>();
         if(name == "-")
         {

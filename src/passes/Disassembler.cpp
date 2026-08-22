@@ -4395,6 +4395,9 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
         });
     }
 
+    gtirb::Symbol *ImageBaseSymbol = findFirstSymbol(Module, "__ImageBase");
+    const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+
     std::set<uint64_t> Existing;
     for(const gtirb::ByteInterval &ByteInterval : Module.byte_intervals())
     {
@@ -4452,6 +4455,9 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
         };
         InspectBlocks(Module.findCodeBlocksOn(gtirb::Addr(Target)));
         InspectBlocks(Module.findDataBlocksOn(gtirb::Addr(Target)));
+        if(!Best && (Kind == "jne32" || Kind == "jne8") && ImageBaseSymbol
+           && Target >= ImageBase)
+            return Anchor{ImageBase, ImageBaseSymbol};
         return Best;
     };
 
@@ -4467,19 +4473,27 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
         const uint64_t Operand = static_cast<uint64_t>(OperandAddress);
         const uint64_t Target = static_cast<uint64_t>(TargetAddress);
         const uint64_t Instruction = static_cast<uint64_t>(InstructionAddress);
-        if(Existing.count(Operand) != 0 || InstructionSize < 4
-           || Operand < Instruction || Operand + 4 > Instruction + InstructionSize
+        const uint64_t OperandSize = Kind == "jne8" ? 1 : 4;
+        if(Existing.count(Operand) != 0 || InstructionSize < OperandSize
+           || Operand < Instruction
+           || Operand + OperandSize > Instruction + InstructionSize
            || !CompleteSpan(InstructionAddress, InstructionSize))
             continue;
 
         const int64_t Displacement = static_cast<int64_t>(Target)
                                    - static_cast<int64_t>(Instruction + InstructionSize);
-        if(Displacement < INT32_MIN || Displacement > INT32_MAX)
+        if((OperandSize == 1 && (Displacement < INT8_MIN || Displacement > INT8_MAX))
+           || (OperandSize == 4
+               && (Displacement < INT32_MIN || Displacement > INT32_MAX)))
             continue;
-        const auto Encoded = Reader.read(Operand, 4);
+        const auto Encoded = Reader.read(Operand, OperandSize);
         if(!Encoded
-           || static_cast<uint32_t>(*Encoded)
-                  != static_cast<uint32_t>(static_cast<int32_t>(Displacement)))
+           || (OperandSize == 1
+               && static_cast<uint8_t>(*Encoded)
+                      != static_cast<uint8_t>(static_cast<int8_t>(Displacement)))
+           || (OperandSize == 4
+               && static_cast<uint32_t>(*Encoded)
+                      != static_cast<uint32_t>(static_cast<int32_t>(Displacement))))
             continue;
 
         auto TargetAnchor = ResolveTarget(Target, Kind);
@@ -4490,7 +4504,8 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
             continue;
         gtirb::ByteInterval &ByteInterval = *Intervals.begin();
         if(!ByteInterval.getAddress()
-           || OperandAddress + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
+           || OperandAddress + OperandSize
+                  > *ByteInterval.getAddress() + ByteInterval.getSize())
             continue;
         const uint64_t Offset = Operand - static_cast<uint64_t>(*ByteInterval.getAddress());
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
@@ -4498,7 +4513,7 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
             TargetAnchor->Symbol,
             gtirb::SymAttributeSet{gtirb::SymAttribute::PCREL});
         if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
-            (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
+            (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = OperandSize;
         Existing.insert(Operand);
         ++Recovered;
     }

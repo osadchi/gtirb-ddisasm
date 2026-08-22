@@ -3007,7 +3007,13 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                     if(RefType.find("CALL") != std::string::npos)
                         Kind = "call";
                     else if(RefType.find("JUMP") != std::string::npos)
-                        Kind = "jump";
+                    {
+                        const std::string UpperBytes = upperCopy(InstructionBytes);
+                        Kind = InstructionSize == 6 && MatchOffset == 2
+                                       && UpperBytes.rfind("0F85", 0) == 0
+                                   ? "jne32"
+                                   : "jump";
+                    }
                     addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
                              std::to_string(From + MatchOffset) + "\t"
                                  + std::to_string(Target) + "\t"
@@ -3015,6 +3021,33 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                                  + std::to_string(InstructionSize) + "\t" + Kind);
                     ++PcRelativeOperandCount;
                 }
+            }
+        }
+
+        // A short JNE carries a signed disp8 rather than a disp32.  Preserve
+        // the same exact xref/bytes/next-instruction proof used above, with a
+        // distinct kind so the late builder can retain the one-byte width.
+        if(FromKind == "code" && RefType.find("JUMP") != std::string::npos
+           && getField(Header, Row, "instr_size", InstructionSizeText)
+           && getField(Header, Row, "instr_bytes", InstructionBytes)
+           && parseUnsigned(InstructionSizeText, InstructionSize) && InstructionSize == 2
+           && InstructionBytes.size() == 4
+           && upperCopy(InstructionBytes).rfind("75", 0) == 0
+           && From + InstructionSize <= static_cast<uint64_t>(INT64_MAX)
+           && Target <= static_cast<uint64_t>(INT64_MAX))
+        {
+            const int64_t Displacement = static_cast<int64_t>(Target)
+                                       - static_cast<int64_t>(From + InstructionSize);
+            uint64_t Encoded = 0;
+            if(Displacement >= INT8_MIN && Displacement <= INT8_MAX
+               && parseLittleEndianHexValue(InstructionBytes.substr(2), 1, Encoded)
+               && static_cast<uint8_t>(Encoded)
+                      == static_cast<uint8_t>(static_cast<int8_t>(Displacement)))
+            {
+                addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
+                         std::to_string(From + 1) + "\t" + std::to_string(Target) + "\t"
+                             + std::to_string(From) + "\t2\tjne8");
+                ++PcRelativeOperandCount;
             }
         }
 

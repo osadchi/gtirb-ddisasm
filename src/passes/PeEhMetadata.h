@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -94,24 +95,37 @@ PeEhMetadata recoverPeEhMetadata(const gtirb::Module &Module);
 
 struct PeEhIntegrationStats
 {
-    size_t Boundaries{0};
-    size_t Symbols{0};
+    bool Applied{false};
+    size_t BoundaryCandidates{0};
+    size_t BoundariesAdded{0};
+    size_t SourceSymbols{0};
+    size_t TargetSymbols{0};
+    size_t SymbolicExpressions{0};
+    size_t ExistingSymbolicExpressions{0};
+    std::string Diagnostic;
 };
 
-/// Add the topology encoded by the PE: every decoded object start and every
-/// internal FH4 RVA-field source.  The UNWIND_INFO
-/// FuncInfo source remains inside its owning PEx64_UnwindInfo block and is
-/// intentionally excluded.  Objects contribute boundaries but not synthetic
-/// names.  A `$L_<sourceVA>` address symbol is added only for an internal RVA
-/// field boundary newly introduced by this recovery and only when no symbol
-/// already exists there.  Numeric FH4 payloads are intentionally not turned
-/// into symbolic expressions.
-PeEhIntegrationStats addPeEhBoundariesAndSourceSymbols(
-    gtirb::Context &Context, gtirb::Module &Module,
-    const PeEhMetadata &Metadata, std::set<gtirb::Addr> &DataBoundaries);
+/// Materialize validated FH4 topology and RVA semantics.  Every decoded object
+/// start, every internal FH4 RVA-field source, and every non-code field target
+/// is a data boundary.  Code targets must already be exact positive CodeBlock
+/// starts produced from the decoder's pre-analysis target facts.  Missing exact
+/// source and target labels are added, and each internal field is emitted as a
+/// four-byte
+///
+///     TargetSymbol - __ImageBase
+///
+/// expression with scale 1, offset 0, and empty attributes.  The enclosing
+/// UNWIND_INFO FuncInfo field is intentionally excluded because the PE unwind
+/// metadata path already owns its block, symbol, and expression.  All sources,
+/// existing expressions, size metadata, and label names are preflighted before
+/// anything is changed, so a conflicting graph is rejected atomically.
+PeEhIntegrationStats addPeEhMetadata(
+    gtirb::Context &Context, gtirb::Module &Module, const PeEhMetadata &Metadata,
+    std::set<gtirb::Addr> &DataBoundaries,
+    std::map<gtirb::Offset, uint64_t> &SymbolicExpressionSizes);
 
-/// Exact local-label spelling used for a recovered RVA field source.
-std::string peEhSourceLabel(uint64_t Source);
+/// Exact local-label spelling used for a recovered source or target address.
+std::string peEhSourceLabel(uint64_t Address);
 
 const char *peEhFieldKindName(PeEhFieldKind Kind);
 const char *peEhObjectKindName(PeEhObjectKind Kind);

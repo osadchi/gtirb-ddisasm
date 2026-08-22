@@ -437,8 +437,15 @@ block_needs_splitting_at(Target):-
     code_in_block(Target,Block),
     Target != Block.
 
+block_needs_splitting_at(Target):-
+    pe_eh_code_target(Target),
+    code_in_block(Target,_).
+
 data_object_boundary(Target):-
     pe_runtime_target(Target).
+
+data_object_boundary(Target):-
+    pe_eh_data_target(Target).
 
 .decl pe_runtime_function_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
 .output pe_runtime_function_symbolic_expr

@@ -5186,6 +5186,61 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
 
     std::map<gtirb::Offset, uint64_t> SymbolicSizes;
 
+    const auto HasPendingSymbolicExpression = [&](gtirb::Addr Source) {
+        return SymbolicExprs.find(Source) != SymbolicExprs.end()
+               || SymbolMinusSymbol.find(Source) != SymbolMinusSymbol.end()
+               || AnalyzerImageBaseOffsets.find(Source) != AnalyzerImageBaseOffsets.end()
+               || PeRuntimeFunctionExpressions.find(Source)
+                      != PeRuntimeFunctionExpressions.end()
+               || AnalyzerDelayImportAbsolute.find(Source)
+                      != AnalyzerDelayImportAbsolute.end()
+               || PeIa32TlsExpressions.find(Source) != PeIa32TlsExpressions.end();
+    };
+    const ddisasm::PeEhMetadata EhMetadata = ddisasm::recoverPeEhMetadata(Module);
+    bool PeEhExpressionConflict = false;
+    if(EhMetadata.Accepted)
+    {
+        for(const ddisasm::PeEhRvaField &Field : EhMetadata.Fields)
+        {
+            if(Field.Kind != ddisasm::PeEhFieldKind::UnwindFuncInfo
+               && HasPendingSymbolicExpression(gtirb::Addr(Field.Source)))
+            {
+                PeEhExpressionConflict = true;
+                break;
+            }
+        }
+    }
+    ddisasm::PeEhIntegrationStats PeEhStats;
+    if(PeEhExpressionConflict)
+    {
+        PeEhStats.Diagnostic =
+            "FH4 source conflicts with a pending Datalog symbolic expression";
+    }
+    else
+    {
+        PeEhStats = ddisasm::addPeEhMetadata(
+            Context, Module, EhMetadata, DataBoundary, SymbolicSizes);
+    }
+    if(Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64)
+    {
+        std::cerr << "PE EH4 metadata: " << EhMetadata.Diagnostic;
+        if(EhMetadata.Accepted)
+        {
+            std::cerr << ", boundaries=" << PeEhStats.BoundariesAdded
+                      << ", source symbols=" << PeEhStats.SourceSymbols
+                      << ", target symbols=" << PeEhStats.TargetSymbols
+                      << ", expressions=" << PeEhStats.SymbolicExpressions
+                      << ", existing expressions="
+                      << PeEhStats.ExistingSymbolicExpressions;
+            if(!PeEhStats.Applied)
+            {
+                std::cerr << ", integration declined=" << PeEhStats.Diagnostic;
+            }
+        }
+        std::cerr << std::endl;
+    }
+
     for(auto &Output : *Program.getRelation("initialized_data_segment"))
     {
         gtirb::Addr Begin, End;

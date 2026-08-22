@@ -398,6 +398,14 @@ analyzer_ida_aligned_double_candidate(EA):-
 .decl analyzer_ida_exact_data_item(EA:address,Size:unsigned)
 .input analyzer_ida_exact_data_item
 
+// Intrinsic targets from the fail-closed MSVC FH4 decoder.  Publish these
+// before the fixed point so ordinary block splitting owns the final topology.
+.decl pe_eh_code_target(EA:address)
+.input pe_eh_code_target
+
+.decl pe_eh_data_target(EA:address)
+.input pe_eh_data_target
+
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 

@@ -7157,16 +7157,6 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     {
         runTransformStage("shiftThumbBlocks", [&] { shiftThumbBlocks(Module); });
     }
-    runTransformStage("materializePeRuntimeTargetAnchors",
-                      [&] { materializePeRuntimeTargetAnchors(Context, Module, Program); });
-    runTransformStage("materializePeRuntimeBeginLocalAnchors",
-                      [&] { materializePeRuntimeBeginLocalAnchors(Context, Module, Program); });
-    runTransformStage("materializePeRuntimeBeginDataAliasAnchors",
-                      [&] { materializePeRuntimeBeginDataAliasAnchors(Context, Module, Program); });
-    runTransformStage("materializePeRuntimeBeginFunPdReferents",
-                      [&] { materializePeRuntimeBeginFunPdReferents(Context, Module, Program); });
-    runTransformStage("materializePeRuntimeEndPdReferents",
-                      [&] { materializePeRuntimeEndPdReferents(Context, Module, Program); });
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

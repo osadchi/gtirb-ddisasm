@@ -2378,7 +2378,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t StrongCount = 0;
-    uint64_t DirectJumpCount = 0;
     uint64_t DataXrefCount = 0;
     uint64_t ImmediateAddressCount = 0;
     uint64_t DataObjectAddressCount = 0;
@@ -2411,15 +2410,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
            || !parseUnsigned(FromText, From) || !parseUnsigned(TargetText, Target))
         {
             continue;
-        }
-
-        if(FromKind == "code"
-           && (RefType == "CONDITIONAL_JUMP"
-               || RefType == "UNCONDITIONAL_JUMP"))
-        {
-            addTuple(AnalyzerNamespace, "analyzer_direct_jump_xref", LineNumber,
-                     std::to_string(From) + "\t" + std::to_string(Target));
-            ++DirectJumpCount;
         }
 
         // A 32-bit PUSH immediate whose operand is the address of the target
@@ -2579,7 +2569,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer flow targets: " << Count << "\n";
     std::cerr << "Loaded analyzer strong flow targets: " << StrongCount << "\n";
-    std::cerr << "Loaded analyzer direct jump xrefs: " << DirectJumpCount << "\n";
     std::cerr << "Loaded analyzer data xrefs: " << DataXrefCount << "\n";
     std::cerr << "Loaded analyzer immediate addresses: " << ImmediateAddressCount << "\n";
     std::cerr << "Loaded analyzer data object addresses: " << DataObjectAddressCount << "\n";

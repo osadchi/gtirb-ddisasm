@@ -404,180 +404,33 @@ pe_runtime_target(End),
 pe_runtime_target(Unwind):-
     pe_runtime_function_entry(_,Begin,End,Unwind).
 
-// PDATA has a deliberately narrow symbol vocabulary.  A BeginAddress keeps
-// the ordinary inferred FUN_ symbol only when function inference created it;
-// an input/local symbol at the same address must not leak into the exception
-// table.  Every other BeginAddress and every End/Unwind field uses the stable
-// PE RVA spelling.  ExceptionData targets use the same spelling.
-.decl pe_runtime_function_begin_target(Target:address)
-.decl pe_runtime_function_end_target(Target:address)
-.decl pe_runtime_function_unwind_target(Target:address)
+// Select the normal function/defined symbol when one exists.  Otherwise create
+// a PE-specific fallback used only by the runtime table.  Keeping PD_ as a
+// regular inferred symbol (not a scored special symbol) prevents unrelated
+// expressions to the same VA from changing their established .L_/FUN_ anchor.
+.decl pe_runtime_target_symbol(Target:address,Name:symbol)
+.decl pe_runtime_fallback_target(Target:address)
 
-pe_runtime_function_begin_target(Begin):-
-    pe_runtime_function_entry(_,Begin,_,_).
+pe_runtime_target_symbol(Target,Name):-
+    pe_runtime_target(Target),
+    best_func_symbol(Target,Name).
 
-pe_runtime_function_end_target(End):-
-    pe_runtime_function_entry(_,_,End,_).
+pe_runtime_target_symbol(Target,Name):-
+    pe_runtime_target(Target),
+    !best_func_symbol(Target,_),
+    best_symexpr_symbol(Target,Name,"Beg").
 
-pe_runtime_function_unwind_target(Unwind):-
-    pe_runtime_function_entry(_,_,_,Unwind).
-
-.decl pe_runtime_inferred_function_symbol(Target:address,Name:symbol)
-.decl pe_runtime_pdata_pd_target(Target:address)
-.decl pe_runtime_required_pd_target(Target:address)
-.decl pe_runtime_pd_target_symbol(Target:address,Name:symbol)
-
-pe_runtime_inferred_function_symbol(Target,Name):-
-    pe_runtime_function_begin_target(Target),
-    function_inference.function_entry(Target),
-    !symbol_score(Target,_,_,"Beg",_),
-    Name = cat("FUN_",@to_string_hex(Target)).
-
-pe_runtime_pdata_pd_target(Target):-
-    pe_runtime_function_begin_target(Target),
-    !pe_runtime_inferred_function_symbol(Target,_).
-
-pe_runtime_pdata_pd_target(Target):-
-    pe_runtime_function_end_target(Target).
-
-pe_runtime_pdata_pd_target(Target):-
-    pe_runtime_function_unwind_target(Target).
-
-pe_runtime_required_pd_target(Target):-
-    pe_runtime_pdata_pd_target(Target).
-
-pe_runtime_required_pd_target(Target):-
-    pe_unwind_exception_data(_,Target).
+pe_runtime_fallback_target(Target):-
+    pe_runtime_target(Target),
+    !best_func_symbol(Target,_),
+    !best_symexpr_symbol(Target,_,"Beg").
 
 inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
-pe_runtime_pd_target_symbol(Target,Name):-
-    pe_runtime_required_pd_target(Target),
+pe_runtime_target_symbol(Target,Name):-
+    pe_runtime_fallback_target(Target),
     base_address(ImageBase),
     Rva = as(Target,unsigned) - as(ImageBase,unsigned),
     Name = cat("PD_",@to_string_hex32_upper(Rva)).
-
-// Only data-side runtime targets have a layout-free anchor policy: x64
-// UnwindInfoAddress and verified ExceptionData pointers denote metadata bytes,
-// while their PD_ identity is represented by a zero-sized CodeBlock.  The
-// code-side PD/FUN/.L ordering depends on source-level label order, so it is
-// intentionally not guessed here.
-.decl pe_runtime_pd_zero_anchor(Target:address,Name:symbol)
-.output pe_runtime_pd_zero_anchor
-
-// A synthesized local label at a PDATA BeginAddress is a distinct alias of
-// the runtime-function identity.  Keep that alias on a zero-sized code anchor
-// so the real CodeBlock retains FUN_/PD_ ownership.  This changes no bytes or
-// control-flow topology and gives the local label an independent referent that
-// remains attached to the same ByteInterval offset during relayout.
-.decl pe_runtime_begin_local_zero_anchor(Target:address,Name:symbol)
-.output pe_runtime_begin_local_zero_anchor
-
-.decl pe_runtime_begin_data_alias_zero_anchor(Target:address,LocalName:symbol,PdName:symbol)
-.output pe_runtime_begin_data_alias_zero_anchor
-
-.decl pe_runtime_begin_fun_synthetic_pd_referent(Target:address,PdName:symbol,FunName:symbol)
-.output pe_runtime_begin_fun_synthetic_pd_referent
-
-// A Begin-only inferred FUN_ can still need an independent PD_ identity for
-// source-level runtime metadata ownership.  Export only targets for which no
-// other PE metadata rule already requires PD_; the late pass creates the name
-// atomically after final block construction and never changes PDATA operands.
-pe_runtime_begin_fun_synthetic_pd_referent(Target,PdName,FunName):-
-    binary_format("PE"),
-    !binary_isa("X86"),
-    pe_runtime_function_begin_target(Target),
-    !pe_runtime_function_end_target(Target),
-    pe_runtime_inferred_function_symbol(Target,FunName),
-    !pe_runtime_required_pd_target(Target),
-    loaded_section(Beg,End,Section),
-    Beg <= Target,
-    Target < End,
-    section_property(Section,"Executable"),
-    base_address(ImageBase),
-    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
-    PdName = cat("PD_",@to_string_hex32_upper(Rva)).
-
-// A PDATA address shared by Begin and End can also be the start of an inline
-// executable data object.  When both the synthesized local alias and exact
-// PD_ identity exist, export the pair for a late same-DataBlock collision
-// check.  Separating the PD_ identity onto a zero-sized CodeBlock keeps the
-// local alias data-addressable while preventing MASM from emitting two labels
-// in one data directive, without changing any bytes.
-pe_runtime_begin_data_alias_zero_anchor(Target,LocalName,PdName):-
-    binary_format("PE"),
-    !binary_isa("X86"),
-    pe_runtime_function_begin_target(Target),
-    pe_runtime_function_end_target(Target),
-    inferred_symbol(Target,LocalName,"LOCAL","DEFAULT","NONE","Beg"),
-    LocalName = cat(".L_",@to_string_hex(Target)),
-    pe_runtime_pd_target_symbol(Target,PdName),
-    loaded_section(Beg,End,Section),
-    Beg <= Target,
-    Target < End,
-    section_property(Section,"Executable").
-
-.decl pe_runtime_end_pd_referent(Target:address,Name:symbol)
-.output pe_runtime_end_pd_referent
-
-// An EndAddress that is not also another runtime function's BeginAddress is
-// an exclusive code boundary.  Export its exact PD_ identity so the late pass
-// can add an independent zero-sized code anchor only when no positive
-// CodeBlock already ends at the target.
-pe_runtime_end_pd_referent(Target,Name):-
-    binary_format("PE"),
-    !binary_isa("X86"),
-    pe_runtime_function_end_target(Target),
-    !pe_runtime_function_begin_target(Target),
-    pe_runtime_pd_target_symbol(Target,Name),
-    loaded_section(Beg,End,Section),
-    Beg <= Target,
-    Target < End,
-    section_property(Section,"Executable").
-
-pe_runtime_begin_local_zero_anchor(Target,Name):-
-    binary_format("PE"),
-    !binary_isa("X86"),
-    pe_runtime_function_begin_target(Target),
-    !pe_runtime_function_end_target(Target),
-    inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
-    Name = cat(".L_",@to_string_hex(Target)),
-    loaded_section(Beg,End,Section),
-    Beg <= Target,
-    Target < End,
-    section_property(Section,"Executable").
-
-// When one address is both the end of a preceding runtime function and the
-// beginning of another, a direct branch to that address proves that the local
-// BeginAddress label has its own code identity.  Keep it on the same
-// zero-sized alias anchor without changing either function's real CodeBlock.
-pe_runtime_begin_local_zero_anchor(Target,Name):-
-    binary_format("PE"),
-    !binary_isa("X86"),
-    pe_runtime_function_begin_target(Target),
-    pe_runtime_function_end_target(Target),
-    analyzer_direct_jump_xref(From,Target),
-    loaded_section(FromBeg,FromEnd,FromSection),
-    FromBeg <= From,
-    From < FromEnd,
-    section_property(FromSection,"Executable"),
-    loaded_section(TargetBeg,TargetEnd,TargetSection),
-    TargetBeg <= Target,
-    Target < TargetEnd,
-    section_property(TargetSection,"Executable"),
-    inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
-    Name = cat(".L_",@to_string_hex(Target)).
-
-pe_runtime_pd_zero_anchor(Target,Name):-
-    pe_runtime_function_unwind_target(Target),
-    pe_runtime_pd_target_symbol(Target,Name),
-    loaded_section(Begin,End,Section),
-    Begin <= Target,
-    Target < End,
-    !section_property(Section,"Executable").
-
-pe_runtime_pd_zero_anchor(Target,Name):-
-    pe_unwind_exception_data(_,Target),
-    pe_runtime_pd_target_symbol(Target,Name).
 
 block_needs_splitting_at(Target):-
     pe_runtime_target(Target),
@@ -590,26 +443,15 @@ data_object_boundary(Target):-
 .decl pe_runtime_function_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
 .output pe_runtime_function_symbolic_expr
 
-pe_runtime_function_symbolic_expr(Entry,4,ImageBaseSymbol,TargetSymbol,1,0):-
-    pe_runtime_function_entry(Entry,Begin,_,_),
-    pe_runtime_inferred_function_symbol(Begin,TargetSymbol),
-    pe_image_base_symbol(ImageBaseSymbol).
-
-pe_runtime_function_symbolic_expr(Entry,4,ImageBaseSymbol,TargetSymbol,1,0):-
-    pe_runtime_function_entry(Entry,Begin,_,_),
-    !pe_runtime_inferred_function_symbol(Begin,_),
-    pe_runtime_pd_target_symbol(Begin,TargetSymbol),
-    pe_image_base_symbol(ImageBaseSymbol).
-
-pe_runtime_function_symbolic_expr(Entry+4,4,ImageBaseSymbol,TargetSymbol,1,0):-
-    pe_runtime_function_entry(Entry,_,End,_),
+pe_runtime_function_symbolic_expr(EA,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_runtime_function_entry(Entry,Begin,End,Unwind),
+    (
+        EA = Entry, Target = Begin;
+        EA = Entry + 4, Target = End;
+        EA = Entry + 8, Target = Unwind
+    ),
     pe_image_base_symbol(ImageBaseSymbol),
-    pe_runtime_pd_target_symbol(End,TargetSymbol).
-
-pe_runtime_function_symbolic_expr(Entry+8,4,ImageBaseSymbol,TargetSymbol,1,0):-
-    pe_runtime_function_entry(Entry,_,_,Unwind),
-    pe_image_base_symbol(ImageBaseSymbol),
-    pe_runtime_pd_target_symbol(Unwind,TargetSymbol).
+    pe_runtime_target_symbol(Target,TargetSymbol).
 
 reg_has_base_image(EA,Reg):-
     base_address(ImageBase),
@@ -741,24 +583,9 @@ trusted_analyzer_image_base_offset(EA,Target,Size):-
     Target < End.
 
 .decl analyzer_pe_metadata_record(Beg:address,Size:unsigned)
-.decl analyzer_pe_metadata_record_owned_end(Beg:address,End:address)
 
 analyzer_pe_metadata_record(Beg,Size):-
     analyzer_data_block(Beg,Size,"pe-unwind-info",".rdata").
-
-// Ghidra's top-level PEx64_UnwindInfo extent stops before bytes which are
-// nevertheless owned by the record in the PE encoding.  A handler record has
-// one image-RVA DWORD at its synthetic ExceptionData marker; records without
-// a handler own their normal DWORD-alignment tail.  Use the encoded ownership
-// boundary instead of leaving those bytes as artificial standalone blocks.
-analyzer_pe_metadata_record_owned_end(Beg,Beg+Size+4):-
-    analyzer_pe_metadata_record(Beg,Size),
-    pe_unwind_exception_data(Beg+Size,_).
-
-analyzer_pe_metadata_record_owned_end(Beg,Beg+Size+Padding):-
-    analyzer_pe_metadata_record(Beg,Size),
-    !pe_unwind_exception_data(Beg+Size,_),
-    Padding = (4 - (Size % 4)) % 4.
 
 .decl trusted_analyzer_pe_metadata_image_base_offset(EA:address,Target:address,Size:unsigned)
 
@@ -774,34 +601,49 @@ trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size):-
     TargetBeg <= Target,
     Target < TargetEnd.
 
-// A validated image-relative field in a PE unwind record has an exact target,
-// not merely an address relative to a convenient containing block.  Give it
-// the stable PE RVA symbol used by PDATA so relayout never changes the field's
-// meaning when a FUN_/.L_ alias or the containing block changes.
-pe_runtime_required_pd_target(Target):-
-    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_).
-
 labeled_ea(Target):-
     trusted_analyzer_image_base_offset(_,Target,_).
 
 data_object_boundary(Beg),
-data_object_boundary(End):-
-    analyzer_pe_metadata_record_owned_end(Beg,End).
+data_object_boundary(Beg+Size):-
+    analyzer_pe_metadata_record(Beg,Size).
 
-// Exact metadata targets are genuine address boundaries.  Preserve an
-// existing code start when possible, split only an interior code target, and
-// delimit non-executable metadata directly at the resolved RVA.
-block_needs_splitting_at(Target):-
-    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_),
-    code_in_block(Target,Block),
-    Target != Block.
+// Anchor unwind RVAs at an existing containing block start instead of cutting
+// every target into a new block.  The expression addend preserves the exact
+// target VA while leaving unrelated code/data partitioning unchanged.
+.decl analyzer_pe_metadata_target(Target:address)
+.decl analyzer_pe_metadata_anchor_candidate(Target:address,Anchor:address)
+.decl analyzer_pe_metadata_target_anchor(Target:address,Anchor:address,Offset:number)
 
-data_object_boundary(Target):-
-    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_),
-    loaded_section(Beg,End,Section),
+analyzer_pe_metadata_target(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_).
+
+analyzer_pe_metadata_anchor_candidate(Target,Block):-
+    analyzer_pe_metadata_target(Target),
+    code_in_block(Target,Block).
+
+analyzer_pe_metadata_anchor_candidate(Target,Beg):-
+    analyzer_pe_metadata_target(Target),
+    data_segment(Beg,End),
+    Beg <= Target,
+    Target < End.
+
+analyzer_pe_metadata_anchor_candidate(Target,Boundary):-
+    analyzer_pe_metadata_target(Target),
+    data_segment(Beg,End),
     Beg <= Target,
     Target < End,
-    !section_property(Section,"Executable").
+    analyzer_data_block(Boundary,_,_,_),
+    Beg <= Boundary,
+    Boundary <= Target.
+
+analyzer_pe_metadata_target_anchor(Target,Anchor,Offset):-
+    analyzer_pe_metadata_target(Target),
+    Anchor = max Candidate : {analyzer_pe_metadata_anchor_candidate(Target,Candidate)},
+    Offset = as(Target,number) - as(Anchor,number).
+
+labeled_ea(Anchor):-
+    analyzer_pe_metadata_target_anchor(_,Anchor,_).
 
 // Preserve the trusted subset separately so the GTIRB builder can materialize
 // expressions that live inside a larger descriptor DataBlock.
@@ -908,15 +750,16 @@ pe_optional_metadata_target_symbol(Target,Name):-
 data_object_boundary(Target):-
     pe_optional_metadata_fallback_target(Target).
 
-analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,Offset):-
     trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size),
+    analyzer_pe_metadata_target_anchor(Target,Anchor,Offset),
     pe_image_base_symbol(ImageBaseSymbol),
-    pe_runtime_pd_target_symbol(Target,TargetSymbol).
+    best_symexpr_symbol(Anchor,TargetSymbol,"Beg").
 
 analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,4,ImageBaseSymbol,TargetSymbol,1,0):-
     pe_unwind_exception_data(EA,Target),
     pe_image_base_symbol(ImageBaseSymbol),
-    pe_runtime_pd_target_symbol(Target,TargetSymbol).
+    pe_runtime_target_symbol(Target,TargetSymbol).
 
 // Optional typed PE metadata fields fill only final expression holes.  They do
 // not mint labels or split target blocks: a pre-existing best symbol is an

@@ -2677,6 +2677,24 @@ void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Na
         souffle::Relation *Relation = Program.getRelation(RelationName);
         if(!Relation)
         {
+            // This evidence is consumed only by IA32 register-call rules.
+            // Souffle removes the input relation from an X64 program, so this
+            // is an intentional architecture suppression rather than a stale
+            // loader/schema mismatch.  Every other absent relation remains a
+            // warning below.
+            if(RelationName == "analyzer_heavily_referenced_import_iat")
+            {
+                if(!Hints.empty())
+                {
+                    std::cerr << "INFO: suppressed " << Hints.size()
+                              << " X86-only analyzer IAT hints for this program\n";
+                }
+                if(Consume)
+                {
+                    decltype(Hints)().swap(Hints);
+                }
+                continue;
+            }
             if(!Hints.empty())
             {
                 std::cerr << "WARNING: ignoring " << Hints.size()

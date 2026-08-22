@@ -5179,21 +5179,6 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         convertSortedRelation<VectorByEA<SymbolSpecialType>>("symbol_special_encoding", Program);
     auto DataBoundary =
         convertSortedRelation<std::set<gtirb::Addr>>("data_object_boundary", Program);
-    const ddisasm::PeEhMetadata EhMetadata = ddisasm::recoverPeEhMetadata(Module);
-    const ddisasm::PeEhIntegrationStats PeEhStats =
-        ddisasm::addPeEhBoundariesAndSourceSymbols(
-            Context, Module, EhMetadata, DataBoundary);
-    if(Module.getFileFormat() == gtirb::FileFormat::PE
-       && Module.getISA() == gtirb::ISA::X64)
-    {
-        std::cerr << "PE EH4 metadata: " << EhMetadata.Diagnostic;
-        if(EhMetadata.Accepted)
-        {
-            std::cerr << ", boundaries=" << PeEhStats.Boundaries
-                      << ", source symbols=" << PeEhStats.Symbols;
-        }
-        std::cerr << std::endl;
-    }
     auto SymbolicExprAttributes = convertSortedRelation<VectorByEA<SymbolicExprAttribute>>(
         "symbolic_expr_attribute", Program);
 

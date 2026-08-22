@@ -5152,6 +5152,11 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto AnalyzerImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_image_base_offset_symbolic_expr", Program);
+    auto AnalyzerIdaInlineRvaPredecessorExpressions =
+        convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
+            "analyzer_ida_inline_rva_predecessor_symbolic_expr", Program);
+    AnalyzerImageBaseOffsets.insert(AnalyzerIdaInlineRvaPredecessorExpressions.begin(),
+                                    AnalyzerIdaInlineRvaPredecessorExpressions.end());
     auto AnalyzerPeMetadataImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_pe_metadata_image_base_offset_symbolic_expr", Program);
@@ -7135,6 +7140,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     runTransformStage("buildDataBlocks", [&] { buildDataBlocks(Context, Module, Program); });
     purgeRelations(Program,
                     {"analyzer_image_base_offset_symbolic_expr",
+                     "analyzer_ida_inline_rva_predecessor_symbolic_expr",
                      "analyzer_pe_metadata_image_base_offset_symbolic_expr",
                      "analyzer_optional_pe_image_base_offset_symbolic_expr",
                      "analyzer_dir64_defined_data_symbolic_expr",

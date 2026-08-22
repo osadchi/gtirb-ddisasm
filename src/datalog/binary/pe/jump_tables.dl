@@ -24,6 +24,171 @@
 PE-specific pre-code-inference jump table rules
 */
 
+// IDA spells this PE64 dispatch form as:
+//
+//   mov eax,ds:(jpt_Jump-ImageBase)[Base+Index*4]
+//   add rax,Base
+//   jmp rax
+//
+// The listing reader supplies the exact ordered definition, including each
+// destination.  Re-decode the native chain here and accept the table only when
+// every raw DWORD agrees with that definition.  This relation intentionally
+// does not recurse: one bad/missing slot rejects the complete span atomically.
+.decl analyzer_ida_inline_rva_jump_table_input_conflict(Jump:address)
+.decl analyzer_ida_inline_rva_jump_table_raw_start_candidate(Jump:address,TableStart:address,Count:unsigned,Reference:address)
+.decl analyzer_ida_inline_rva_jump_table_raw_start_conflict(Jump:address)
+.decl analyzer_ida_inline_rva_jump_table_span_conflict(Jump:address)
+.decl analyzer_ida_inline_rva_jump_table_valid_entry(Jump:address,TableStart:address,Index:unsigned,Count:unsigned,Reference:address,EA:address,Destination:address)
+.decl analyzer_ida_inline_rva_jump_table(Jump:address,TableStart:address,Count:unsigned,Reference:address)
+.decl analyzer_ida_inline_rva_jump_table_trusted_entry(Jump:address,TableStart:address,Index:unsigned,Count:unsigned,Reference:address,EA:address,Destination:address)
+.decl analyzer_ida_inline_rva_jump_table_predecessor(Jump:address,TableStart:address,Reference:address,EA:address,Destination:address)
+
+analyzer_ida_inline_rva_jump_table_input_conflict(Jump):-
+    analyzer_ida_inline_rva_jump_table_entry(Jump,_,Count1,Reference1,_),
+    analyzer_ida_inline_rva_jump_table_entry(Jump,_,Count2,Reference2,_),
+    Count1 != Count2,
+    UNUSED(Reference1),
+    UNUSED(Reference2).
+
+analyzer_ida_inline_rva_jump_table_input_conflict(Jump):-
+    analyzer_ida_inline_rva_jump_table_entry(Jump,_,_,Reference1,_),
+    analyzer_ida_inline_rva_jump_table_entry(Jump,_,_,Reference2,_),
+    Reference1 != Reference2.
+
+analyzer_ida_inline_rva_jump_table_input_conflict(Jump):-
+    analyzer_ida_inline_rva_jump_table_entry(Jump,Index,Count,Reference,Destination1),
+    analyzer_ida_inline_rva_jump_table_entry(Jump,Index,Count,Reference,Destination2),
+    Destination1 != Destination2.
+
+analyzer_ida_inline_rva_jump_table_raw_start_candidate(Jump,TableStart,Count,Reference):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    analyzer_ida_inline_rva_jump_table_entry(Jump,_,Count,Reference,_),
+    Count > 0,
+    Count <= 4096,
+    base_address(Reference),
+    arch.load(Load,SrcOp,_,ValueReg,BaseReg,IndexReg,4,Offset),
+    instruction_get_operation(Load,"MOV"),
+    instruction_memory_access_size(Load,SrcOp,4),
+    BaseReg != "NONE",
+    IndexReg != "NONE",
+    ValueReg != BaseReg,
+    next(Load,Add),
+    next(Add,Jump),
+    arch.reg_reg_arithmetic_operation(Add,ValueReg,ValueReg,BaseReg,1,0),
+    reg_jump(Jump,ValueReg),
+    Offset >= 0,
+    TableStart = Reference + as(Offset,unsigned),
+    TableStart >= Reference,
+    Span = Count * 4,
+    loaded_section(TableBegin,TableEnd,TableSection),
+    code_section(TableSection),
+    TableBegin <= TableStart,
+    TableStart < TableEnd,
+    Span <= TableEnd - TableStart.
+
+analyzer_ida_inline_rva_jump_table_raw_start_conflict(Jump):-
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(Jump,TableStart1,_,_),
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(Jump,TableStart2,_,_),
+    TableStart1 != TableStart2.
+
+// Different dispatches may share one identical table, but partially
+// overlapping extents cannot both be independent structural objects.  The
+// raw-start relation already proves each end addition section-bounded.
+analyzer_ida_inline_rva_jump_table_span_conflict(Jump1):-
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump1,TableStart1,Count1,_),
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump2,TableStart2,Count2,_),
+    Jump1 != Jump2,
+    Span1 = Count1 * 4,
+    Span2 = Count2 * 4,
+    TableStart1 < TableStart2 + Span2,
+    TableStart2 < TableStart1 + Span1,
+    TableStart1 != TableStart2.
+
+analyzer_ida_inline_rva_jump_table_span_conflict(Jump1):-
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump1,TableStart,Count1,_),
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump2,TableStart,Count2,_),
+    Jump1 != Jump2,
+    Count1 != Count2.
+
+analyzer_ida_inline_rva_jump_table_span_conflict(Jump1):-
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump1,TableStart,Count,Reference1),
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump2,TableStart,Count,Reference2),
+    Jump1 != Jump2,
+    Reference1 != Reference2.
+
+analyzer_ida_inline_rva_jump_table_valid_entry(
+    Jump,TableStart,Index,Count,Reference,EA,Destination):-
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump,TableStart,Count,Reference),
+    analyzer_ida_inline_rva_jump_table_entry(
+        Jump,Index,Count,Reference,Destination),
+    Index < Count,
+    Span = Count * 4,
+    loaded_section(TableBegin,TableEnd,TableSection),
+    code_section(TableSection),
+    TableBegin <= TableStart,
+    TableStart < TableEnd,
+    Span <= TableEnd - TableStart,
+    EA = TableStart + Index * 4,
+    !relocation(EA,_,_,_,_,_,_),
+    data_uword(EA,4,RawRva),
+    Destination = Reference + RawRva,
+    Destination >= Reference,
+    loaded_section(DestinationBegin,DestinationEnd,DestinationSection),
+    code_section(DestinationSection),
+    DestinationBegin <= Destination,
+    Destination < DestinationEnd.
+
+analyzer_ida_inline_rva_jump_table(Jump,TableStart,Count,Reference):-
+    analyzer_ida_inline_rva_jump_table_raw_start_candidate(
+        Jump,TableStart,Count,Reference),
+    !analyzer_ida_inline_rva_jump_table_input_conflict(Jump),
+    !analyzer_ida_inline_rva_jump_table_raw_start_conflict(Jump),
+    !analyzer_ida_inline_rva_jump_table_span_conflict(Jump),
+    InputCount = as(count : {
+        analyzer_ida_inline_rva_jump_table_entry(
+            Jump,_,Count,Reference,_)
+    },unsigned),
+    InputCount = Count,
+    ValidCount = as(count : {
+        analyzer_ida_inline_rva_jump_table_valid_entry(
+            Jump,TableStart,_,Count,Reference,_,_)
+    },unsigned),
+    ValidCount = Count.
+
+analyzer_ida_inline_rva_jump_table_trusted_entry(
+    Jump,TableStart,Index,Count,Reference,EA,Destination):-
+    analyzer_ida_inline_rva_jump_table(Jump,TableStart,Count,Reference),
+    analyzer_ida_inline_rva_jump_table_valid_entry(
+        Jump,TableStart,Index,Count,Reference,EA,Destination).
+
+// IDA occasionally renders the first valid switch RVA as raw `db` bytes just
+// before the named table.  Recover exactly one predecessor only after the
+// complete named table and the predecessor's native DWORD both validate.
+analyzer_ida_inline_rva_jump_table_predecessor(
+    Jump,TableStart,Reference,EA,Destination):-
+    analyzer_ida_inline_rva_jump_table(Jump,TableStart,_,Reference),
+    loaded_section(TableBegin,TableEnd,TableSection),
+    code_section(TableSection),
+    TableBegin + 4 <= TableStart,
+    TableStart < TableEnd,
+    EA = TableStart - 4,
+    !relocation(EA,_,_,_,_,_,_),
+    data_uword(EA,4,RawRva),
+    Destination = Reference + RawRva,
+    Destination >= Reference,
+    loaded_section(DestinationBegin,DestinationEnd,DestinationSection),
+    code_section(DestinationSection),
+    DestinationBegin <= Destination,
+    Destination < DestinationEnd.
+
 // instructions just before a potential jump table
 .decl jump_table_prelude(EA:address,Steps:unsigned)
 

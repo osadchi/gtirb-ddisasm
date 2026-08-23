@@ -1074,7 +1074,6 @@ PeEhIntegrationStats addPeEhMetadata(
     {
         if(Field.Kind != PeEhFieldKind::UnwindFuncInfo)
         {
-            BoundaryCandidates.insert(Field.Source);
             Sources.insert(Field.Source);
             Targets.insert(Field.Target);
             if(Field.CodeTarget)
@@ -1273,13 +1272,6 @@ PeEhIntegrationStats addPeEhMetadata(
 
     std::set<uint64_t> LabelsToAdd;
     std::map<uint64_t, ExpressionAnchor> TargetAnchors;
-    for(uint64_t Source : Sources)
-    {
-        if(exactSymbols(Module, Source).empty())
-        {
-            LabelsToAdd.insert(Source);
-        }
-    }
     for(uint64_t Target : Targets)
     {
         const auto Symbols = exactSymbols(Module, Target);
@@ -1323,19 +1315,6 @@ PeEhIntegrationStats addPeEhMetadata(
         if(DataBoundaries.insert(gtirb::Addr(Boundary)).second)
         {
             ++Stats.BoundariesAdded;
-        }
-    }
-    for(uint64_t Source : Sources)
-    {
-        if(exactSymbols(Module, Source).empty())
-        {
-            gtirb::Symbol *Symbol =
-                Module.addSymbol(Context, gtirb::Addr(Source), peEhSourceLabel(Source));
-            ++Stats.SourceSymbols;
-            if(Targets.count(Source) != 0)
-            {
-                TargetAnchors.emplace(Source, ExpressionAnchor{Symbol, 0});
-            }
         }
     }
     for(uint64_t Target : Targets)

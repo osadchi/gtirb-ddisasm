@@ -106,15 +106,17 @@ struct PeEhIntegrationStats
 };
 
 /// Materialize validated FH4 topology and RVA semantics.  Every decoded object
-/// start, every internal FH4 RVA-field source, and every non-code field target
-/// is a data boundary.  Code targets must already be exact positive CodeBlock
-/// starts produced from the decoder's pre-analysis target facts.  Missing exact
-/// source and target labels are added, and each internal field is emitted as a
-/// four-byte
+/// start and every non-code field target is a data boundary.  Internal field
+/// sources remain inside their enclosing object block; symbolic expressions do
+/// not require one block or label per member.  Code targets must already be
+/// exact positive CodeBlock starts produced from the decoder's pre-analysis
+/// target facts.  Each internal field is emitted as a four-byte
 ///
-///     TargetSymbol - __ImageBase
+///     TargetAnchor + Addend - __ImageBase
 ///
-/// expression with scale 1, offset 0, and empty attributes.  The enclosing
+/// expression with scale 1 and empty attributes.  Existing exact or preceding
+/// symbols are reused as target anchors; a target label is created only when no
+/// prior anchor exists.  The enclosing
 /// UNWIND_INFO FuncInfo field is intentionally excluded because the PE unwind
 /// metadata path already owns its block, symbol, and expression.  All sources,
 /// existing expressions, size metadata, and label names are preflighted before

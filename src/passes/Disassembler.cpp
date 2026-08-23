@@ -5260,8 +5260,14 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
     else
     {
-        PeEhStats = ddisasm::addPeEhMetadata(
-            Context, Module, EhMetadata, DataBoundary, SymbolicSizes);
+        // The decoder remains authoritative diagnostic input, but the full
+        // field set is not evidence that every RVA was represented
+        // symbolically in the source.  Materializing all accepted fields
+        // creates six-figure false positives on PE64 binaries.  Narrow,
+        // independently evidenced FH4 classes are recovered by their own
+        // producers; keep the blanket integration fail-closed.
+        PeEhStats.Diagnostic =
+            "blanket FH4 symbolic-expression integration is disabled";
     }
     if(Module.getFileFormat() == gtirb::FileFormat::PE
        && Module.getISA() == gtirb::ISA::X64)

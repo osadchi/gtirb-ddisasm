@@ -79,14 +79,12 @@ void DisassemblyPass::loadImpl(AnalysisPassResult& Result, const gtirb::Context&
         if(Metadata.Accepted)
         {
             std::set<gtirb::Addr> CodeTargets;
-            std::set<gtirb::Addr> DataTargets;
             for(const ddisasm::PeEhRvaField &Field : Metadata.Fields)
             {
-                (Field.CodeTarget ? CodeTargets : DataTargets)
-                    .insert(gtirb::Addr(Field.Target));
+                if(Field.CodeTarget)
+                    CodeTargets.insert(gtirb::Addr(Field.Target));
             }
             relations::insert(*Program, "pe_eh_code_target", CodeTargets);
-            relations::insert(*Program, "pe_eh_data_target", DataTargets);
         }
     }
 }

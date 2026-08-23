@@ -105,10 +105,10 @@ struct PeEhIntegrationStats
     std::string Diagnostic;
 };
 
-/// Materialize validated FH4 topology and RVA semantics.  Every decoded object
-/// start and every non-code field target is a data boundary.  Internal field
-/// sources remain inside their enclosing object block; symbolic expressions do
-/// not require one block or label per member.  Code targets must already be
+/// Materialize validated FH4 RVA semantics without imposing data-block
+/// boundaries on decoded objects, field sources, or non-code targets.
+/// Symbolic expressions attach directly to ByteInterval offsets and do not
+/// require one block or label per object/member.  Code targets must already be
 /// exact positive CodeBlock starts produced from the decoder's pre-analysis
 /// target facts.  Each internal field is emitted as a four-byte
 ///

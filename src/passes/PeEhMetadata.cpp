@@ -1062,11 +1062,6 @@ PeEhIntegrationStats addPeEhMetadata(
         return Stats;
     }
 
-    std::set<uint64_t> BoundaryCandidates;
-    for(const PeEhObject &Object : Metadata.Objects)
-    {
-        BoundaryCandidates.insert(Object.Address);
-    }
     std::set<uint64_t> Sources;
     std::set<uint64_t> Targets;
     std::set<uint64_t> CodeTargets;
@@ -1088,7 +1083,6 @@ PeEhIntegrationStats addPeEhMetadata(
                                        + Error;
                     return Stats;
                 }
-                BoundaryCandidates.insert(Field.Target);
                 continue;
             }
 
@@ -1114,7 +1108,7 @@ PeEhIntegrationStats addPeEhMetadata(
             }
         }
     }
-    Stats.BoundaryCandidates = BoundaryCandidates.size();
+    Stats.BoundaryCandidates = 0;
 
     std::optional<uint64_t> PreviousSource;
     for(uint64_t Source : Sources)
@@ -1310,13 +1304,6 @@ PeEhIntegrationStats addPeEhMetadata(
     }
 
     // No validation below this point: the complete graph has passed preflight.
-    for(uint64_t Boundary : BoundaryCandidates)
-    {
-        if(DataBoundaries.insert(gtirb::Addr(Boundary)).second)
-        {
-            ++Stats.BoundariesAdded;
-        }
-    }
     for(uint64_t Target : Targets)
     {
         if(TargetAnchors.find(Target) == TargetAnchors.end())

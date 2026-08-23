@@ -220,10 +220,13 @@ analyzer_ida_inline_rva_jump_table_operand(
     reg_jump(Jump,ValueReg),
     TableOffset >= 0,
     TableStart = Reference + as(TableOffset,unsigned),
-    arch.load(IndexLoad,IndexSrcOp,_,IndexReg,BaseReg,InputIndexReg,1,IndexOffset),
+    arch.load(IndexLoad,IndexSrcOp,_,IndexReg,IndexBaseReg,InputIndexReg,1,IndexOffset),
     instruction_get_operation(IndexLoad,"MOVZX"),
     instruction_memory_access_size(IndexLoad,IndexSrcOp,1),
-    InputIndexReg != "NONE",
+    (
+        IndexBaseReg = BaseReg, InputIndexReg != "NONE";
+        InputIndexReg = BaseReg, IndexBaseReg != "NONE"
+    ),
     next(IndexLoad,TableLoad),
     IndexOffset >= 0,
     IndexTable = Reference + as(IndexOffset,unsigned),
@@ -239,6 +242,10 @@ analyzer_ida_inline_rva_jump_table_operand(
 
 analyzer_ida_inline_rva_symbolic_expression(EA,Destination):-
     analyzer_ida_inline_rva_jump_table_operand(EA,_,Destination).
+
+analyzer_ida_inline_rva_symbolic_expression(EA,Destination):-
+    analyzer_ida_inline_rva_jump_table_predecessor(
+        _,_,_,EA,Destination).
 
 // IDA occasionally renders the first valid switch RVA as raw `db` bytes just
 // before the named table.  Recover exactly one predecessor only after the

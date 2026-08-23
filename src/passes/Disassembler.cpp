@@ -5470,6 +5470,15 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         return false;
     };
+    const auto CoveredByCode = [&](gtirb::Addr Address) {
+        for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(Address))
+        {
+            if(Block.getAddress() && *Block.getAddress() <= Address
+               && Address + 4 <= *Block.getAddress() + Block.getSize())
+                return true;
+        }
+        return false;
+    };
     const auto LocalName = [](const char *Prefix, uint64_t Address) {
         std::ostringstream Name;
         Name << Prefix << std::hex << Address;
@@ -5482,8 +5491,9 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     size_t RecoveredInlineRvaSymbols = 0;
     for(const ImageBaseOffsetFallback &Expression : AnalyzerIdaInlineRvaExpressions)
     {
-        if(!InlineRvaImageBase || HasPendingSymbolicExpression(Expression.EA)
-           || !CoversExpression(Expression.EA))
+        if(!InlineRvaImageBase || !CoversExpression(Expression.EA)
+           || (CoveredByCode(Expression.EA)
+               && HasPendingSymbolicExpression(Expression.EA)))
             continue;
         auto Intervals = Module.findByteIntervalsOn(Expression.EA);
         if(Intervals.empty())

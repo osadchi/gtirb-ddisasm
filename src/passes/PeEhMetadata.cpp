@@ -1069,6 +1069,7 @@ PeEhIntegrationStats addPeEhMetadata(
     }
     std::set<uint64_t> Sources;
     std::set<uint64_t> Targets;
+    std::set<uint64_t> CodeTargets;
     for(const PeEhRvaField &Field : Metadata.Fields)
     {
         if(Field.Kind != PeEhFieldKind::UnwindFuncInfo)
@@ -1076,6 +1077,8 @@ PeEhIntegrationStats addPeEhMetadata(
             BoundaryCandidates.insert(Field.Source);
             Sources.insert(Field.Source);
             Targets.insert(Field.Target);
+            if(Field.CodeTarget)
+                CodeTargets.insert(Field.Target);
 
             if(!Field.CodeTarget)
             {
@@ -1280,10 +1283,20 @@ PeEhIntegrationStats addPeEhMetadata(
     for(uint64_t Target : Targets)
     {
         const auto Symbols = exactSymbols(Module, Target);
+        auto ExactPd = std::find_if(Symbols.begin(), Symbols.end(), [](const auto *Symbol) {
+            return Symbol->getName().rfind("PD_", 0) == 0;
+        });
         auto Exact = std::find_if(Symbols.begin(), Symbols.end(), [](const auto *Symbol) {
             return Symbol->getName().rfind("PD_", 0) != 0;
         });
-        if(Exact == Symbols.end())
+        if(CodeTargets.count(Target) != 0 && ExactPd != Symbols.end())
+        {
+            // A PD_ at the exact code target is a real runtime identity.  PD_
+            // remains excluded from predecessor searches, where it would
+            // shadow the stable local/function anchor for unrelated targets.
+            TargetAnchors.emplace(Target, ExpressionAnchor{*ExactPd, 0});
+        }
+        else if(Exact == Symbols.end())
         {
             if(auto Anchor = PrecedingAnchor(Target))
                 TargetAnchors.emplace(Target, *Anchor);

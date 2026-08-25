@@ -20,7 +20,7 @@ namespace ddisasm
 {
 namespace
 {
-constexpr uint64_t MaxCanonicalPrologSize = 0x20;
+constexpr uint64_t MaxCanonicalPrologSize = 0xff;
 
 struct IntervalView
 {

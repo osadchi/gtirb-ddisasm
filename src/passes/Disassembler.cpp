@@ -23,6 +23,7 @@
 
 #include "Disassembler.h"
 #include "PeEhMetadata.h"
+#include "PeThrowMetadata.h"
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
@@ -5218,6 +5219,17 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto PeIa32TlsExpressions = convertSortedRelation<VectorByEA<SymbolicExpr>>(
         "pe_ia32_tls_symbolic_expr", Program);
 
+    std::vector<ddisasm::PeThrowCallSite> PeThrowCallSites;
+    for(auto &Tuple : *Program.getRelation("pe_throw_call_root"))
+    {
+        gtirb::Addr Call, Callee, RdxDefinition, ThrowInfo;
+        Tuple >> Call >> Callee >> RdxDefinition >> ThrowInfo;
+        PeThrowCallSites.push_back(ddisasm::PeThrowCallSite{
+            static_cast<uint64_t>(Call), static_cast<uint64_t>(Callee),
+            static_cast<uint64_t>(RdxDefinition), static_cast<uint64_t>(ThrowInfo),
+            ddisasm::PeThrowRdxDefinitionKind::ImageAddressLea, true, false, false});
+    }
+
     auto DataStrings = convertSortedRelation<VectorByEA<StringDataObject>>("string", Program);
     auto SymbolSpecialTypes =
         convertSortedRelation<VectorByEA<SymbolSpecialType>>("symbol_special_encoding", Program);
@@ -5284,6 +5296,9 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         std::cerr << std::endl;
     }
+
+    const ddisasm::PeThrowMetadata ThrowMetadata =
+        ddisasm::recoverPeThrowMetadata(Module, PeThrowCallSites);
 
     for(auto &Output : *Program.getRelation("initialized_data_segment"))
     {
@@ -5731,6 +5746,36 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 }
             }
         }
+    }
+
+    // Apply ThrowInfo only after every ordinary and analyzer expression has
+    // been materialized. The integration can then validate actual existing
+    // expressions semantically and fill only final holes, without publishing
+    // object/field geometry.
+    const ddisasm::PeThrowIntegrationStats PeThrowStats =
+        ddisasm::addPeThrowMetadata(
+            Context, Module, ThrowMetadata, DataBoundary, SymbolicSizes);
+    if(Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64)
+    {
+        std::cerr << "PE ThrowInfo metadata: " << ThrowMetadata.Diagnostic;
+        if(ThrowMetadata.Accepted)
+        {
+            std::cerr << ", qualified calls=" << ThrowMetadata.QualifiedCallSites
+                      << ", candidate callees=" << ThrowMetadata.CandidateCallees
+                      << ", candidate roots=" << ThrowMetadata.CandidateRoots
+                      << ", rejected graphs=" << ThrowMetadata.RejectedGraphs
+                      << ", runner-up graphs=" << ThrowMetadata.RunnerUpGraphs
+                      << ", boundaries=" << PeThrowStats.BoundariesAdded
+                      << ", source symbols=" << PeThrowStats.SourceSymbols
+                      << ", target symbols=" << PeThrowStats.TargetSymbols
+                      << ", expressions=" << PeThrowStats.SymbolicExpressions
+                      << ", existing expressions="
+                      << PeThrowStats.ExistingSymbolicExpressions;
+            if(!PeThrowStats.Applied)
+                std::cerr << ", integration declined=" << PeThrowStats.Diagnostic;
+        }
+        std::cerr << std::endl;
     }
     buildBSS(Context, Module, Program);
     Module.addAuxData<gtirb::schema::Encodings>(std::move(TypesTable));
@@ -7430,7 +7475,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                      "analyzer_dir64_defined_data_symbolic_expr",
                      "pe_runtime_function_symbolic_expr",
                      "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
-                     "string", "symbol_special_encoding", "data_object_boundary",
+                     "pe_throw_call_root", "string", "symbol_special_encoding", "data_object_boundary",
                      "initialized_data_segment", "bss_data", "bss_section"});
     runTransformStage("buildAlignments", [&] { buildAlignments(Module, Program); });
     purgeRelations(Program, {"alignment"});

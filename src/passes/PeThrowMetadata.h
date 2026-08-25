@@ -144,20 +144,18 @@ namespace ddisasm
         std::string Diagnostic;
     };
 
-    /// Materialize validated ThrowInfo topology and RVA semantics.
+    /// Materialize validated ThrowInfo RVA semantics without changing geometry.
     ///
-    /// BoundaryCandidates is the union of every fixed-layout RVA-field source and
-    /// every decoded object's begin/end.  Null fields remain boundaries because
-    /// they are real members of the standard layout, but only non-null fields get
-    /// a source label and a four-byte symbolic expression.  Missing exact target
-    /// labels are added, and each non-null DWORD is represented as
+    /// Parsed object extents validate the complete graph but are not published as
+    /// DataBlock boundaries or source labels.  Each non-null DWORD is represented
+    /// through an existing exact or nearest-preceding same-section anchor as
     ///
-    ///     TargetSymbol - __ImageBase
+    ///     TargetAnchor + Addend - __ImageBase
     ///
-    /// with scale 1, offset 0, empty attributes, and size 4.  The caller supplies
-    /// the SymbolicExpressionSizes map that it will ultimately attach to Module;
-    /// buildDataBlocks currently constructs that map locally and installs it only
-    /// after creating all blocks.
+    /// with scale 1, empty attributes, and size 4. A target label is added only
+    /// when no preceding anchor exists. Existing expressions are accepted only
+    /// when they resolve to the same decoded target. The caller supplies the
+    /// SymbolicExpressionSizes map installed after all data expressions are built.
     PeThrowIntegrationStats addPeThrowMetadata(
         gtirb::Context &Context, gtirb::Module &Module, const PeThrowMetadata &Metadata,
         std::set<gtirb::Addr> &DataBoundaries,

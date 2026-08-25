@@ -801,29 +801,6 @@ analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,Tar
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Target,TargetSymbol,"Beg").
 
-// A PE32+ RTTI pTypeDescriptor field can point inside a named writable data
-// object.  Require the exact analyzer type and containing RTTI record, then
-// independently re-read the native DWORD before exporting a target for late
-// nearest-predecessor symbol resolution.
-.decl analyzer_rtti_image_base_offset_fallback(EA:address,Target:address)
-.output analyzer_rtti_image_base_offset_fallback
-
-analyzer_rtti_image_base_offset_fallback(EA,Target):-
-    binary_format("PE"),
-    !binary_isa("X86"),
-    base_address(ImageBase),
-    analyzer_image_base_offset(EA,Target,4),
-    analyzer_data_block(Record,RecordSize,"pe-rtti-record",".rdata"),
-    Record <= EA,
-    EA + 4 <= Record + RecordSize,
-    data_uword(EA,4,RawRva),
-    Target = as(as(ImageBase,unsigned) + RawRva,address),
-    loaded_section(TargetBegin,TargetEnd,TargetSection),
-    section_property(TargetSection,"Writable"),
-    TargetBegin <= Target,
-    Target < TargetEnd,
-    !best_symexpr_symbol(Target,_,"Beg").
-
 analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
     pe_optional_metadata_offset(EA,Target,Size),
     pe_image_base_symbol(ImageBaseSymbol),

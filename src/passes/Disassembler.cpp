@@ -229,6 +229,8 @@ struct SymExprSymbolMinusSymbol
     int64_t Offset;
 };
 
+// Two-address tuple used by late analyzer-validated RVA recovery.  The
+// relation provides the expression source and its exact decoded target.
 struct ImageBaseOffsetFallback
 {
     ImageBaseOffsetFallback(gtirb::Addr ea) : EA(ea)
@@ -5198,9 +5200,6 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             "analyzer_optional_pe_image_base_offset_symbolic_expr", Program);
     AnalyzerImageBaseOffsets.insert(AnalyzerOptionalPeImageBaseOffsets.begin(),
                                     AnalyzerOptionalPeImageBaseOffsets.end());
-    auto AnalyzerRttiImageBaseOffsetFallbacks =
-        convertSortedRelation<VectorByEA<ImageBaseOffsetFallback>>(
-            "analyzer_rtti_image_base_offset_fallback", Program);
     auto AnalyzerIdaInlineRvaExpressions =
         convertSortedRelation<VectorByEA<ImageBaseOffsetFallback>>(
             "analyzer_ida_inline_rva_symbolic_expression", Program);
@@ -5260,14 +5259,8 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
     else
     {
-        // The decoder remains authoritative diagnostic input, but the full
-        // field set is not evidence that every RVA was represented
-        // symbolically in the source.  Materializing all accepted fields
-        // creates six-figure false positives on PE64 binaries.  Narrow,
-        // independently evidenced FH4 classes are recovered by their own
-        // producers; keep the blanket integration fail-closed.
-        PeEhStats.Diagnostic =
-            "blanket FH4 symbolic-expression integration is disabled";
+        PeEhStats = ddisasm::addPeEhMetadata(
+            Context, Module, EhMetadata, DataBoundary, SymbolicSizes);
     }
     if(Module.getFileFormat() == gtirb::FileFormat::PE
        && Module.getISA() == gtirb::ISA::X64)
@@ -5422,7 +5415,6 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
     }
-
     // Fully validated IDA inline RVA tables can survive interval scheduling
     // with the correct blocks but lose expressions after an earlier indirect
     // jump breaks the recursive ImageBase-register proof.  Materialize only
@@ -5560,112 +5552,6 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                   << RecoveredInlineRvaSymbols << " target symbols\n";
     }
 
-    // A pTypeDescriptor RVA can name the interior of an existing writable
-    // data object.  Resolve these analyzer-typed, raw-validated holes through
-    // the nearest preceding final symbol in the same target section.  Build
-    // indices only for sections actually targeted by the fallback relation.
-    struct AddressedSymbol
-    {
-        uint64_t Address{0};
-        gtirb::Symbol *Symbol{nullptr};
-    };
-    std::set<gtirb::UUID> TargetSections;
-    for(const ImageBaseOffsetFallback &Fallback : AnalyzerRttiImageBaseOffsetFallbacks)
-    {
-        gtirb::Section *Owner = nullptr;
-        bool Ambiguous = false;
-        for(gtirb::Section &Section : Module.findSectionsOn(Fallback.Target))
-        {
-            if(Owner && Owner != &Section)
-                Ambiguous = true;
-            else
-                Owner = &Section;
-        }
-        if(Owner && !Ambiguous)
-            TargetSections.insert(Owner->getUUID());
-    }
-    std::map<gtirb::UUID, std::vector<AddressedSymbol>> SymbolsBySection;
-    if(!TargetSections.empty())
-    {
-        for(gtirb::Symbol &Symbol : Module.symbols())
-        {
-            if(Symbol.getAtEnd() || !Symbol.getAddress())
-                continue;
-            for(gtirb::Section &Section : Module.findSectionsOn(*Symbol.getAddress()))
-            {
-                if(TargetSections.count(Section.getUUID()) != 0)
-                {
-                    SymbolsBySection[Section.getUUID()].push_back(
-                        {static_cast<uint64_t>(*Symbol.getAddress()), &Symbol});
-                }
-            }
-        }
-        for(auto &[Section, Symbols] : SymbolsBySection)
-        {
-            std::sort(Symbols.begin(), Symbols.end(),
-                      [](const AddressedSymbol &Left, const AddressedSymbol &Right) {
-                if(Left.Address != Right.Address)
-                    return Left.Address < Right.Address;
-                return Left.Symbol->getName() < Right.Symbol->getName();
-            });
-        }
-    }
-    gtirb::Symbol *ImageBaseSymbol = nullptr;
-    if(!AnalyzerRttiImageBaseOffsetFallbacks.empty())
-        ImageBaseSymbol = findFirstSymbol(Module, "__ImageBase");
-    size_t RecoveredRttiImageBaseOffsets = 0;
-    for(const ImageBaseOffsetFallback &Fallback : AnalyzerRttiImageBaseOffsetFallbacks)
-    {
-        auto Intervals = Module.findByteIntervalsOn(Fallback.EA);
-        if(Intervals.empty() || !ImageBaseSymbol)
-            continue;
-        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
-        if(!ByteInterval.getAddress())
-            continue;
-        const uint64_t BlockOffset =
-            static_cast<uint64_t>(Fallback.EA - *ByteInterval.getAddress());
-        if(!ByteInterval.findSymbolicExpressionsAtOffset(BlockOffset).empty())
-            continue;
-
-        gtirb::Section *TargetSection = nullptr;
-        bool AmbiguousSection = false;
-        for(gtirb::Section &Section : Module.findSectionsOn(Fallback.Target))
-        {
-            if(TargetSection && TargetSection != &Section)
-                AmbiguousSection = true;
-            else
-                TargetSection = &Section;
-        }
-        if(!TargetSection || AmbiguousSection)
-            continue;
-        auto SectionSymbols = SymbolsBySection.find(TargetSection->getUUID());
-        if(SectionSymbols == SymbolsBySection.end())
-            continue;
-        const uint64_t Target = static_cast<uint64_t>(Fallback.Target);
-        auto Base = std::lower_bound(
-            SectionSymbols->second.begin(), SectionSymbols->second.end(), Target,
-            [](const AddressedSymbol &Candidate, uint64_t Address) {
-                return Candidate.Address < Address;
-            });
-        if(Base == SectionSymbols->second.begin())
-            continue;
-        --Base;
-        if(Base->Address >= Target)
-            continue;
-
-        gtirb::SymAttributeSet Attributes =
-            buildSymbolicExpressionAttributes(Fallback.EA, SymbolicExprAttributes);
-        ByteInterval.addSymbolicExpression<gtirb::SymAddrAddr>(
-            BlockOffset, 1, static_cast<int64_t>(Target - Base->Address), Base->Symbol,
-            ImageBaseSymbol, Attributes);
-        SymbolicSizes[gtirb::Offset(ByteInterval.getUUID(), BlockOffset)] = 4;
-        ++RecoveredRttiImageBaseOffsets;
-    }
-    if(RecoveredRttiImageBaseOffsets != 0)
-    {
-        std::cerr << "INFO: Recovered " << RecoveredRttiImageBaseOffsets
-                  << " RTTI ImageBaseOffset32 expressions from preceding symbols\n";
-    }
     for(const auto &SymExpr : PeRuntimeFunctionExpressions)
     {
         if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
@@ -7431,7 +7317,6 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                      "analyzer_pe_metadata_image_base_offset_symbolic_expr",
                      "analyzer_optional_pe_image_base_offset_symbolic_expr",
                      "analyzer_ida_inline_rva_symbolic_expression",
-                     "analyzer_rtti_image_base_offset_fallback",
                      "analyzer_dir64_defined_data_symbolic_expr",
                      "pe_runtime_function_symbolic_expr",
                      "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",

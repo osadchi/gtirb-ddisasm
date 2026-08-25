@@ -5811,6 +5811,7 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         uint64_t FieldCount;
     };
     std::vector<TrailingRvaSplit> TrailingRvaSplits;
+    size_t TrailingRvaSourceSymbols = 0;
     for(gtirb::Section &Section : Module.sections())
     {
         if(!Section.isFlagSet(gtirb::SectionFlag::Executable))
@@ -5866,8 +5867,32 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         Split.Interval->addBlock<gtirb::DataBlock>(Context, Offset, Split.PrefixSize);
         for(uint64_t Index = 0; Index < Split.FieldCount; ++Index)
         {
+            const uint64_t FieldOffset =
+                Offset + Split.PrefixSize + Index * 4;
             Split.Interval->addBlock<gtirb::DataBlock>(
-                Context, Offset + Split.PrefixSize + Index * 4, 4);
+                Context, FieldOffset, 4);
+            if(Split.Interval->getAddress())
+            {
+                const uint64_t Address =
+                    static_cast<uint64_t>(*Split.Interval->getAddress()) + FieldOffset;
+                const std::string Name = LocalName("$L_", Address);
+                bool Exists = false;
+                if(auto It = ExactSymbols.find(Address); It != ExactSymbols.end())
+                {
+                    Exists = std::any_of(
+                        It->second.begin(), It->second.end(),
+                        [&](const gtirb::Symbol *Symbol) {
+                            return Symbol->getName() == Name;
+                        });
+                }
+                if(!Exists)
+                {
+                    gtirb::Symbol *Symbol =
+                        Module.addSymbol(Context, gtirb::Addr(Address), Name);
+                    ExactSymbols[Address].push_back(Symbol);
+                    ++TrailingRvaSourceSymbols;
+                }
+            }
         }
     }
     if(!TrailingRvaSplits.empty())
@@ -5879,7 +5904,7 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                          [](uint64_t Sum, const TrailingRvaSplit &Split) {
                              return Sum + Split.FieldCount;
                          })
-                  << " fields)\n";
+                  << " fields, " << TrailingRvaSourceSymbols << " source symbols)\n";
     }
 
     Module.addAuxData<gtirb::schema::Encodings>(std::move(TypesTable));

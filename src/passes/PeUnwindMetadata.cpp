@@ -150,13 +150,6 @@ bool safeCanonicalProlog(csh Handle, const MutableByteReader &Reader,
         Covered += Instruction.size;
         if(Index == 0)
             continue;
-        if(cs_insn_group(Handle, &Instruction, CS_GRP_JUMP)
-           || cs_insn_group(Handle, &Instruction, CS_GRP_CALL)
-           || cs_insn_group(Handle, &Instruction, CS_GRP_RET))
-        {
-            Safe = false;
-            break;
-        }
         const cs_x86 &X86 = Instruction.detail->x86;
         for(uint8_t Prefix : X86.prefix)
         {
@@ -167,6 +160,43 @@ bool safeCanonicalProlog(csh Handle, const MutableByteReader &Reader,
            || ((Instruction.id == X86_INS_PUSH || Instruction.id == X86_INS_POP)
                && X86.rex != 0 && (X86.rex & 1) == 0))
             Safe = false;
+        if(!Safe)
+            break;
+
+        const bool IsJump = cs_insn_group(Handle, &Instruction, CS_GRP_JUMP);
+        const bool IsCall = cs_insn_group(Handle, &Instruction, CS_GRP_CALL);
+        const bool IsReturn = cs_insn_group(Handle, &Instruction, CS_GRP_RET);
+        if(IsJump || IsCall)
+        {
+            if(X86.op_count != 1 || X86.operands[0].type != X86_OP_IMM)
+            {
+                Safe = false;
+                break;
+            }
+            if(IsCall)
+            {
+                Safe = Instruction.size == 5 && Instruction.bytes[0] == 0xe8;
+            }
+            else
+            {
+                const uint64_t Target = X86.operands[0].imm;
+                const bool LocalTarget = Address <= Target && Target <= Address + Size;
+                const bool Rel8 = Instruction.size == 2
+                               && (Instruction.bytes[0] == 0xeb
+                                   || (Instruction.bytes[0] >= 0x70
+                                       && Instruction.bytes[0] <= 0x7f));
+                const bool Rel32 = (Instruction.size == 5 && Instruction.bytes[0] == 0xe9)
+                                || (Instruction.size == 6 && Instruction.bytes[0] == 0x0f
+                                    && Instruction.bytes[1] >= 0x80
+                                    && Instruction.bytes[1] <= 0x8f);
+                Safe = LocalTarget && (Rel8 || Rel32);
+            }
+        }
+        else if(IsReturn)
+        {
+            Safe = (Instruction.size == 1 && Instruction.bytes[0] == 0xc3)
+                || (Instruction.size == 3 && Instruction.bytes[0] == 0xc2);
+        }
         if(!Safe)
             break;
     }

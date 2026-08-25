@@ -24,6 +24,7 @@
 #include "Disassembler.h"
 #include "PeEhMetadata.h"
 #include "PeThrowMetadata.h"
+#include "PeUnwindMetadata.h"
 #include "PeVolatileMetadata.h"
 
 #include <boost/uuid/uuid_generators.hpp>
@@ -7487,6 +7488,23 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     runTransformStage("buildCodeBlocks", [&] { buildCodeBlocks(Context, Module, Program); });
     purgeRelations(Program, {"block_information"});
     runTransformStage("buildDataBlocks", [&] { buildDataBlocks(Context, Module, Program); });
+    runTransformStage("repairPeX64CanonicalUnwindMetadata", [&] {
+        const ddisasm::PeUnwindRepairStats Stats =
+            ddisasm::repairPeX64CanonicalUnwindMetadata(Module);
+        if(Module.getFileFormat() == gtirb::FileFormat::PE
+           && Module.getISA() == gtirb::ISA::X64)
+        {
+            std::cerr << "PE canonical unwind metadata: " << Stats.Diagnostic
+                      << ", runtime functions=" << Stats.RuntimeFunctions
+                      << ", candidate uses=" << Stats.CandidateUses
+                      << ", candidate records=" << Stats.CandidateRecords
+                      << ", patched records=" << Stats.PatchedRecords
+                      << ", patched bytes=" << Stats.PatchedBytes
+                      << ", skipped mixed=" << Stats.SkippedMixedOwners
+                      << ", skipped shape=" << Stats.SkippedShape
+                      << ", skipped encoding=" << Stats.SkippedEncoding << '\n';
+        }
+    });
     purgeRelations(Program,
                     {"analyzer_image_base_offset_symbolic_expr",
                      "analyzer_ida_inline_rva_predecessor_symbolic_expr",

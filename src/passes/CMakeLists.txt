@@ -21,7 +21,7 @@ endif()
 
 add_library(disassembly_pass STATIC DisassemblyPass.cpp Disassembler.cpp
                                     PeEhMetadata.cpp PeThrowMetadata.cpp
-                                    PeVolatileMetadata.cpp)
+                                    PeVolatileMetadata.cpp PeUnwindMetadata.cpp)
 
 if(SOUFFLE_INCLUDE_DIR)
   target_include_directories(disassembly_pass SYSTEM

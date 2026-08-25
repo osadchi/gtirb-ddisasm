@@ -5801,6 +5801,67 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         std::cerr << std::endl;
     }
     buildBSS(Context, Module, Program);
+
+    struct TrailingRvaSplit
+    {
+        gtirb::ByteInterval *Interval;
+        gtirb::DataBlock *Block;
+        uint64_t PrefixSize;
+    };
+    std::vector<TrailingRvaSplit> TrailingRvaSplits;
+    for(gtirb::Section &Section : Module.sections())
+    {
+        if(!Section.isFlagSet(gtirb::SectionFlag::Executable))
+            continue;
+        for(gtirb::ByteInterval &Interval : Section.byte_intervals())
+        {
+            for(gtirb::DataBlock &Block : Interval.data_blocks())
+            {
+                if(Block.getSize() < 5 || Block.getSize() > 7
+                   || TypesTable.count(Block.getUUID()) != 0)
+                    continue;
+                const uint64_t PrefixSize = Block.getSize() - 4;
+                const uint64_t ExpressionOffset = Block.getOffset() + PrefixSize;
+                const gtirb::Offset Key(Interval.getUUID(), ExpressionOffset);
+                auto SizeIt = SymbolicSizes.find(Key);
+                if(SizeIt == SymbolicSizes.end() || SizeIt->second != 4)
+                    continue;
+                auto TailExpressions =
+                    Interval.findSymbolicExpressionsAtOffset(ExpressionOffset);
+                if(std::distance(TailExpressions.begin(), TailExpressions.end()) != 1)
+                    continue;
+                const auto &Expression =
+                    TailExpressions.begin()->getSymbolicExpression();
+                if(!std::get_if<gtirb::SymAddrAddr>(&Expression))
+                    continue;
+                bool HasOtherExpression = false;
+                for(uint64_t Offset = Block.getOffset(); Offset < ExpressionOffset; ++Offset)
+                {
+                    if(!Interval.findSymbolicExpressionsAtOffset(Offset).empty())
+                    {
+                        HasOtherExpression = true;
+                        break;
+                    }
+                }
+                if(!HasOtherExpression)
+                    TrailingRvaSplits.push_back({&Interval, &Block, PrefixSize});
+            }
+        }
+    }
+    for(const TrailingRvaSplit &Split : TrailingRvaSplits)
+    {
+        const uint64_t Offset = Split.Block->getOffset();
+        Split.Interval->removeBlock(Split.Block);
+        Split.Interval->addBlock<gtirb::DataBlock>(Context, Offset, Split.PrefixSize);
+        Split.Interval->addBlock<gtirb::DataBlock>(
+            Context, Offset + Split.PrefixSize, 4);
+    }
+    if(!TrailingRvaSplits.empty())
+    {
+        std::cerr << "INFO: Split " << TrailingRvaSplits.size()
+                  << " executable data blocks at trailing RVA fields\n";
+    }
+
     Module.addAuxData<gtirb::schema::Encodings>(std::move(TypesTable));
     Module.addAuxData<gtirb::schema::SymbolicExpressionSizes>(std::move(SymbolicSizes));
 }

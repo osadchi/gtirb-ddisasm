@@ -5801,6 +5801,128 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         std::cerr << std::endl;
     }
+
+    struct HardcodedRvaField
+    {
+        gtirb::ByteInterval *Interval;
+        uint64_t Offset;
+        uint64_t Target;
+        gtirb::Node *TargetBlock;
+    };
+    std::vector<HardcodedRvaField> HardcodedRvaFields;
+    const auto IsCanonicalNopPrefix = [](const uint8_t *Bytes, uint64_t Size) {
+        return (Size == 1 && Bytes[0] == 0x90)
+            || (Size == 2 && Bytes[0] == 0x66 && Bytes[1] == 0x90)
+            || (Size == 3 && Bytes[0] == 0x0f && Bytes[1] == 0x1f
+                && Bytes[2] == 0x00)
+            || (Size == 4 && Bytes[0] == 0x0f && Bytes[1] == 0x1f
+                && Bytes[2] == 0x40 && Bytes[3] == 0x00);
+    };
+    if(Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64 && InlineRvaImageBase)
+    {
+        const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+        for(gtirb::Section &Section : Module.sections())
+        {
+            if(!Section.isFlagSet(gtirb::SectionFlag::Executable))
+                continue;
+            for(gtirb::ByteInterval &Interval : Section.byte_intervals())
+            {
+                const uint8_t *Bytes = Interval.rawBytes<const uint8_t>();
+                for(gtirb::DataBlock &Block : Interval.data_blocks())
+                {
+                    if(Block.getSize() < 5 || Block.getSize() > 64
+                       || TypesTable.count(Block.getUUID()) != 0
+                       || Block.getOffset() + Block.getSize()
+                              > Interval.getInitializedSize())
+                        continue;
+                    const uint64_t PrefixSize =
+                        Block.getSize() % 4 == 0 ? 4 : Block.getSize() % 4;
+                    if(!IsCanonicalNopPrefix(Bytes + Block.getOffset(), PrefixSize))
+                        continue;
+                    std::vector<HardcodedRvaField> BlockFields;
+                    bool Valid = true;
+                    for(uint64_t Offset = PrefixSize; Offset < Block.getSize(); Offset += 4)
+                    {
+                        const uint64_t FieldOffset = Block.getOffset() + Offset;
+                        if(!Interval.findSymbolicExpressionsAtOffset(FieldOffset).empty())
+                        {
+                            Valid = false;
+                            break;
+                        }
+                        const uint8_t *Field = Bytes + FieldOffset;
+                        const uint64_t Rva = uint64_t{Field[0]}
+                                           | uint64_t{Field[1]} << 8
+                                           | uint64_t{Field[2]} << 16
+                                           | uint64_t{Field[3]} << 24;
+                        if(Rva == 0 || ImageBase > std::numeric_limits<uint64_t>::max() - Rva)
+                        {
+                            Valid = false;
+                            break;
+                        }
+                        const uint64_t Target = ImageBase + Rva;
+                        gtirb::Node *TargetBlock = ExactPositiveBlock(gtirb::Addr(Target));
+                        if(!TargetBlock)
+                        {
+                            Valid = false;
+                            break;
+                        }
+                        BlockFields.push_back(
+                            {&Interval, FieldOffset, Target, TargetBlock});
+                    }
+                    if(Valid && !BlockFields.empty())
+                    {
+                        HardcodedRvaFields.insert(
+                            HardcodedRvaFields.end(), BlockFields.begin(), BlockFields.end());
+                    }
+                }
+            }
+        }
+    }
+    size_t HardcodedRvaTargetSymbols = 0;
+    for(const HardcodedRvaField &Field : HardcodedRvaFields)
+    {
+        gtirb::Symbol *TargetSymbol = nullptr;
+        if(auto It = ExactSymbols.find(Field.Target); It != ExactSymbols.end())
+        {
+            const std::array<std::string, 3> Preferred = {
+                LocalName("$L_", Field.Target), LocalName(".L_", Field.Target),
+                LocalName("FUN_", Field.Target)};
+            for(const std::string &Name : Preferred)
+            {
+                auto Symbol = std::find_if(
+                    It->second.begin(), It->second.end(),
+                    [&](const gtirb::Symbol *Candidate) {
+                        return Candidate->getName() == Name;
+                    });
+                if(Symbol != It->second.end())
+                {
+                    TargetSymbol = *Symbol;
+                    break;
+                }
+            }
+            if(!TargetSymbol && !It->second.empty())
+                TargetSymbol = It->second.front();
+        }
+        if(!TargetSymbol)
+        {
+            const std::string Name = LocalName("$L_", Field.Target);
+            TargetSymbol = Module.addSymbol(Context, gtirb::Addr(Field.Target), Name);
+            ExactSymbols[Field.Target].push_back(TargetSymbol);
+            ++HardcodedRvaTargetSymbols;
+        }
+        Field.Interval->addSymbolicExpression<gtirb::SymAddrAddr>(
+            Field.Offset, 1, 0, TargetSymbol, InlineRvaImageBase,
+            gtirb::SymAttributeSet{});
+        SymbolicSizes[gtirb::Offset(Field.Interval->getUUID(), Field.Offset)] = 4;
+    }
+    if(!HardcodedRvaFields.empty())
+    {
+        std::cerr << "INFO: Recovered " << HardcodedRvaFields.size()
+                  << " hardcoded RVA fields after canonical NOP prefixes and "
+                  << HardcodedRvaTargetSymbols << " target symbols\n";
+    }
+
     buildBSS(Context, Module, Program);
 
     struct TrailingRvaSplit

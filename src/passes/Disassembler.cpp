@@ -229,6 +229,24 @@ struct SymExprSymbolMinusSymbol
     int64_t Offset;
 };
 
+// Two-address tuple used by late analyzer-validated RVA recovery.  The
+// relation provides the expression source and its exact decoded target.
+struct ImageBaseOffsetFallback
+{
+    ImageBaseOffsetFallback(gtirb::Addr ea) : EA(ea)
+    {
+    }
+
+    ImageBaseOffsetFallback(souffle::tuple &tuple)
+    {
+        assert(tuple.size() == 2);
+        tuple >> EA >> Target;
+    }
+
+    gtirb::Addr EA{0};
+    gtirb::Addr Target{0};
+};
+
 struct SymbolicExprAttribute
 {
     explicit SymbolicExprAttribute(gtirb::Addr A) : EA(A)
@@ -4395,6 +4413,9 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
         });
     }
 
+    gtirb::Symbol *ImageBaseSymbol = findFirstSymbol(Module, "__ImageBase");
+    const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+
     std::set<uint64_t> Existing;
     for(const gtirb::ByteInterval &ByteInterval : Module.byte_intervals())
     {
@@ -4452,6 +4473,9 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
         };
         InspectBlocks(Module.findCodeBlocksOn(gtirb::Addr(Target)));
         InspectBlocks(Module.findDataBlocksOn(gtirb::Addr(Target)));
+        if(!Best && (Kind == "jne32" || Kind == "jne8") && ImageBaseSymbol
+           && Target >= ImageBase)
+            return Anchor{ImageBase, ImageBaseSymbol};
         return Best;
     };
 
@@ -4467,19 +4491,27 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
         const uint64_t Operand = static_cast<uint64_t>(OperandAddress);
         const uint64_t Target = static_cast<uint64_t>(TargetAddress);
         const uint64_t Instruction = static_cast<uint64_t>(InstructionAddress);
-        if(Existing.count(Operand) != 0 || InstructionSize < 4
-           || Operand < Instruction || Operand + 4 > Instruction + InstructionSize
+        const uint64_t OperandSize = Kind == "jne8" ? 1 : 4;
+        if(Existing.count(Operand) != 0 || InstructionSize < OperandSize
+           || Operand < Instruction
+           || Operand + OperandSize > Instruction + InstructionSize
            || !CompleteSpan(InstructionAddress, InstructionSize))
             continue;
 
         const int64_t Displacement = static_cast<int64_t>(Target)
                                    - static_cast<int64_t>(Instruction + InstructionSize);
-        if(Displacement < INT32_MIN || Displacement > INT32_MAX)
+        if((OperandSize == 1 && (Displacement < INT8_MIN || Displacement > INT8_MAX))
+           || (OperandSize == 4
+               && (Displacement < INT32_MIN || Displacement > INT32_MAX)))
             continue;
-        const auto Encoded = Reader.read(Operand, 4);
+        const auto Encoded = Reader.read(Operand, OperandSize);
         if(!Encoded
-           || static_cast<uint32_t>(*Encoded)
-                  != static_cast<uint32_t>(static_cast<int32_t>(Displacement)))
+           || (OperandSize == 1
+               && static_cast<uint8_t>(*Encoded)
+                      != static_cast<uint8_t>(static_cast<int8_t>(Displacement)))
+           || (OperandSize == 4
+               && static_cast<uint32_t>(*Encoded)
+                      != static_cast<uint32_t>(static_cast<int32_t>(Displacement))))
             continue;
 
         auto TargetAnchor = ResolveTarget(Target, Kind);
@@ -4490,7 +4522,8 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
             continue;
         gtirb::ByteInterval &ByteInterval = *Intervals.begin();
         if(!ByteInterval.getAddress()
-           || OperandAddress + 4 > *ByteInterval.getAddress() + ByteInterval.getSize())
+           || OperandAddress + OperandSize
+                  > *ByteInterval.getAddress() + ByteInterval.getSize())
             continue;
         const uint64_t Offset = Operand - static_cast<uint64_t>(*ByteInterval.getAddress());
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
@@ -4498,7 +4531,7 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
             TargetAnchor->Symbol,
             gtirb::SymAttributeSet{gtirb::SymAttribute::PCREL});
         if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
-            (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
+            (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = OperandSize;
         Existing.insert(Operand);
         ++Recovered;
     }
@@ -5152,6 +5185,11 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     auto AnalyzerImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_image_base_offset_symbolic_expr", Program);
+    auto AnalyzerIdaInlineRvaPredecessorExpressions =
+        convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
+            "analyzer_ida_inline_rva_predecessor_symbolic_expr", Program);
+    AnalyzerImageBaseOffsets.insert(AnalyzerIdaInlineRvaPredecessorExpressions.begin(),
+                                    AnalyzerIdaInlineRvaPredecessorExpressions.end());
     auto AnalyzerPeMetadataImageBaseOffsets =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "analyzer_pe_metadata_image_base_offset_symbolic_expr", Program);
@@ -5162,6 +5200,9 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             "analyzer_optional_pe_image_base_offset_symbolic_expr", Program);
     AnalyzerImageBaseOffsets.insert(AnalyzerOptionalPeImageBaseOffsets.begin(),
                                     AnalyzerOptionalPeImageBaseOffsets.end());
+    auto AnalyzerIdaInlineRvaExpressions =
+        convertSortedRelation<VectorByEA<ImageBaseOffsetFallback>>(
+            "analyzer_ida_inline_rva_symbolic_expression", Program);
     auto PeRuntimeFunctionExpressions =
         convertSortedRelation<VectorByEA<SymExprSymbolMinusSymbol>>(
             "pe_runtime_function_symbolic_expr", Program);
@@ -5185,6 +5226,61 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
     std::map<gtirb::UUID, std::string> TypesTable;
 
     std::map<gtirb::Offset, uint64_t> SymbolicSizes;
+
+    const auto HasPendingSymbolicExpression = [&](gtirb::Addr Source) {
+        return SymbolicExprs.find(Source) != SymbolicExprs.end()
+               || SymbolMinusSymbol.find(Source) != SymbolMinusSymbol.end()
+               || AnalyzerImageBaseOffsets.find(Source) != AnalyzerImageBaseOffsets.end()
+               || PeRuntimeFunctionExpressions.find(Source)
+                      != PeRuntimeFunctionExpressions.end()
+               || AnalyzerDelayImportAbsolute.find(Source)
+                      != AnalyzerDelayImportAbsolute.end()
+               || PeIa32TlsExpressions.find(Source) != PeIa32TlsExpressions.end();
+    };
+    const ddisasm::PeEhMetadata EhMetadata = ddisasm::recoverPeEhMetadata(Module);
+    bool PeEhExpressionConflict = false;
+    if(EhMetadata.Accepted)
+    {
+        for(const ddisasm::PeEhRvaField &Field : EhMetadata.Fields)
+        {
+            if(Field.Kind != ddisasm::PeEhFieldKind::UnwindFuncInfo
+               && HasPendingSymbolicExpression(gtirb::Addr(Field.Source)))
+            {
+                PeEhExpressionConflict = true;
+                break;
+            }
+        }
+    }
+    ddisasm::PeEhIntegrationStats PeEhStats;
+    if(PeEhExpressionConflict)
+    {
+        PeEhStats.Diagnostic =
+            "FH4 source conflicts with a pending Datalog symbolic expression";
+    }
+    else
+    {
+        PeEhStats = ddisasm::addPeEhMetadata(
+            Context, Module, EhMetadata, DataBoundary, SymbolicSizes);
+    }
+    if(Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64)
+    {
+        std::cerr << "PE EH4 metadata: " << EhMetadata.Diagnostic;
+        if(EhMetadata.Accepted)
+        {
+            std::cerr << ", boundaries=" << PeEhStats.BoundariesAdded
+                      << ", source symbols=" << PeEhStats.SourceSymbols
+                      << ", target symbols=" << PeEhStats.TargetSymbols
+                      << ", expressions=" << PeEhStats.SymbolicExpressions
+                      << ", existing expressions="
+                      << PeEhStats.ExistingSymbolicExpressions;
+            if(!PeEhStats.Applied)
+            {
+                std::cerr << ", integration declined=" << PeEhStats.Diagnostic;
+            }
+        }
+        std::cerr << std::endl;
+    }
 
     for(auto &Output : *Program.getRelation("initialized_data_segment"))
     {
@@ -5319,6 +5415,143 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
     }
+    // Fully validated IDA inline RVA tables can survive interval scheduling
+    // with the correct blocks but lose expressions after an earlier indirect
+    // jump breaks the recursive ImageBase-register proof.  Materialize only
+    // final holes here, after block selection, so this recovery cannot create
+    // data boundaries or influence code/data geometry.
+    std::map<uint64_t, std::vector<gtirb::Symbol *>> ExactSymbols;
+    for(gtirb::Symbol &Symbol : Module.symbols())
+    {
+        if(auto Address = Symbol.getAddress(); Address && !Symbol.getAtEnd())
+            ExactSymbols[static_cast<uint64_t>(*Address)].push_back(&Symbol);
+    }
+    for(auto &[Address, Symbols] : ExactSymbols)
+    {
+        std::sort(Symbols.begin(), Symbols.end(),
+                  [](const gtirb::Symbol *Left, const gtirb::Symbol *Right) {
+            return Left->getName() < Right->getName();
+        });
+    }
+    const auto ExactPositiveBlock = [&](gtirb::Addr Address) -> gtirb::Node * {
+        gtirb::Node *Found = nullptr;
+        for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(Address))
+        {
+            if(!Block.getAddress() || *Block.getAddress() != Address || Block.getSize() == 0)
+                continue;
+            if(Found && Found != &Block)
+                return nullptr;
+            Found = &Block;
+        }
+        for(gtirb::DataBlock &Block : Module.findDataBlocksAt(Address))
+        {
+            if(!Block.getAddress() || *Block.getAddress() != Address || Block.getSize() == 0)
+                continue;
+            if(Found && Found != &Block)
+                return nullptr;
+            Found = &Block;
+        }
+        return Found;
+    };
+    const auto CoversExpression = [&](gtirb::Addr Address) {
+        for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(Address))
+        {
+            if(Block.getAddress() && *Block.getAddress() <= Address
+               && Address + 4 <= *Block.getAddress() + Block.getSize())
+                return true;
+        }
+        for(gtirb::DataBlock &Block : Module.findDataBlocksOn(Address))
+        {
+            if(Block.getAddress() && *Block.getAddress() <= Address
+               && Address + 4 <= *Block.getAddress() + Block.getSize())
+                return true;
+        }
+        return false;
+    };
+    const auto CoveredByCode = [&](gtirb::Addr Address) {
+        for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(Address))
+        {
+            if(Block.getAddress() && *Block.getAddress() <= Address
+               && Address + 4 <= *Block.getAddress() + Block.getSize())
+                return true;
+        }
+        return false;
+    };
+    const auto LocalName = [](const char *Prefix, uint64_t Address) {
+        std::ostringstream Name;
+        Name << Prefix << std::hex << Address;
+        return Name.str();
+    };
+    gtirb::Symbol *InlineRvaImageBase = nullptr;
+    if(!AnalyzerIdaInlineRvaExpressions.empty())
+        InlineRvaImageBase = findFirstSymbol(Module, "__ImageBase");
+    size_t RecoveredInlineRvaExpressions = 0;
+    size_t RecoveredInlineRvaSymbols = 0;
+    for(const ImageBaseOffsetFallback &Expression : AnalyzerIdaInlineRvaExpressions)
+    {
+        if(!InlineRvaImageBase || !CoversExpression(Expression.EA)
+           || (CoveredByCode(Expression.EA)
+               && HasPendingSymbolicExpression(Expression.EA)))
+            continue;
+        auto Intervals = Module.findByteIntervalsOn(Expression.EA);
+        if(Intervals.empty())
+            continue;
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        if(!ByteInterval.getAddress())
+            continue;
+        const uint64_t Source = static_cast<uint64_t>(Expression.EA);
+        const uint64_t Target = static_cast<uint64_t>(Expression.Target);
+        const uint64_t BlockOffset = Source - static_cast<uint64_t>(*ByteInterval.getAddress());
+        if(BlockOffset + 4 > ByteInterval.getSize()
+           || !ByteInterval.findSymbolicExpressionsAtOffset(BlockOffset).empty())
+            continue;
+        gtirb::Node *TargetBlock = ExactPositiveBlock(Expression.Target);
+        if(!TargetBlock)
+            continue;
+
+        gtirb::Symbol *TargetSymbol = nullptr;
+        if(auto It = ExactSymbols.find(Target); It != ExactSymbols.end())
+        {
+            const std::array<std::string, 3> Preferred = {
+                LocalName("$L_", Target), LocalName(".L_", Target),
+                LocalName("FUN_", Target)};
+            for(const std::string &Name : Preferred)
+            {
+                auto Symbol = std::find_if(
+                    It->second.begin(), It->second.end(),
+                    [&](const gtirb::Symbol *Candidate) {
+                        return Candidate->getName() == Name;
+                    });
+                if(Symbol != It->second.end())
+                {
+                    TargetSymbol = *Symbol;
+                    break;
+                }
+            }
+            if(!TargetSymbol && !It->second.empty())
+                TargetSymbol = It->second.front();
+        }
+        if(!TargetSymbol)
+        {
+            const std::string Name = LocalName("$L_", Target);
+            TargetSymbol = Module.addSymbol(Context, Expression.Target, Name);
+            ExactSymbols[Target].push_back(TargetSymbol);
+            ++RecoveredInlineRvaSymbols;
+        }
+        gtirb::SymAttributeSet Attributes =
+            buildSymbolicExpressionAttributes(Expression.EA, SymbolicExprAttributes);
+        ByteInterval.addSymbolicExpression<gtirb::SymAddrAddr>(
+            BlockOffset, 1, 0, TargetSymbol, InlineRvaImageBase, Attributes);
+        SymbolicSizes[gtirb::Offset(ByteInterval.getUUID(), BlockOffset)] = 4;
+        ++RecoveredInlineRvaExpressions;
+    }
+    if(RecoveredInlineRvaExpressions != 0)
+    {
+        std::cerr << "INFO: Recovered " << RecoveredInlineRvaExpressions
+                  << " validated IDA inline RVA expressions and "
+                  << RecoveredInlineRvaSymbols << " target symbols\n";
+    }
+
     for(const auto &SymExpr : PeRuntimeFunctionExpressions)
     {
         if(auto Intervals = Module.findByteIntervalsOn(SymExpr.EA); !Intervals.empty())
@@ -7080,8 +7313,10 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     runTransformStage("buildDataBlocks", [&] { buildDataBlocks(Context, Module, Program); });
     purgeRelations(Program,
                     {"analyzer_image_base_offset_symbolic_expr",
+                     "analyzer_ida_inline_rva_predecessor_symbolic_expr",
                      "analyzer_pe_metadata_image_base_offset_symbolic_expr",
                      "analyzer_optional_pe_image_base_offset_symbolic_expr",
+                     "analyzer_ida_inline_rva_symbolic_expression",
                      "analyzer_dir64_defined_data_symbolic_expr",
                      "pe_runtime_function_symbolic_expr",
                      "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",

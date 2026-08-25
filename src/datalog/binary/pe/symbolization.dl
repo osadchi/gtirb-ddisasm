@@ -437,8 +437,15 @@ block_needs_splitting_at(Target):-
     code_in_block(Target,Block),
     Target != Block.
 
+block_needs_splitting_at(Target):-
+    pe_eh_code_target(Target),
+    code_in_block(Target,_).
+
 data_object_boundary(Target):-
     pe_runtime_target(Target).
+
+data_object_boundary(Target):-
+    pe_eh_data_target(Target).
 
 .decl pe_runtime_function_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
 .output pe_runtime_function_symbolic_expr
@@ -654,6 +661,16 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
     trusted_analyzer_image_base_offset(EA,Target,Size),
     pe_image_base_symbol(ImageBaseSymbol),
     best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+.decl analyzer_ida_inline_rva_predecessor_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output analyzer_ida_inline_rva_predecessor_symbolic_expr
+
+analyzer_ida_inline_rva_predecessor_symbolic_expr(
+    EA,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    analyzer_ida_inline_rva_jump_table_predecessor(
+        _,_,_,EA,Destination),
+    pe_image_base_symbol(ImageBaseSymbol),
+    best_symexpr_symbol(Destination,TargetSymbol,"Beg").
 
 .decl analyzer_pe_metadata_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
 .output analyzer_pe_metadata_image_base_offset_symbolic_expr

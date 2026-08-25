@@ -398,6 +398,20 @@ analyzer_ida_aligned_double_candidate(EA):-
 .decl analyzer_ida_exact_data_item(EA:address,Size:unsigned)
 .input analyzer_ida_exact_data_item
 
+// Exact IDA grammar for an inline PE64 DWORD RVA jump table.  The listing
+// reader emits these tuples only after matching one unique load to one unique
+// definition with Count ordered `dd offset` entries and one common reference.
+.decl analyzer_ida_inline_rva_jump_table_entry(Jump:address,Index:unsigned,Count:unsigned,Reference:address,Destination:address)
+.input analyzer_ida_inline_rva_jump_table_entry
+
+// Intrinsic targets from the fail-closed MSVC FH4 decoder.  Publish these
+// before the fixed point so ordinary block splitting owns the final topology.
+.decl pe_eh_code_target(EA:address)
+.input pe_eh_code_target
+
+.decl pe_eh_data_target(EA:address)
+.input pe_eh_data_target
+
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target
 

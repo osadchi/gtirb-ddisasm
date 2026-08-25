@@ -24,6 +24,7 @@
 #include "Disassembler.h"
 #include "PeEhMetadata.h"
 #include "PeThrowMetadata.h"
+#include "PeVolatileMetadata.h"
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
@@ -5746,6 +5747,27 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 }
             }
         }
+    }
+
+    const ddisasm::PeVolatileMetadata VolatileMetadata =
+        ddisasm::recoverPeVolatileMetadata(Module);
+    const ddisasm::PeVolatileIntegrationStats VolatileStats =
+        ddisasm::addPeVolatileMetadata(
+            Context, Module, VolatileMetadata, SymbolicSizes);
+    if(Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64)
+    {
+        std::cerr << "PE volatile metadata: " << VolatileMetadata.Diagnostic;
+        if(VolatileMetadata.Accepted)
+        {
+            std::cerr << ", expressions=" << VolatileStats.SymbolicExpressions
+                      << ", existing expressions="
+                      << VolatileStats.ExistingSymbolicExpressions
+                      << ", target symbols=" << VolatileStats.TargetSymbols;
+            if(!VolatileStats.Applied)
+                std::cerr << ", integration declined=" << VolatileStats.Diagnostic;
+        }
+        std::cerr << std::endl;
     }
 
     // Apply ThrowInfo only after every ordinary and analyzer expression has

@@ -4544,6 +4544,7 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Module &Module,
                   << " analyzer-confirmed PE32+ PC-relative operands\n";
 }
 
+
 // Direct PE32 E8/E9 operands are relative displacements, so they do not carry
 // base relocations.  If the analyzer decoded the same complete five-byte span
 // to the same target, restore an expression omitted by recursive
@@ -5828,6 +5829,8 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 continue;
             for(gtirb::ByteInterval &Interval : Section.byte_intervals())
             {
+                if(!Interval.getAddress())
+                    continue;
                 const uint8_t *Bytes = Interval.rawBytes<const uint8_t>();
                 for(gtirb::DataBlock &Block : Interval.data_blocks())
                 {
@@ -6031,6 +6034,567 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
 
     Module.addAuxData<gtirb::schema::Encodings>(std::move(TypesTable));
     Module.addAuxData<gtirb::schema::SymbolicExpressionSizes>(std::move(SymbolicSizes));
+}
+
+// Final block recovery can expose a real code boundary after an executable
+// inline RVA table even when an earlier false-positive CodeBlock starts inside
+// the table.  Recover the table only after all analyzer-guided CodeBlocks have
+// been materialized.  A candidate must contain a consecutive run of existing,
+// byte-exact ImageBaseOffset32 expressions and end on a final CodeBlock start.
+// The expressions prove the table contents; this pass changes only block
+// geometry and source labels needed by the MASM printer.
+void recoverPartiallyCoveredRvaTables(gtirb::Context &Context,
+                                      gtirb::Module &Module)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::X64)
+        return;
+
+    auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
+    gtirb::Symbol *ImageBaseSymbol = findFirstSymbol(Module, "__ImageBase");
+    if(!Sizes || !ImageBaseSymbol)
+        return;
+
+    const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+    const auto IsCanonicalNopPrefix = [](const uint8_t *Bytes, uint64_t Size) {
+        return (Size == 1 && Bytes[0] == 0x90)
+            || (Size == 2 && Bytes[0] == 0x66 && Bytes[1] == 0x90)
+            || (Size == 3 && Bytes[0] == 0x0f && Bytes[1] == 0x1f
+                && Bytes[2] == 0x00)
+            || (Size == 4 && Bytes[0] == 0x0f && Bytes[1] == 0x1f
+                && Bytes[2] == 0x40 && Bytes[3] == 0x00);
+    };
+    std::map<uint64_t, gtirb::Node *> ExactPositiveBlocks;
+    const auto IndexBlock = [&](auto &Block) {
+        if(!Block.getAddress() || Block.getSize() == 0)
+            return;
+        const uint64_t Address = static_cast<uint64_t>(*Block.getAddress());
+        auto [It, Inserted] = ExactPositiveBlocks.emplace(Address, &Block);
+        if(!Inserted && It->second != &Block)
+            It->second = nullptr;
+    };
+    for(gtirb::CodeBlock &Block : Module.code_blocks())
+        IndexBlock(Block);
+    for(gtirb::DataBlock &Block : Module.data_blocks())
+        IndexBlock(Block);
+    const auto ExactPositiveBlock = [&](gtirb::Addr Address) -> gtirb::Node * {
+        auto It = ExactPositiveBlocks.find(static_cast<uint64_t>(Address));
+        return It == ExactPositiveBlocks.end() ? nullptr : It->second;
+    };
+
+    struct Plan
+    {
+        struct Field
+        {
+            uint64_t Offset;
+            uint64_t Target;
+            bool ExistingCorrect;
+        };
+        gtirb::ByteInterval *Interval;
+        uint64_t PrefixBegin;
+        uint64_t PrefixSize;
+        uint64_t TableEnd;
+        std::vector<Field> Fields;
+        std::vector<gtirb::DataBlock *> OldDataBlocks;
+        std::vector<gtirb::CodeBlock *> OldCodeBlocks;
+        gtirb::CodeBlock *TailCodeBlock;
+        uint64_t TailCodeEnd;
+        gtirb::DecodeMode TailDecodeMode;
+    };
+    std::vector<Plan> Plans;
+
+    for(gtirb::Section &Section : Module.sections())
+    {
+        if(!Section.isFlagSet(gtirb::SectionFlag::Executable))
+            continue;
+        for(gtirb::ByteInterval &Interval : Section.byte_intervals())
+        {
+            if(!Interval.getAddress())
+                continue;
+            const uint8_t *Bytes = Interval.rawBytes<const uint8_t>();
+            std::vector<uint64_t> CodeStarts;
+            for(const gtirb::CodeBlock &Code : Interval.code_blocks())
+            {
+                if(Code.getSize() != 0)
+                    CodeStarts.push_back(Code.getOffset());
+            }
+            std::sort(CodeStarts.begin(), CodeStarts.end());
+
+            for(gtirb::DataBlock &Block : Interval.data_blocks())
+            {
+                if(Block.getSize() < 1 || Block.getSize() > 7
+                   || Block.getOffset() + Block.getSize()
+                          > Interval.getInitializedSize())
+                    continue;
+                for(uint64_t PrefixSize = 1; PrefixSize <= 4; ++PrefixSize)
+                {
+                    if(Block.getSize() < PrefixSize
+                       || Block.getSize() >= PrefixSize + 4
+                       || !IsCanonicalNopPrefix(Bytes + Block.getOffset(), PrefixSize))
+                        continue;
+
+                    const uint64_t TableBegin = Block.getOffset() + PrefixSize;
+                    const uint64_t ScanEnd = std::min<uint64_t>(
+                        Interval.getInitializedSize(), TableBegin + 64);
+                    std::vector<Plan::Field> Fields;
+                    uint64_t TableEnd = 0;
+                    bool Valid = true;
+                    for(uint64_t Offset = TableBegin;
+                        Offset + 4 <= ScanEnd; Offset += 4)
+                    {
+                        const uint8_t *Field = Bytes + Offset;
+                        const uint64_t Rva = uint64_t{Field[0]}
+                                           | uint64_t{Field[1]} << 8
+                                           | uint64_t{Field[2]} << 16
+                                           | uint64_t{Field[3]} << 24;
+                        if(Rva == 0
+                           || ImageBase > std::numeric_limits<uint64_t>::max() - Rva)
+                            break;
+                        const uint64_t Target = ImageBase + Rva;
+                        if(!ExactPositiveBlock(gtirb::Addr(Target)))
+                            break;
+
+                        bool ExistingCorrect = false;
+                        auto Expressions =
+                            Interval.findSymbolicExpressionsAtOffset(Offset);
+                        if(std::distance(Expressions.begin(), Expressions.end()) == 1)
+                        {
+                            const auto *Value = std::get_if<gtirb::SymAddrAddr>(
+                                &Expressions.begin()->getSymbolicExpression());
+                            const auto TargetAddress =
+                                Value && Value->Sym1
+                                    ? Value->Sym1->getAddress()
+                                    : std::optional<gtirb::Addr>{};
+                            const auto SizeIt = Sizes->find(
+                                gtirb::Offset(Interval.getUUID(), Offset));
+                            ExistingCorrect =
+                                Value && Value->Scale == 1
+                                && Value->Attributes.empty()
+                                && Value->Sym2 == ImageBaseSymbol && TargetAddress
+                                && SizeIt != Sizes->end() && SizeIt->second == 4
+                                && static_cast<int64_t>(
+                                       static_cast<uint64_t>(*TargetAddress))
+                                       + Value->Offset
+                                       == static_cast<int64_t>(Target);
+                        }
+                        Fields.push_back({Offset, Target, ExistingCorrect});
+                        const uint64_t CandidateEnd = Offset + 4;
+                        if(Fields.size() >= 2
+                           && std::binary_search(CodeStarts.begin(),
+                                                 CodeStarts.end(), CandidateEnd))
+                            TableEnd = CandidateEnd;
+                    }
+                    if(!Valid || TableEnd == 0)
+                    {
+                        const uint64_t CandidateEnd =
+                            TableBegin + Fields.size() * 4;
+                        gtirb::CodeBlock *Tail = gtirb::dyn_cast_or_null<gtirb::CodeBlock>(
+                            ExactPositiveBlock(
+                                *Interval.getAddress() + CandidateEnd - 1));
+                        if(Tail && (Tail->getByteInterval() != &Interval
+                                    || Tail->getOffset() + Tail->getSize()
+                                           <= CandidateEnd))
+                            Tail = nullptr;
+                        if(!Valid || Fields.size() < 2 || !Tail)
+                            continue;
+                        TableEnd = CandidateEnd;
+                    }
+                    Fields.resize((TableEnd - TableBegin) / 4);
+                    const size_t ExistingCorrect = std::count_if(
+                        Fields.begin(), Fields.end(), [](const Plan::Field &Field) {
+                            return Field.ExistingCorrect;
+                        });
+                    if(ExistingCorrect < 2)
+                        continue;
+
+                    std::set<gtirb::DataBlock *> OldDataBlockSet;
+                    const uint64_t IntervalAddress =
+                        static_cast<uint64_t>(*Interval.getAddress());
+                    for(uint64_t Offset = Block.getOffset(); Offset < TableEnd; ++Offset)
+                    {
+                        for(gtirb::DataBlock &Old :
+                            Module.findDataBlocksOn(
+                                gtirb::Addr(IntervalAddress + Offset)))
+                        {
+                            if(Old.getByteInterval() == &Interval && Old.getSize() != 0)
+                                OldDataBlockSet.insert(&Old);
+                        }
+                    }
+                    std::vector<gtirb::DataBlock *> OldDataBlocks(
+                        OldDataBlockSet.begin(), OldDataBlockSet.end());
+                    bool ContainsCandidate = false;
+                    for(gtirb::DataBlock *Old : OldDataBlocks)
+                    {
+                        const uint64_t Begin = Old->getOffset();
+                        const uint64_t End = Begin + Old->getSize();
+                        if(Begin >= TableEnd || End <= Block.getOffset())
+                            continue;
+                        if(Begin < Block.getOffset() || End > TableEnd)
+                        {
+                            Valid = false;
+                            break;
+                        }
+                        ContainsCandidate |= Old == &Block;
+                    }
+                    if(!Valid || !ContainsCandidate || OldDataBlocks.empty())
+                        continue;
+
+                    std::set<gtirb::CodeBlock *> OldCodeBlockSet;
+                    for(uint64_t Offset = TableBegin; Offset < TableEnd; ++Offset)
+                    {
+                        for(gtirb::CodeBlock &Old :
+                            Module.findCodeBlocksOn(
+                                gtirb::Addr(IntervalAddress + Offset)))
+                        {
+                            if(Old.getByteInterval() == &Interval && Old.getSize() != 0)
+                                OldCodeBlockSet.insert(&Old);
+                        }
+                    }
+                    std::vector<gtirb::CodeBlock *> OldCodeBlocks(
+                        OldCodeBlockSet.begin(), OldCodeBlockSet.end());
+                    gtirb::CodeBlock *TailCodeBlock = nullptr;
+                    uint64_t TailCodeEnd = 0;
+                    gtirb::DecodeMode TailDecodeMode = gtirb::DecodeMode::Default;
+                    for(gtirb::CodeBlock *Old : OldCodeBlocks)
+                    {
+                        const uint64_t Begin = Old->getOffset();
+                        const uint64_t End = Begin + Old->getSize();
+                        if(Begin >= TableEnd || End <= TableBegin)
+                            continue;
+                        if(Begin < TableBegin || End > TableEnd)
+                        {
+                            if(Begin == TableEnd - 1 && End > TableEnd
+                               && !TailCodeBlock)
+                            {
+                                TailCodeBlock = Old;
+                                TailCodeEnd = End;
+                                TailDecodeMode = Old->getDecodeMode();
+                            }
+                            else
+                            {
+                                Valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if(!Valid || OldCodeBlocks.empty())
+                        continue;
+
+                    for(const Plan &Existing : Plans)
+                    {
+                        if(Existing.Interval == &Interval
+                           && Block.getOffset() < Existing.TableEnd
+                           && Existing.PrefixBegin < TableEnd)
+                        {
+                            Valid = false;
+                            break;
+                        }
+                    }
+                    if(!Valid)
+                        continue;
+                    Plans.push_back({&Interval, Block.getOffset(), PrefixSize,
+                                     TableEnd, std::move(Fields),
+                                     std::move(OldDataBlocks),
+                                     std::move(OldCodeBlocks), TailCodeBlock,
+                                     TailCodeEnd, TailDecodeMode});
+                    break;
+                }
+            }
+        }
+    }
+
+    size_t FieldCount = 0;
+    size_t RemovedDataBlocks = 0;
+    size_t RemovedCodeBlocks = 0;
+    size_t AddedSymbols = 0;
+    size_t ReplacedExpressions = 0;
+    std::map<uint64_t, std::vector<gtirb::Symbol *>> ExactSymbols;
+    for(gtirb::Symbol &Symbol : Module.symbols())
+    {
+        if(auto Address = Symbol.getAddress(); Address && !Symbol.getAtEnd())
+            ExactSymbols[static_cast<uint64_t>(*Address)].push_back(&Symbol);
+    }
+    for(const Plan &Item : Plans)
+    {
+        for(gtirb::CodeBlock *Block : Item.OldCodeBlocks)
+        {
+            Item.Interval->removeBlock(Block);
+            ++RemovedCodeBlocks;
+        }
+        for(gtirb::DataBlock *Block : Item.OldDataBlocks)
+        {
+            Item.Interval->removeBlock(Block);
+            ++RemovedDataBlocks;
+        }
+        Item.Interval->addBlock<gtirb::DataBlock>(
+            Context, Item.PrefixBegin, Item.PrefixSize);
+        if(Item.TailCodeBlock)
+        {
+            Item.Interval->addBlock<gtirb::CodeBlock>(
+                Context, Item.TableEnd, Item.TailCodeEnd - Item.TableEnd,
+                Item.TailDecodeMode);
+        }
+
+        auto AddSourceSymbol = [&](uint64_t Offset) {
+            const uint64_t Address =
+                static_cast<uint64_t>(*Item.Interval->getAddress()) + Offset;
+            std::ostringstream NameStream;
+            NameStream << "$L_" << std::hex << Address;
+            const std::string Name = NameStream.str();
+            if(!findSymbol(Module, gtirb::Addr(Address), Name))
+            {
+                Module.addSymbol(Context, gtirb::Addr(Address), Name);
+                ++AddedSymbols;
+            }
+        };
+        for(const Plan::Field &Field : Item.Fields)
+        {
+            std::set<uint64_t> RemoveExpressionOffsets;
+            for(auto Expression : Item.Interval->findSymbolicExpressionsAtOffset(
+                    Field.Offset, Field.Offset + 4))
+                RemoveExpressionOffsets.insert(Expression.getOffset());
+            for(uint64_t Offset : RemoveExpressionOffsets)
+            {
+                Item.Interval->removeSymbolicExpression(Offset);
+                Sizes->erase(gtirb::Offset(Item.Interval->getUUID(), Offset));
+            }
+
+            gtirb::Symbol *TargetSymbol = nullptr;
+            if(auto It = ExactSymbols.find(Field.Target); It != ExactSymbols.end())
+            {
+                const std::array<std::string, 3> Preferred = {
+                    [&] {
+                        std::ostringstream Name;
+                        Name << "$L_" << std::hex << Field.Target;
+                        return Name.str();
+                    }(),
+                    [&] {
+                        std::ostringstream Name;
+                        Name << ".L_" << std::hex << Field.Target;
+                        return Name.str();
+                    }(),
+                    [&] {
+                        std::ostringstream Name;
+                        Name << "FUN_" << std::hex << Field.Target;
+                        return Name.str();
+                    }()};
+                for(const std::string &Name : Preferred)
+                {
+                    auto Found = std::find_if(
+                        It->second.begin(), It->second.end(),
+                        [&](const gtirb::Symbol *Symbol) {
+                            return Symbol->getName() == Name;
+                        });
+                    if(Found != It->second.end())
+                    {
+                        TargetSymbol = *Found;
+                        break;
+                    }
+                }
+                if(!TargetSymbol && !It->second.empty())
+                    TargetSymbol = It->second.front();
+            }
+            if(!TargetSymbol)
+            {
+                std::ostringstream Name;
+                Name << "$L_" << std::hex << Field.Target;
+                TargetSymbol = Module.addSymbol(
+                    Context, gtirb::Addr(Field.Target), Name.str());
+                ExactSymbols[Field.Target].push_back(TargetSymbol);
+                ++AddedSymbols;
+            }
+            Item.Interval->addSymbolicExpression<gtirb::SymAddrAddr>(
+                Field.Offset, 1, 0, TargetSymbol, ImageBaseSymbol,
+                gtirb::SymAttributeSet{});
+            (*Sizes)[gtirb::Offset(Item.Interval->getUUID(), Field.Offset)] = 4;
+            Item.Interval->addBlock<gtirb::DataBlock>(Context, Field.Offset, 4);
+            AddSourceSymbol(Field.Offset);
+            ++FieldCount;
+            ++ReplacedExpressions;
+        }
+        AddSourceSymbol(Item.TableEnd);
+    }
+    if(!Plans.empty())
+    {
+        std::cerr << "INFO: Recovered " << Plans.size()
+                  << " partially covered NOP-prefixed RVA tables ("
+                  << FieldCount << " fields, " << RemovedDataBlocks
+                  << " old data blocks, " << RemovedCodeBlocks
+                  << " old code blocks, " << AddedSymbols
+                  << " symbols, " << ReplacedExpressions
+                  << " expressions)\n";
+    }
+}
+
+void materializeExactPeUnwindBoundaryAnchors(
+    gtirb::Context &Context, gtirb::Module &Module)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::X64)
+        return;
+
+    std::set<uint64_t> ExpressionAddresses;
+    for(gtirb::Section &Section : Module.sections())
+    {
+        if(Section.getName() != ".rdata" && Section.getName() != "CONST")
+            continue;
+        for(gtirb::ByteInterval &Interval : Section.byte_intervals())
+        {
+            if(!Interval.getAddress())
+                continue;
+            const uint64_t Base = static_cast<uint64_t>(*Interval.getAddress());
+            for(auto Expression : Interval.symbolic_expressions())
+                ExpressionAddresses.insert(Base + Expression.getOffset());
+        }
+    }
+    const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+    const ModuleByteReader Reader(Module);
+    const auto InExecutableSection = [&](uint64_t Address) {
+        for(gtirb::Section &Section : Module.findSectionsOn(gtirb::Addr(Address)))
+            if(Section.isFlagSet(gtirb::SectionFlag::Executable))
+                return true;
+        return false;
+    };
+    const auto InInitializedNonExecutableSection = [&](uint64_t Address) {
+        for(gtirb::Section &Section : Module.findSectionsOn(gtirb::Addr(Address)))
+            if(!Section.isFlagSet(gtirb::SectionFlag::Executable)
+               && !Module.findByteIntervalsOn(gtirb::Addr(Address)).empty())
+                return true;
+        return false;
+    };
+    std::set<uint64_t> Sources;
+    for(uint64_t Source : ExpressionAddresses)
+    {
+        if(ExpressionAddresses.count(Source + 4) == 0
+           || ExpressionAddresses.count(Source + 8) == 0)
+            continue;
+        const auto StartRva = Reader.read(Source, 4);
+        const auto EndRva = Reader.read(Source + 4, 4);
+        const auto UnwindRva = Reader.read(Source + 8, 4);
+        if(!StartRva || !EndRva || !UnwindRva || *StartRva >= *EndRva
+           || *UnwindRva == 0
+           || ImageBase > std::numeric_limits<uint64_t>::max() - *StartRva
+           || ImageBase > std::numeric_limits<uint64_t>::max() - *EndRva
+           || ImageBase > std::numeric_limits<uint64_t>::max() - *UnwindRva)
+            continue;
+        const uint64_t Start = ImageBase + *StartRva;
+        const uint64_t End = ImageBase + *EndRva;
+        const uint64_t Unwind = ImageBase + (*UnwindRva & ~uint64_t{3});
+        if(!InExecutableSection(Start) || End == 0
+           || !InExecutableSection(End - 1)
+           || !InInitializedNonExecutableSection(Unwind))
+            continue;
+        Sources.insert(Source);
+        Sources.insert(Source + 4);
+    }
+
+    struct Rewrite
+    {
+        gtirb::ByteInterval *Interval;
+        uint64_t Offset;
+        uint64_t Target;
+        int64_t Scale;
+        gtirb::Symbol *Base;
+        gtirb::SymAttributeSet Attributes;
+    };
+    std::vector<Rewrite> Rewrites;
+    std::map<uint64_t, gtirb::ByteInterval *> AnchorIntervals;
+    size_t Rejected = 0;
+    for(uint64_t Source : Sources)
+    {
+        auto Intervals = Module.findByteIntervalsOn(gtirb::Addr(Source));
+        if(Intervals.empty())
+            continue;
+        gtirb::ByteInterval &Interval = Intervals.front();
+        if(!Interval.getAddress())
+            continue;
+        const uint64_t Offset = Source - static_cast<uint64_t>(*Interval.getAddress());
+        auto Expressions = Interval.findSymbolicExpressionsAtOffset(Offset);
+        if(std::distance(Expressions.begin(), Expressions.end()) != 1)
+        {
+            ++Rejected;
+            continue;
+        }
+        const auto *Value = std::get_if<gtirb::SymAddrAddr>(
+            &Expressions.begin()->getSymbolicExpression());
+        if(!Value || Value->Scale != 1 || Value->Offset == 0
+           || !Value->Attributes.empty() || !Value->Sym1 || !Value->Sym2
+           || Value->Sym2->getName() != "__ImageBase"
+           || !Value->Sym1->getAddress())
+            continue;
+        const int64_t Resolved = static_cast<int64_t>(
+                                     static_cast<uint64_t>(*Value->Sym1->getAddress()))
+                               + Value->Offset;
+        if(Resolved < 0)
+        {
+            ++Rejected;
+            continue;
+        }
+        const uint64_t Target = static_cast<uint64_t>(Resolved);
+        gtirb::ByteInterval *TargetInterval = nullptr;
+        for(gtirb::ByteInterval &Candidate :
+            Module.findByteIntervalsOn(gtirb::Addr(Target)))
+        {
+            if(!Candidate.getAddress() || !Candidate.getSection()
+               || !Candidate.getSection()->isFlagSet(gtirb::SectionFlag::Executable))
+                continue;
+            if(TargetInterval && TargetInterval != &Candidate)
+            {
+                TargetInterval = nullptr;
+                break;
+            }
+            TargetInterval = &Candidate;
+        }
+        if(!TargetInterval)
+        {
+            ++Rejected;
+            continue;
+        }
+        AnchorIntervals.emplace(Target, TargetInterval);
+        Rewrites.push_back({&Interval, Offset, Target, Value->Scale,
+                            Value->Sym2, Value->Attributes});
+    }
+
+    std::map<uint64_t, gtirb::Symbol *> Anchors;
+    size_t AddedBlocks = 0;
+    size_t AddedSymbols = 0;
+    for(const auto &[Target, Interval] : AnchorIntervals)
+    {
+        auto ExactBlocks = Module.findBlocksAt(gtirb::Addr(Target));
+        if(ExactBlocks.empty())
+        {
+            const uint64_t Offset =
+                Target - static_cast<uint64_t>(*Interval->getAddress());
+            Interval->addBlock<gtirb::CodeBlock>(
+                Context, Offset, 0, gtirb::DecodeMode::Default);
+            ++AddedBlocks;
+        }
+
+        gtirb::Symbol *Anchor = nullptr;
+        std::ostringstream Name;
+        Name << "$L_" << std::hex << Target;
+        if(gtirb::Symbol *Existing = findSymbol(Module, gtirb::Addr(Target), Name.str()))
+            Anchor = Existing;
+        else
+        {
+            Anchor = Module.addSymbol(Context, gtirb::Addr(Target), Name.str());
+            ++AddedSymbols;
+        }
+        Anchors.emplace(Target, Anchor);
+    }
+
+    for(const Rewrite &Item : Rewrites)
+    {
+        Item.Interval->removeSymbolicExpression(Item.Offset);
+        Item.Interval->addSymbolicExpression<gtirb::SymAddrAddr>(
+            Item.Offset, Item.Scale, 0, Anchors.at(Item.Target), Item.Base,
+            Item.Attributes);
+    }
+    std::cerr << "INFO: Materialized " << Rewrites.size()
+              << " exact PE unwind function-boundary anchors ("
+              << Sources.size() << " source fields, "
+              << AddedBlocks << " zero code blocks, " << AddedSymbols
+              << " symbols, rejected=" << Rejected << ")\n";
 }
 
 void buildAlignments(gtirb::Module &Module, souffle::SouffleProgram &Program)
@@ -7771,6 +8335,13 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                       [&] { recoverIdaCallFallthroughResynchronizations(Context, Module, Program); });
     runTransformStage("recoverIdaRel32TerminatedCodeBlocks",
                       [&] { recoverIdaRel32TerminatedCodeBlocks(Context, Module, Program); });
+    runTransformStage("materializeExactPeUnwindBoundaryAnchors",
+                      [&] {
+                          materializeExactPeUnwindBoundaryAnchors(
+                              Context, Module);
+                      });
+    runTransformStage("recoverPartiallyCoveredRvaTables",
+                      [&] { recoverPartiallyCoveredRvaTables(Context, Module); });
     runTransformStage("buildCfiDirectives", [&] { buildCfiDirectives(Module, Program); });
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus

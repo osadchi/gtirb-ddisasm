@@ -932,6 +932,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
 
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
+    uint64_t OwnerCount = 0;
     uint64_t FunctionFallthroughCount = 0;
     uint64_t IntraCodeEdgeCount = 0;
     std::unordered_map<std::string, uint64_t> CodeSectionBytes;
@@ -996,6 +997,14 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         }
 
         getField(Header, Row, "function_entry", FunctionEntry);
+        uint64_t FunctionAddress = 0;
+        if(parseUnsigned(FunctionEntry, FunctionAddress))
+        {
+            addTuple(AnalyzerNamespace, "analyzer_code_block_owner", LineNumber,
+                     std::to_string(Start) + "\t" + std::to_string(Size)
+                         + "\t" + std::to_string(FunctionAddress));
+            ++OwnerCount;
+        }
         getField(Header, Row, "fallthrough", FallthroughText);
         if(HavePreviousFallthrough && PreviousFallthrough == Start
            && !FunctionEntry.empty() && FunctionEntry == PreviousFunctionEntry)
@@ -1020,6 +1029,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer intra-function fallthrough blocks: "
               << FunctionFallthroughCount << "\n";
+    std::cerr << "Loaded analyzer code block owners: " << OwnerCount << "\n";
     std::cerr << "Loaded analyzer intra-code edges: " << IntraCodeEdgeCount << "\n";
 }
 
@@ -3024,29 +3034,32 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
             }
         }
 
-        // A short JNE carries a signed disp8 rather than a disp32.  Preserve
+        // A short Jcc carries a signed disp8 rather than a disp32.  Preserve
         // the same exact xref/bytes/next-instruction proof used above, with a
-        // distinct kind so the late builder can retain the one-byte width.
+        // distinct kind so downstream recovery retains the one-byte width.
         if(FromKind == "code" && RefType.find("JUMP") != std::string::npos
            && getField(Header, Row, "instr_size", InstructionSizeText)
            && getField(Header, Row, "instr_bytes", InstructionBytes)
            && parseUnsigned(InstructionSizeText, InstructionSize) && InstructionSize == 2
            && InstructionBytes.size() == 4
-           && upperCopy(InstructionBytes).rfind("75", 0) == 0
            && From + InstructionSize <= static_cast<uint64_t>(INT64_MAX)
            && Target <= static_cast<uint64_t>(INT64_MAX))
         {
             const int64_t Displacement = static_cast<int64_t>(Target)
                                        - static_cast<int64_t>(From + InstructionSize);
+            uint64_t Opcode = 0;
             uint64_t Encoded = 0;
-            if(Displacement >= INT8_MIN && Displacement <= INT8_MAX
+            if(parseLittleEndianHexValue(InstructionBytes.substr(0, 2), 1, Opcode)
+               && Opcode >= 0x70 && Opcode <= 0x7f
+               && Displacement >= INT8_MIN && Displacement <= INT8_MAX
                && parseLittleEndianHexValue(InstructionBytes.substr(2), 1, Encoded)
                && static_cast<uint8_t>(Encoded)
                       == static_cast<uint8_t>(static_cast<int8_t>(Displacement)))
             {
                 addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
                          std::to_string(From + 1) + "\t" + std::to_string(Target) + "\t"
-                             + std::to_string(From) + "\t2\tjne8");
+                             + std::to_string(From) + "\t2\t"
+                             + (Opcode == 0x75 ? "jne8" : "jcc8"));
                 ++PcRelativeOperandCount;
             }
         }

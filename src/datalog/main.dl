@@ -216,6 +216,10 @@ binary_isa(ArchName):-
 .decl analyzer_code_block(EA:address,Size:unsigned)
 .input analyzer_code_block
 
+.decl analyzer_code_block_owner(EA:address,Size:unsigned,Function:address)
+.input analyzer_code_block_owner
+.output analyzer_code_block_owner
+
 .decl analyzer_intra_code_edge(From:address,To:address)
 .input analyzer_intra_code_edge
 

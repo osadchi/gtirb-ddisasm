@@ -417,6 +417,28 @@ analyzer_retyped_delphi_property_block(Block):-
 analyzer_jump_table_entry_start(EA):-
     analyzer_jump_table_entry(_,EA,_).
 
+.decl analyzer_conditional_branch_target_block_evidence(Jump:address,Block:address,Size:unsigned,Function:address)
+.output analyzer_conditional_branch_target_block_evidence
+
+.decl analyzer_short_conditional_operand(Operand:address,Target:address,Jump:address,InstructionSize:unsigned)
+
+analyzer_short_conditional_operand(Operand,Target,Jump,InstructionSize):-
+    analyzer_pcrel_operand(Operand,Target,Jump,InstructionSize,"jne8").
+
+analyzer_short_conditional_operand(Operand,Target,Jump,InstructionSize):-
+    analyzer_pcrel_operand(Operand,Target,Jump,InstructionSize,"jcc8").
+
+analyzer_conditional_branch_target_block_evidence(Jump,Block,Size,Function):-
+    analyzer_short_conditional_operand(Operand,Block,Jump,2),
+    Operand = Jump + 1,
+    analyzer_code_block_owner(Source,SourceSize,Function),
+    Source <= Jump,
+    Jump + 2 <= Source + SourceSize,
+    analyzer_code_block_owner(Block,Size,Function),
+    analyzer_intra_code_edge(Source,Block),
+    code_in_refined_block(Block,_),
+    !analyzer_jump_table_entry_start(Block).
+
 // Recover only analyzer-confirmed procedure entries that did not survive the
 // final code-block selection.  Ghidra supplies the exact span and IDA must
 // decode its first instruction inside a procedure; pointer-record overlaps

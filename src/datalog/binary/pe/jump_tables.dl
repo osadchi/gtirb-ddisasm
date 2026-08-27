@@ -40,9 +40,12 @@ PE-specific pre-code-inference jump table rules
 .decl analyzer_ida_inline_rva_jump_table_span_conflict(Jump:address)
 .decl analyzer_ida_inline_rva_jump_table_valid_entry(Jump:address,TableStart:address,Index:unsigned,Count:unsigned,Reference:address,EA:address,Destination:address)
 .decl analyzer_ida_inline_rva_jump_table(Jump:address,TableStart:address,Count:unsigned,Reference:address)
+.output analyzer_ida_inline_rva_jump_table
 .decl analyzer_ida_inline_rva_jump_table_trusted_entry(Jump:address,TableStart:address,Index:unsigned,Count:unsigned,Reference:address,EA:address,Destination:address)
 .decl analyzer_ida_inline_rva_jump_table_predecessor(Jump:address,TableStart:address,Reference:address,EA:address,Destination:address)
+.output analyzer_ida_inline_rva_jump_table_predecessor
 .decl analyzer_ida_inline_rva_jump_table_operand(EA:address,Reference:address,Destination:address)
+.output analyzer_ida_inline_rva_jump_table_operand
 .decl analyzer_ida_inline_rva_symbolic_expression(EA:address,Destination:address)
 .output analyzer_ida_inline_rva_symbolic_expression
 

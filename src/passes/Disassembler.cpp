@@ -14210,6 +14210,7 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
     size_t RejectedTargetMismatch = 0;
     size_t RejectedUnmappedTarget = 0;
     size_t RejectedMissingExpression = 0;
+    size_t RejectedAddressOverflow = 0;
     struct InstructionOperandSpan
     {
         uint64_t Begin;
@@ -14317,6 +14318,11 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
             if(Size != 4)
             {
                 ++RejectedNotDword;
+                continue;
+            }
+            if(EA > std::numeric_limits<uint64_t>::max() - 4)
+            {
+                ++RejectedAddressOverflow;
                 continue;
             }
             if(OperandStartsAt(EA))
@@ -14916,6 +14922,8 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
               << " rejected_unmapped_target=" << RejectedUnmappedTarget
               << " rejected_missing_expression="
               << RejectedMissingExpression
+              << " rejected_address_overflow="
+              << RejectedAddressOverflow
               << " ledger=" << ScalarLedgerPath.string() << "\n";
     if(ScalarAccepted != ScalarApplied)
         throw std::runtime_error(

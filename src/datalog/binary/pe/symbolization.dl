@@ -631,6 +631,19 @@ base_relative_operand(EA_def2,Op_index_access,RVA):-
 
 .decl base_relative_symbolic_operand(EA:address,Index:operand_index,Dest:address)
 
+.decl analyzer_instruction_operand_byte_span(Begin:address,End:address)
+.output analyzer_instruction_operand_byte_span
+
+analyzer_instruction_operand_byte_span(EA + Disp_offset,
+                                       EA + Disp_offset + Size):-
+    instruction_displacement_offset(EA,_,Disp_offset,Size),
+    Size > 0.
+
+analyzer_instruction_operand_byte_span(EA + Imm_offset,
+                                       EA + Imm_offset + Size):-
+    instruction_immediate_offset(EA,_,Imm_offset,Size),
+    Size > 0.
+
 symbol_minus_symbol(EA+Disp_offset,Size,ImageBase,ImageBase+Value,1,0),
 base_relative_symbolic_operand(EA,Op_index,Value):-
     base_relative_operand(EA,Op_index,Value),

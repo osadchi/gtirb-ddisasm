@@ -14196,7 +14196,239 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
         if(Begin <= std::numeric_limits<uint64_t>::max() - 4)
             RawSpans.push_back({Begin, Begin + 4});
     }
-    if(RawSpans.empty())
+    struct ScalarSpan
+    {
+        uint64_t Begin;
+        uint64_t End;
+        uint64_t Target;
+    };
+    std::vector<ScalarSpan> ScalarSpans;
+    size_t ScalarCandidates = 0;
+    size_t ScalarAccepted = 0;
+    size_t RejectedInstructionOperand = 0;
+    size_t RejectedNotDword = 0;
+    size_t RejectedTargetMismatch = 0;
+    size_t RejectedUnmappedTarget = 0;
+    size_t RejectedMissingExpression = 0;
+    struct InstructionOperandSpan
+    {
+        uint64_t Begin;
+        uint64_t End;
+    };
+    std::vector<InstructionOperandSpan> InstructionOperandSpans;
+    if(auto *Relation = Program.getRelation(
+           "analyzer_instruction_operand_byte_span"))
+        for(auto &Tuple : *Relation)
+        {
+            gtirb::Addr Begin, End;
+            Tuple >> Begin >> End;
+            const uint64_t BeginValue = static_cast<uint64_t>(Begin);
+            const uint64_t EndValue = static_cast<uint64_t>(End);
+            if(BeginValue < EndValue)
+                InstructionOperandSpans.push_back(
+                    {BeginValue, EndValue});
+        }
+    std::sort(InstructionOperandSpans.begin(),
+              InstructionOperandSpans.end(),
+              [](const InstructionOperandSpan &Left,
+                 const InstructionOperandSpan &Right) {
+                  return std::tie(Left.Begin, Left.End)
+                       < std::tie(Right.Begin, Right.End);
+              });
+    const auto OperandStartsAt = [&](uint64_t Address) {
+        const auto It = std::lower_bound(
+            InstructionOperandSpans.begin(),
+            InstructionOperandSpans.end(), Address,
+            [](const InstructionOperandSpan &Span, uint64_t Address) {
+                return Span.Begin < Address;
+            });
+        return It != InstructionOperandSpans.end()
+            && It->Begin == Address;
+    };
+    const uint64_t ImageBase =
+        static_cast<uint64_t>(Module.getPreferredAddr());
+    const ModuleByteReader Reader(Module);
+    struct ScalarInput
+    {
+        uint64_t EA;
+        uint64_t Target;
+        uint64_t Size;
+    };
+    std::vector<ScalarInput> ScalarInputs;
+    if(auto *Relation = Program.getRelation("analyzer_image_base_offset"))
+        for(auto &Tuple : *Relation)
+        {
+            gtirb::Addr EAValue, TargetValue;
+            uint64_t Size;
+            Tuple >> EAValue >> TargetValue >> Size;
+            ScalarInputs.push_back(
+                {static_cast<uint64_t>(EAValue),
+                 static_cast<uint64_t>(TargetValue), Size});
+        }
+    if(auto *ExpressionSizes =
+           Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+        for(gtirb::ByteInterval &Interval : Module.byte_intervals())
+        {
+            if(!Interval.getAddress())
+                continue;
+            const uint64_t IntervalBase =
+                static_cast<uint64_t>(*Interval.getAddress());
+            for(const auto Element : Interval.symbolic_expressions())
+            {
+                const auto *Value = std::get_if<gtirb::SymAddrAddr>(
+                    &Element.getSymbolicExpression());
+                const gtirb::Offset Key(
+                    Interval.getUUID(), Element.getOffset());
+                const auto Size = ExpressionSizes->find(Key);
+                if(!Value || Value->Scale != 1 || Value->Offset != 0
+                   || !Value->Sym1 || !Value->Sym1->getAddress()
+                   || !Value->Sym2
+                   || Value->Sym2->getName() != "__ImageBase"
+                   || Value->Attributes.count(gtirb::SymAttribute::PCREL) != 0
+                   || Size == ExpressionSizes->end() || Size->second != 4
+                   || IntervalBase
+                          > std::numeric_limits<uint64_t>::max()
+                                - Element.getOffset())
+                    continue;
+                ScalarInputs.push_back(
+                    {IntervalBase + Element.getOffset(),
+                     static_cast<uint64_t>(*Value->Sym1->getAddress()), 4});
+            }
+        }
+    std::sort(ScalarInputs.begin(), ScalarInputs.end(),
+              [](const ScalarInput &Left, const ScalarInput &Right) {
+                  return std::tie(Left.EA, Left.Target, Left.Size)
+                       < std::tie(Right.EA, Right.Target, Right.Size);
+              });
+    ScalarInputs.erase(
+        std::unique(ScalarInputs.begin(), ScalarInputs.end(),
+                    [](const ScalarInput &Left, const ScalarInput &Right) {
+                        return Left.EA == Right.EA
+                            && Left.Target == Right.Target
+                            && Left.Size == Right.Size;
+                    }),
+        ScalarInputs.end());
+    for(const ScalarInput &Input : ScalarInputs)
+        {
+            ++ScalarCandidates;
+            const uint64_t EA = Input.EA;
+            const uint64_t Target = Input.Target;
+            const uint64_t Size = Input.Size;
+            if(Size != 4)
+            {
+                ++RejectedNotDword;
+                continue;
+            }
+            if(OperandStartsAt(EA))
+            {
+                ++RejectedInstructionOperand;
+                continue;
+            }
+            gtirb::ByteInterval *Interval = nullptr;
+            for(gtirb::ByteInterval &Candidate :
+                Module.findByteIntervalsOn(gtirb::Addr(EA)))
+            {
+                auto *Section = Candidate.getSection();
+                if(!Candidate.getAddress() || !Section
+                   || !Section->isFlagSet(
+                          gtirb::SectionFlag::Executable)
+                   || EA + 4
+                          > static_cast<uint64_t>(*Candidate.getAddress())
+                                + Candidate.getSize())
+                    continue;
+                if(Interval && Interval != &Candidate)
+                {
+                    Interval = nullptr;
+                    break;
+                }
+                Interval = &Candidate;
+            }
+            const auto Raw = Reader.read(EA, 4);
+            if(!Interval || !Raw || *Raw > UINT32_MAX
+               || ImageBase > std::numeric_limits<uint64_t>::max() - *Raw
+               || ImageBase + *Raw != Target)
+            {
+                ++RejectedTargetMismatch;
+                continue;
+            }
+            const uint64_t ExpressionOffset =
+                EA - static_cast<uint64_t>(*Interval->getAddress());
+            bool HasExactExpression = false;
+            for(const auto Element :
+                Interval->findSymbolicExpressionsAtOffset(ExpressionOffset))
+            {
+                if(Element.getOffset() != ExpressionOffset)
+                    continue;
+                const auto *Value = std::get_if<gtirb::SymAddrAddr>(
+                    &Element.getSymbolicExpression());
+                HasExactExpression = HasExactExpression
+                    || (Value && Value->Scale == 1 && Value->Offset == 0
+                        && Value->Sym1 && Value->Sym1->getAddress()
+                        && static_cast<uint64_t>(*Value->Sym1->getAddress())
+                               == Target
+                        && Value->Sym2
+                        && Value->Sym2->getName() == "__ImageBase"
+                        && Value->Attributes.count(
+                               gtirb::SymAttribute::PCREL) == 0);
+            }
+            if(!HasExactExpression)
+            {
+                ++RejectedMissingExpression;
+                continue;
+            }
+            bool CoveredByCode = false;
+            for(const gtirb::CodeBlock &Block :
+                Module.findCodeBlocksOn(gtirb::Addr(EA)))
+                CoveredByCode = CoveredByCode
+                    || (Block.getAddress() && Block.getSize() != 0
+                        && EA + 4
+                               <= static_cast<uint64_t>(*Block.getAddress())
+                                      + Block.getSize());
+            size_t TargetIntervals = 0;
+            for(const gtirb::ByteInterval &TargetInterval :
+                Module.findByteIntervalsOn(gtirb::Addr(Target)))
+            {
+                (void)TargetInterval;
+                ++TargetIntervals;
+            }
+            size_t TargetPositiveBlocks = 0;
+            for(const gtirb::CodeBlock &Block :
+                Module.findCodeBlocksOn(gtirb::Addr(Target)))
+                TargetPositiveBlocks += Block.getSize() != 0;
+            for(const gtirb::DataBlock &Block :
+                Module.findDataBlocksOn(gtirb::Addr(Target)))
+                TargetPositiveBlocks += Block.getSize() != 0;
+            bool TargetSymbol = false;
+            for(const gtirb::Symbol &Symbol :
+                Module.findSymbols(gtirb::Addr(Target)))
+                TargetSymbol = TargetSymbol
+                    || (Symbol.getAddress() && !Symbol.getAtEnd()
+                        && static_cast<uint64_t>(*Symbol.getAddress())
+                               == Target);
+            if(!CoveredByCode || TargetIntervals != 1
+               || TargetPositiveBlocks != 1 || !TargetSymbol)
+            {
+                ++RejectedUnmappedTarget;
+                continue;
+            }
+            ScalarSpans.push_back({EA, EA + 4, Target});
+            ++ScalarAccepted;
+        }
+    std::sort(ScalarSpans.begin(), ScalarSpans.end(),
+              [](const ScalarSpan &Left, const ScalarSpan &Right) {
+                  return std::tie(Left.Begin, Left.End, Left.Target)
+                       < std::tie(Right.Begin, Right.End, Right.Target);
+              });
+    ScalarSpans.erase(
+        std::unique(ScalarSpans.begin(), ScalarSpans.end(),
+                    [](const ScalarSpan &Left, const ScalarSpan &Right) {
+                        return Left.Begin == Right.Begin
+                            && Left.End == Right.End
+                            && Left.Target == Right.Target;
+                    }),
+        ScalarSpans.end());
+    ScalarAccepted = ScalarSpans.size();
+    if(RawSpans.empty() && ScalarSpans.empty())
         return;
 
     struct Candidate
@@ -14335,6 +14567,29 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
 
     auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
     auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+    std::filesystem::path ScalarLedgerPath =
+        "accepted_scalar_rva_cells.tsv";
+    if(const char *ExactLedger =
+           std::getenv("DDISASM_EXACT_TARGET_PREFLIGHT_LEDGER");
+       ExactLedger && *ExactLedger)
+        ScalarLedgerPath =
+            std::filesystem::path(ExactLedger).parent_path()
+            / "accepted_scalar_rva_cells.tsv";
+    {
+        std::ofstream Ledger(
+            ScalarLedgerPath, std::ios::binary | std::ios::trunc);
+        if(!Ledger)
+            throw std::runtime_error(
+                "cannot open accepted scalar RVA cell ledger");
+        Ledger << "source\tend\ttarget\tsize\n";
+        for(const ScalarSpan &Span : ScalarSpans)
+            Ledger << "0x" << std::hex << Span.Begin << "\t0x"
+                   << Span.End << "\t0x" << Span.Target << std::dec
+                   << "\t4\n";
+        if(!Ledger)
+            throw std::runtime_error(
+                "failed writing accepted scalar RVA cell ledger");
+    }
     size_t RemovedCode = 0;
     size_t RemovedData = 0;
     for(const Plan &Item : Plans)
@@ -14421,11 +14676,250 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
             }
         }
     }
+    std::map<gtirb::UUID, std::vector<gtirb::Symbol *> > SymbolsByReferent;
+    for(gtirb::Symbol &Symbol : Module.symbols())
+        if(auto *Code = Symbol.getReferent<gtirb::CodeBlock>())
+            SymbolsByReferent[Code->getUUID()].push_back(&Symbol);
+        else if(auto *Data = Symbol.getReferent<gtirb::DataBlock>())
+            SymbolsByReferent[Data->getUUID()].push_back(&Symbol);
+    size_t ScalarApplied = 0;
+    for(const ScalarSpan &Span : ScalarSpans)
+    {
+        gtirb::ByteInterval *Interval = nullptr;
+        for(gtirb::ByteInterval &Candidate :
+            Module.findByteIntervalsOn(gtirb::Addr(Span.Begin)))
+        {
+            if(!Candidate.getAddress()
+               || Span.End
+                      > static_cast<uint64_t>(*Candidate.getAddress())
+                            + Candidate.getSize())
+                continue;
+            if(Interval && Interval != &Candidate)
+            {
+                Interval = nullptr;
+                break;
+            }
+            Interval = &Candidate;
+        }
+        if(!Interval)
+            continue;
+        std::set<gtirb::CodeBlock *> CodeBlocks;
+        std::set<gtirb::DataBlock *> DataBlocks;
+        for(uint64_t Address = Span.Begin; Address < Span.End; ++Address)
+        {
+            for(gtirb::CodeBlock &Block :
+                Module.findCodeBlocksOn(gtirb::Addr(Address)))
+                if(Block.getAddress() && Block.getSize() != 0
+                   && static_cast<uint64_t>(*Block.getAddress()) < Span.End
+                   && Span.Begin
+                          < static_cast<uint64_t>(*Block.getAddress())
+                                + Block.getSize())
+                    CodeBlocks.insert(&Block);
+            for(gtirb::DataBlock &Block :
+                Module.findDataBlocksOn(gtirb::Addr(Address)))
+                if(Block.getAddress() && Block.getSize() != 0
+                   && static_cast<uint64_t>(*Block.getAddress()) < Span.End
+                   && Span.Begin
+                          < static_cast<uint64_t>(*Block.getAddress())
+                                + Block.getSize())
+                    DataBlocks.insert(&Block);
+        }
+        if(CodeBlocks.empty())
+        {
+            bool AlreadyData = false;
+            for(const gtirb::DataBlock *Block : DataBlocks)
+                AlreadyData = AlreadyData
+                    || (Block->getAddress()
+                        && static_cast<uint64_t>(*Block->getAddress())
+                               <= Span.Begin
+                        && Span.End
+                               <= static_cast<uint64_t>(*Block->getAddress())
+                                      + Block->getSize());
+            ScalarApplied += AlreadyData;
+            continue;
+        }
+        struct ScalarFragment
+        {
+            gtirb::UUID SourceId;
+            uint64_t Begin;
+            uint64_t End;
+            bool Code;
+            gtirb::DecodeMode DecodeMode;
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> Alignment;
+        };
+        std::vector<ScalarFragment> Fragments;
+        struct PendingScalarSymbol
+        {
+            gtirb::Symbol *Symbol;
+            gtirb::UUID SourceId;
+            uint64_t Address;
+            bool AtEnd;
+        };
+        std::vector<PendingScalarSymbol> PendingSymbols;
+        std::optional<uint64_t> DataAlignment;
+        const auto RemoveBlock = [&](auto *Block, bool IsCode) {
+            const uint64_t Begin =
+                static_cast<uint64_t>(*Block->getAddress());
+            const uint64_t End = Begin + Block->getSize();
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> Alignment;
+            gtirb::DecodeMode DecodeMode = gtirb::DecodeMode::Default;
+            if constexpr(std::is_same_v<
+                             std::decay_t<decltype(*Block)>,
+                             gtirb::DataBlock>)
+                if(Encodings)
+                    if(auto It = Encodings->find(Block->getUUID());
+                       It != Encodings->end())
+                        Encoding = It->second;
+            if constexpr(std::is_same_v<
+                             std::decay_t<decltype(*Block)>,
+                             gtirb::CodeBlock>)
+                DecodeMode = Block->getDecodeMode();
+            if(Alignments)
+                if(auto It = Alignments->find(Block->getUUID());
+                   It != Alignments->end())
+                    Alignment = It->second;
+            if(Begin < Span.Begin)
+                Fragments.push_back(
+                    {Block->getUUID(), Begin, Span.Begin, IsCode, DecodeMode, Encoding,
+                     Alignment});
+            else if(Begin == Span.Begin && Alignment)
+                DataAlignment = Alignment;
+            if(Span.End < End)
+                Fragments.push_back(
+                    {Block->getUUID(), Span.End, End, IsCode, DecodeMode, Encoding,
+                     std::nullopt});
+            if(auto Symbols = SymbolsByReferent.find(Block->getUUID());
+               Symbols != SymbolsByReferent.end())
+            {
+                for(gtirb::Symbol *Symbol : Symbols->second)
+                    if(Symbol->getAddress())
+                        PendingSymbols.push_back(
+                            {Symbol, Block->getUUID(),
+                             static_cast<uint64_t>(*Symbol->getAddress()),
+                             Symbol->getAtEnd()});
+                SymbolsByReferent.erase(Symbols);
+            }
+            if(Encodings)
+                Encodings->erase(Block->getUUID());
+            if(Alignments)
+                Alignments->erase(Block->getUUID());
+            Interval->removeBlock(Block);
+        };
+        for(gtirb::CodeBlock *Block : CodeBlocks)
+            RemoveBlock(Block, true);
+        for(gtirb::DataBlock *Block : DataBlocks)
+            RemoveBlock(Block, false);
+        const uint64_t IntervalBase =
+            static_cast<uint64_t>(*Interval->getAddress());
+        auto *Data = Interval->addBlock<gtirb::DataBlock>(
+            Context, Span.Begin - IntervalBase, Span.End - Span.Begin);
+        if(DataAlignment && Alignments)
+            (*Alignments)[Data->getUUID()] = *DataAlignment;
+        struct PublishedScalarFragment
+        {
+            gtirb::UUID SourceId;
+            uint64_t Begin;
+            uint64_t End;
+            gtirb::Node *Node;
+        };
+        std::vector<PublishedScalarFragment> PublishedFragments;
+        for(const ScalarFragment &Fragment : Fragments)
+        {
+            if(Fragment.Begin == Fragment.End)
+                continue;
+            if(Fragment.Code)
+            {
+                auto *Residual = Interval->addBlock<gtirb::CodeBlock>(
+                    Context, Fragment.Begin - IntervalBase,
+                    Fragment.End - Fragment.Begin, Fragment.DecodeMode);
+                PublishedFragments.push_back(
+                    {Fragment.SourceId, Fragment.Begin, Fragment.End,
+                     Residual});
+            }
+            else
+            {
+                auto *Residual = Interval->addBlock<gtirb::DataBlock>(
+                    Context, Fragment.Begin - IntervalBase,
+                    Fragment.End - Fragment.Begin);
+                if(Fragment.Encoding && Encodings)
+                    (*Encodings)[Residual->getUUID()] = *Fragment.Encoding;
+                if(Fragment.Alignment && Alignments)
+                    (*Alignments)[Residual->getUUID()] = *Fragment.Alignment;
+                PublishedFragments.push_back(
+                    {Fragment.SourceId, Fragment.Begin, Fragment.End,
+                     Residual});
+            }
+        }
+        for(const PendingScalarSymbol &PendingSymbol : PendingSymbols)
+        {
+            gtirb::Node *Destination = nullptr;
+            if(PendingSymbol.AtEnd
+               && Span.Begin < PendingSymbol.Address
+               && PendingSymbol.Address <= Span.End)
+                Destination = Data;
+            else if(!PendingSymbol.AtEnd
+                    && Span.Begin <= PendingSymbol.Address
+                    && PendingSymbol.Address < Span.End)
+                Destination = Data;
+            else
+                for(const PublishedScalarFragment &Fragment :
+                    PublishedFragments)
+                {
+                    if(Fragment.SourceId != PendingSymbol.SourceId)
+                        continue;
+                    const bool Matches = PendingSymbol.AtEnd
+                        ? Fragment.End == PendingSymbol.Address
+                        : Fragment.Begin <= PendingSymbol.Address
+                              && PendingSymbol.Address < Fragment.End;
+                    if(Matches)
+                    {
+                        Destination = Fragment.Node;
+                        break;
+                    }
+                }
+            if(auto *Code =
+                   gtirb::dyn_cast_or_null<gtirb::CodeBlock>(Destination))
+            {
+                PendingSymbol.Symbol->setReferent(Code);
+                SymbolsByReferent[Code->getUUID()].push_back(
+                    PendingSymbol.Symbol);
+            }
+            else if(auto *ResidualData =
+                        gtirb::dyn_cast_or_null<gtirb::DataBlock>(Destination))
+            {
+                PendingSymbol.Symbol->setReferent(ResidualData);
+                SymbolsByReferent[ResidualData->getUUID()].push_back(
+                    PendingSymbol.Symbol);
+            }
+            else
+                throw std::runtime_error(
+                    "scalar RVA symbol destination missing");
+            PendingSymbol.Symbol->setAtEnd(PendingSymbol.AtEnd);
+        }
+        ++ScalarApplied;
+    }
     if(!Plans.empty())
         std::cerr << "INFO: Retyped " << Plans.size()
                   << " validated inline RVA/index table spans as data; removed "
                   << RemovedCode << " code blocks and " << RemovedData
                   << " data blocks\n";
+    std::cerr << "INFO: scalar RVA cells candidates=" << ScalarCandidates
+              << " accepted=" << ScalarAccepted
+              << " unique=" << ScalarSpans.size()
+              << " applied=" << ScalarApplied
+              << " rejected_instruction_operand="
+              << RejectedInstructionOperand
+              << " rejected_not_dword=" << RejectedNotDword
+              << " rejected_target_mismatch=" << RejectedTargetMismatch
+              << " rejected_unmapped_target=" << RejectedUnmappedTarget
+              << " rejected_missing_expression="
+              << RejectedMissingExpression
+              << " ledger=" << ScalarLedgerPath.string() << "\n";
+    if(ScalarAccepted != ScalarApplied)
+        throw std::runtime_error(
+            "scalar RVA accepted/applied count mismatch");
 }
 
 void materializeExactPeUnwindBoundaryAnchors(

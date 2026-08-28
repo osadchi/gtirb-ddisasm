@@ -110,6 +110,17 @@
 .decl analyzer_pcrel_operand_final(EA:address,Target:address,Instruction:address,InstructionSize:unsigned,Kind:symbol)
 .output analyzer_pcrel_operand_final
 
+// Retain only the exact-instruction and intra-code-edge evidence consumed by
+// the late C++ PC-relative planner.  Keeping dedicated projections avoids
+// retaining the complete analyzer relations solely for the transform.
+.decl analyzer_pcrel_code_target(EA:address)
+.decl analyzer_pcrel_exact_instruction(EA:address,Size:unsigned)
+.output analyzer_pcrel_exact_instruction
+.decl analyzer_pcrel_intra_code_edge(From:address,Size:unsigned,To:address)
+.output analyzer_pcrel_intra_code_edge
+.decl analyzer_pcrel_runtime_function(Begin:address,End:address)
+.output analyzer_pcrel_runtime_function
+
 .decl analyzer_function_entry_final(EA:address)
 .output analyzer_function_entry_final
 
@@ -139,6 +150,30 @@ analyzer_rel32_operand_final(EA,Target,Kind):-
 
 analyzer_pcrel_operand_final(EA,Target,Instruction,InstructionSize,Kind):-
     analyzer_pcrel_operand(EA,Target,Instruction,InstructionSize,Kind).
+
+analyzer_pcrel_code_target(Target):-
+    analyzer_pcrel_operand_final(_,Target,_,_,"jcc8").
+analyzer_pcrel_code_target(Target):-
+    analyzer_pcrel_operand_final(_,Target,_,_,"jcc32").
+analyzer_pcrel_code_target(Target):-
+    analyzer_pcrel_operand_final(_,Target,_,_,"call").
+analyzer_pcrel_code_target(Target):-
+    analyzer_pcrel_operand_final(_,Target,_,_,"jump").
+
+analyzer_pcrel_exact_instruction(Instruction,Size):-
+    analyzer_pcrel_operand_final(_,_,Instruction,Size,_).
+analyzer_pcrel_exact_instruction(Target,Size):-
+    analyzer_pcrel_code_target(Target),
+    analyzer_pcrel_target_instruction(Target,Size).
+
+analyzer_pcrel_intra_code_edge(From,Size,To):-
+    analyzer_pcrel_code_target(To),
+    analyzer_intra_code_edge(From,To),
+    analyzer_code_block(From,Size).
+
+analyzer_pcrel_runtime_function(Begin,End):-
+    pe_runtime_function_entry(_,Begin,End,_).
+
 
 analyzer_function_entry_final(EA):-
     analyzer_function_entry(EA).

@@ -79,24 +79,6 @@ void DatalogAnalysisPass::analyzeImpl(AnalysisPassResult& Result, const gtirb::M
         try
         {
             Program->runAll("", "", false, pruneImdtRels);
-
-            // Analyzer exports can contribute millions of input tuples.  Once
-            // the fixed point has been reached, the disassembly transform only
-            // consumes derived output relations; retaining the analyzer facts
-            // alongside the GTIRB structures needlessly doubles the peak.
-            // Keep them when relation/debug output was requested because they
-            // are part of the requested SouffleFacts snapshot.
-            if(pruneImdtRels)
-            {
-                for(souffle::Relation* Relation : Program->getInputRelations())
-                {
-                    const std::string Name = Relation->getName();
-                    if(Name.rfind("analyzer_", 0) == 0)
-                    {
-                        Relation->purge();
-                    }
-                }
-            }
         }
         catch(std::exception& e)
         {

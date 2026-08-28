@@ -1052,6 +1052,8 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t FunctionInstructionCount = 0;
+    uint64_t InstructionExtentCount = 0;
+    uint64_t InstructionOwnerCount = 0;
     uint64_t FunctionEntryCount = 0;
     uint64_t ComputedJumpTableBaseCount = 0;
     std::set<uint64_t> FunctionEntries;
@@ -1101,8 +1103,16 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
                 static_cast<uint32_t>(AnalyzerMnemonicIds.size());
             const auto [MnemonicIt, Inserted] =
                 AnalyzerMnemonicIds.emplace(UpperMnemonic, NextMnemonicId);
+            uint64_t ParsedFunctionEntry = 0;
+            const bool HasFunctionEntry =
+                parseUnsigned(FunctionEntry, ParsedFunctionEntry);
             AnalyzerInstructions.push_back(
-                {Va, Size, MnemonicIt->second, !FunctionEntry.empty()});
+                {Va, Size, MnemonicIt->second, HasFunctionEntry,
+                 HasFunctionEntry ? ParsedFunctionEntry : 0});
+            addTuple(AnalyzerNamespace, "analyzer_instruction_extent",
+                     LineNumber,
+                     std::to_string(Va) + "\t" + std::to_string(Size));
+            ++InstructionExtentCount;
 
             // IA-32 absolute indexed indirect jump:
             //   FF /4, mod=00 r/m=SIB, scale=4, base=disp32.
@@ -1140,11 +1150,18 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
             {
                 ++FunctionInstructionCount;
                 uint64_t Entry = 0;
-                if(parseUnsigned(FunctionEntry, Entry) && FunctionEntries.insert(Entry).second)
+                if(parseUnsigned(FunctionEntry, Entry))
                 {
-                    addTuple(AnalyzerNamespace, "analyzer_function_entry", LineNumber,
-                             std::to_string(Entry));
-                    ++FunctionEntryCount;
+                    addTuple(AnalyzerNamespace, "analyzer_instruction_owner", LineNumber,
+                             std::to_string(Va) + "\t" + std::to_string(Size)
+                                 + "\t" + std::to_string(Entry));
+                    ++InstructionOwnerCount;
+                    if(FunctionEntries.insert(Entry).second)
+                    {
+                        addTuple(AnalyzerNamespace, "analyzer_function_entry", LineNumber,
+                                 std::to_string(Entry));
+                        ++FunctionEntryCount;
+                    }
                 }
             }
         }
@@ -1181,6 +1198,9 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     AnalyzerInstructions.resize(WriteIndex);
     std::cerr << "Loaded analyzer call fallthrough targets: " << Count << "\n";
     std::cerr << "Loaded analyzer function instructions: " << FunctionInstructionCount << "\n";
+    std::cerr << "Loaded analyzer instruction extents: "
+              << InstructionExtentCount << "\n";
+    std::cerr << "Loaded analyzer instruction owners: " << InstructionOwnerCount << "\n";
     std::cerr << "Loaded analyzer function entries: " << FunctionEntryCount << "\n";
     std::cerr << "Loaded analyzer computed jump table bases: "
               << ComputedJumpTableBaseCount << "\n";
@@ -2572,6 +2592,7 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t ScalarCount = 0;
     uint64_t ByteRunScalarCount = 0;
+    uint64_t AlignmentCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -2592,6 +2613,37 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
            || !parseUnsigned(SizeText, Size) || Size == 0)
         {
             continue;
+        }
+
+        // Keep exact analyzer alignment extents isolated from the general
+        // analyzer_data_block relation.  The late PC-relative geometry repair
+        // uses these facts only to preserve bytes between independently
+        // decoded CodeBlocks; feeding them into code inference would change
+        // the fixed point for every alignment run in executable sections.
+        std::string Bytes;
+        if(Type == "Alignment"
+           && getField(Header, Row, "bytes", Bytes)
+           && Size <= std::numeric_limits<size_t>::max() / 2
+           && Bytes.size() == static_cast<size_t>(Size) * 2
+           && std::all_of(Bytes.begin(), Bytes.end(), [](unsigned char C) {
+                  return std::isxdigit(C) != 0;
+              }))
+        {
+            const uint64_t FillByte =
+                std::stoull(Bytes.substr(0, 2), nullptr, 16);
+            bool Uniform = true;
+            for(size_t Offset = 2; Offset < Bytes.size(); Offset += 2)
+                Uniform = Uniform
+                    && std::stoull(Bytes.substr(Offset, 2), nullptr, 16)
+                           == FillByte;
+            if(Uniform)
+            {
+                addTuple(
+                    AnalyzerNamespace, "analyzer_alignment_data", LineNumber,
+                    std::to_string(Va) + "\t" + std::to_string(Size) + "\t"
+                        + Section + "\t" + std::to_string(FillByte));
+                ++AlignmentCount;
+            }
         }
 
         // Exact pointer-sized scalar evidence is used only as anti-symbol
@@ -2633,6 +2685,7 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer scalar anti-symbol slots: " << ScalarCount << "\n";
     std::cerr << "Loaded Ghidra/IDA byte-run scalar slots: " << ByteRunScalarCount << "\n";
+    std::cerr << "Loaded analyzer alignment data spans: " << AlignmentCount << "\n";
 }
 
 void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
@@ -2930,6 +2983,9 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t AbsoluteOperandCount = 0;
     uint64_t Rel32OperandCount = 0;
     uint64_t PcRelativeOperandCount = 0;
+    uint64_t ConditionalBranchCount = 0;
+    uint64_t JneCount = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> PcRelTargetInstructions;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -3014,15 +3070,25 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                 if(MatchCount == 1)
                 {
                     std::string Kind = "data";
-                    if(RefType.find("CALL") != std::string::npos)
+                    uint64_t ConditionalOpcode = 0;
+                    const std::string UpperBytes = upperCopy(InstructionBytes);
+                    if(RefType.find("CALL") != std::string::npos
+                       && InstructionSize == 5 && MatchOffset == 1
+                       && UpperBytes.rfind("E8", 0) == 0)
                         Kind = "call";
                     else if(RefType.find("JUMP") != std::string::npos)
                     {
-                        const std::string UpperBytes = upperCopy(InstructionBytes);
-                        Kind = InstructionSize == 6 && MatchOffset == 2
-                                       && UpperBytes.rfind("0F85", 0) == 0
-                                   ? "jne32"
-                                   : "jump";
+                        if(InstructionSize == 6 && MatchOffset == 2
+                           && UpperBytes.rfind("0F", 0) == 0
+                           && parseLittleEndianHexValue(
+                               InstructionBytes.substr(2, 2), 1,
+                               ConditionalOpcode)
+                           && ConditionalOpcode >= 0x80
+                           && ConditionalOpcode <= 0x8f)
+                            Kind = "jcc32";
+                        else if(InstructionSize == 5 && MatchOffset == 1
+                                && UpperBytes.rfind("E9", 0) == 0)
+                            Kind = "jump";
                     }
                     addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
                              std::to_string(From + MatchOffset) + "\t"
@@ -3030,6 +3096,32 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                                  + std::to_string(From) + "\t"
                                  + std::to_string(InstructionSize) + "\t" + Kind);
                     ++PcRelativeOperandCount;
+                    if((Kind == "call" || Kind == "jump" || Kind == "jcc32"))
+                    {
+                        if(const AnalyzerInstruction *TargetInstruction =
+                               findAnalyzerInstruction(Target))
+                            PcRelTargetInstructions.emplace_back(
+                                Target, TargetInstruction->Size);
+                    }
+                    if(Kind == "jcc32")
+                    {
+                        const AnalyzerInstruction *Instruction =
+                            findAnalyzerInstruction(From);
+                        const uint64_t Owner = Instruction
+                            ? Instruction->FunctionEntry
+                            : 0;
+                        addTuple(AnalyzerNamespace, "analyzer_conditional_branch",
+                                 LineNumber,
+                                 std::to_string(From) + "\t"
+                                     + std::to_string(InstructionSize) + "\t"
+                                     + std::to_string(From + MatchOffset) + "\t4\t"
+                                     + std::to_string(Target) + "\t"
+                                     + std::to_string(ConditionalOpcode) + "\t"
+                                     + std::to_string(Owner));
+                        ++ConditionalBranchCount;
+                        if(ConditionalOpcode == 0x85)
+                            ++JneCount;
+                    }
                 }
             }
         }
@@ -3058,9 +3150,26 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
             {
                 addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
                          std::to_string(From + 1) + "\t" + std::to_string(Target) + "\t"
-                             + std::to_string(From) + "\t2\t"
-                             + (Opcode == 0x75 ? "jne8" : "jcc8"));
+                             + std::to_string(From) + "\t2\tjcc8");
                 ++PcRelativeOperandCount;
+                const AnalyzerInstruction *Instruction =
+                    findAnalyzerInstruction(From);
+                const uint64_t Owner = Instruction
+                    ? Instruction->FunctionEntry
+                    : 0;
+                addTuple(AnalyzerNamespace, "analyzer_conditional_branch", LineNumber,
+                         std::to_string(From) + "\t2\t"
+                             + std::to_string(From + 1) + "\t1\t"
+                             + std::to_string(Target) + "\t"
+                             + std::to_string(Opcode) + "\t"
+                             + std::to_string(Owner));
+                ++ConditionalBranchCount;
+                if(Opcode == 0x75)
+                    ++JneCount;
+                if(const AnalyzerInstruction *TargetInstruction =
+                       findAnalyzerInstruction(Target))
+                    PcRelTargetInstructions.emplace_back(
+                        Target, TargetInstruction->Size);
             }
         }
 
@@ -3158,6 +3267,24 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer rel32 operands: " << Rel32OperandCount << "\n";
     std::cerr << "Loaded analyzer PC-relative operands: "
               << PcRelativeOperandCount << "\n";
+    std::cerr << "Loaded analyzer conditional branches: "
+              << ConditionalBranchCount << "\n";
+    std::cerr << "Loaded analyzer JNE branches: " << JneCount << "\n";
+    std::sort(PcRelTargetInstructions.begin(), PcRelTargetInstructions.end());
+    PcRelTargetInstructions.erase(
+        std::unique(PcRelTargetInstructions.begin(),
+                    PcRelTargetInstructions.end()),
+        PcRelTargetInstructions.end());
+    for(const auto &[Target, Size] : PcRelTargetInstructions)
+        addTuple(AnalyzerNamespace, "analyzer_pcrel_target_instruction",
+                 LineNumber, std::to_string(Target) + "\t"
+                     + std::to_string(Size));
+    std::cerr << "Loaded analyzer PC-relative target instructions: "
+              << PcRelTargetInstructions.size() << "\n";
+    addTuple(AnalyzerNamespace, "analyzer_pcrel_input_summary", LineNumber,
+             std::to_string(PcRelativeOperandCount) + "\t"
+                 + std::to_string(ConditionalBranchCount) + "\t"
+                 + std::to_string(JneCount));
 }
 
 void HintsLoader::readAnalyzerImports(const std::string &FileName)

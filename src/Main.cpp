@@ -24,6 +24,8 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -47,6 +49,7 @@
 #include <gtirb_pprinter/PrettyPrinter.hpp>
 
 #include "AnalysisPipeline.h"
+#include "AtomicOutput.h"
 #include "AuxDataSchema.h"
 #include "CliDriver.h"
 #include "Hints.h"
@@ -138,12 +141,8 @@ bool isPEFormat(const gtirb::IR &IR)
 
 static void checkPathIsWritable(const std::string &Path)
 {
-    std::ofstream Out(Path, std::ios::out);
-    if(!Out.is_open())
-    {
-        std::cerr << "Error: failed to open file: " << Path << "\n";
-        std::exit(1);
-    }
+    ddisasm::atomic_output::checkPathIsWritable(
+        std::filesystem::path(Path));
 }
 
 static void checkOutputParamIsWritable(const po::variables_map &Vars, const std::string &VarName)
@@ -156,6 +155,141 @@ static void checkOutputParamIsWritable(const po::variables_map &Vars, const std:
             checkPathIsWritable(Path);
         }
     }
+}
+
+static std::optional<std::filesystem::path>
+configuredFileOutput(const po::variables_map &Vars,
+                     const std::string &VarName)
+{
+    if(Vars.count(VarName) == 0)
+        return std::nullopt;
+    const std::string Path = Vars[VarName].as<std::string>();
+    return Path == "-" ? std::nullopt
+                       : std::optional<std::filesystem::path>(Path);
+}
+
+static void validateBinaryGtirb(const std::filesystem::path &Path)
+{
+    std::ifstream Input(Path, std::ios::in | std::ios::binary);
+    if(!Input)
+        throw std::runtime_error(
+            "cannot reopen temporary GTIRB output: " + Path.string());
+    gtirb::Context ValidationContext;
+    auto Reloaded = gtirb::IR::load(ValidationContext, Input);
+    if(!Reloaded)
+        throw std::runtime_error(
+            "temporary GTIRB output failed reload validation: "
+            + Reloaded.getError().message());
+}
+
+static void validateJsonGtirb(const std::filesystem::path &Path)
+{
+    std::ifstream Input(Path);
+    if(!Input)
+        throw std::runtime_error(
+            "cannot reopen temporary GTIRB JSON output: " + Path.string());
+    gtirb::Context ValidationContext;
+    auto Reloaded = gtirb::IR::loadJSON(ValidationContext, Input);
+    if(!Reloaded)
+        throw std::runtime_error(
+            "temporary GTIRB JSON output failed reload validation: "
+            + Reloaded.getError().message());
+}
+
+static void validateNonEmptyText(const std::filesystem::path &Path)
+{
+    std::error_code Error;
+    const uintmax_t Size = std::filesystem::file_size(Path, Error);
+    if(Error || Size == 0)
+        throw std::runtime_error(
+            "temporary text output is empty or unreadable: " + Path.string());
+}
+
+static void setEnvironmentIfUnset(const char *Name,
+                                  const std::filesystem::path &Value)
+{
+    if(const char *Existing = std::getenv(Name); Existing && *Existing)
+        return;
+#if defined(_WIN32)
+    if(_putenv_s(Name, Value.string().c_str()) != 0)
+        throw std::runtime_error(std::string("cannot set environment variable ")
+                                 + Name);
+#else
+    if(setenv(Name, Value.string().c_str(), 0) != 0)
+        throw std::system_error(errno, std::generic_category(),
+                                std::string("cannot set environment variable ")
+                                    + Name);
+#endif
+}
+
+static std::optional<std::filesystem::path>
+configureRunDirectory(const po::variables_map &Vars,
+                      const std::string &RunId)
+{
+    if(Vars.count("run-dir") == 0)
+        return std::nullopt;
+    const std::filesystem::path Base = Vars["run-dir"].as<std::string>();
+    std::error_code Error;
+    std::filesystem::create_directories(Base, Error);
+    if(Error)
+        throw std::system_error(Error, "cannot create DDisasm run root");
+    const std::filesystem::path RunDirectory = Base / RunId;
+    if(!std::filesystem::create_directory(RunDirectory, Error))
+    {
+        if(Error)
+            throw std::system_error(Error, "cannot create DDisasm run directory");
+        throw std::runtime_error("DDisasm run directory already exists: "
+                                 + RunDirectory.string());
+    }
+    const std::vector<std::pair<const char *, const char *>> Ledgers{
+        {"DDISASM_PCREL_PREFLIGHT_LEDGER", "pcrel-preflight.tsv"},
+        {"DDISASM_FUNCTION_OWNERSHIP_LEDGER", "function-ownership.tsv"},
+        {"DDISASM_EXACT_TARGET_BATCH_LEDGER", "exact-target-batch.tsv"},
+        {"DDISASM_EXACT_TARGET_OWNER_LEDGER", "exact-target-owner.tsv"},
+        {"DDISASM_EXACT_TARGET_PREFLIGHT_LEDGER", "exact-target-preflight.tsv"},
+        {"DDISASM_EXACT_TARGET_LEDGER", "exact-target-unresolved.tsv"},
+    };
+    for(const auto &[Environment, Filename] : Ledgers)
+        setEnvironmentIfUnset(Environment, RunDirectory / Filename);
+    std::cerr << "DDISASM_RUN_ID " << RunId << "\n"
+              << "DDISASM_RUN_DIR " << RunDirectory.string() << "\n";
+    return RunDirectory;
+}
+
+static std::filesystem::path
+assemblyOutputPath(const std::filesystem::path &Configured,
+                   const gtirb::Module &Module, size_t ModuleCount)
+{
+    if(ModuleCount == 1)
+        return Configured;
+    std::string Name = std::filesystem::path(Module.getName()).filename().string();
+    if(Name.empty() || Name == "." || Name == "..")
+        throw std::runtime_error("unsafe module name for ASM output: "
+                                 + Module.getName());
+    if(Name.size() >= 2 && Name.compare(Name.size() - 2, 2, ".o") == 0)
+        Name.erase(Name.size() - 2);
+    return Configured / (Name + ".s");
+}
+
+static ddisasm::atomic_output::FaultPoint
+atomicOutputFault(const std::string &Role)
+{
+    const char *Configured = std::getenv("DDISASM_ATOMIC_OUTPUT_FAULT");
+    if(!Configured || !*Configured)
+        return ddisasm::atomic_output::FaultPoint::None;
+    const std::string Value(Configured);
+    const size_t Separator = Value.find(':');
+    if(Separator == std::string::npos || Value.substr(0, Separator) != Role)
+        return ddisasm::atomic_output::FaultPoint::None;
+    const std::string Stage = Value.substr(Separator + 1);
+    if(Stage == "startup")
+        return ddisasm::atomic_output::FaultPoint::Startup;
+    if(Stage == "write")
+        return ddisasm::atomic_output::FaultPoint::Write;
+    if(Stage == "validation")
+        return ddisasm::atomic_output::FaultPoint::Validation;
+    throw std::runtime_error(
+        "invalid DDISASM_ATOMIC_OUTPUT_FAULT stage: " + Stage);
 }
 
 int main(int argc, char **argv)
@@ -222,7 +356,11 @@ int main(int argc, char **argv)
         "probe-output", po::value<std::string>()->default_value(""),
         "Write relation probe results to a dedicated file")(
         "probe-input-only",
-        "Probe loaded input relations and stop before Souffle evaluation");
+        "Probe loaded input relations and stop before Souffle evaluation")(
+        "run-id", po::value<std::string>(),
+        "Portable identifier for this invocation (used by atomic outputs and ledgers)")(
+        "run-dir", po::value<std::string>(),
+        "Create a unique RUN_ID subdirectory and route diagnostic ledgers there");
 
     po::positional_options_description pd;
     pd.add("input-file", -1);
@@ -253,12 +391,35 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    try
+    {
     if(vm.count("input-file") < 1)
     {
         std::cerr << "Error: missing input file\nTry '" << argv[0]
                   << " --help' for more information.\n";
         return 1;
     }
+
+    const std::string Filename = vm["input-file"].as<std::string>();
+    const std::string RunId = vm.count("run-id")
+        ? vm["run-id"].as<std::string>()
+        : ddisasm::atomic_output::makeRunId();
+    if(!ddisasm::atomic_output::isSafeRunId(RunId))
+        throw std::runtime_error("invalid --run-id: " + RunId);
+    (void)configureRunDirectory(vm, RunId);
+
+    std::vector<ddisasm::atomic_output::NamedPath> ConfiguredOutputs;
+    for(const std::string &Name : {std::string("ir"), std::string("json"),
+                                   std::string("asm")})
+        if(auto Path = configuredFileOutput(vm, Name))
+            ConfiguredOutputs.push_back({Name, *Path});
+    const std::string ConfiguredProbeOutput =
+        vm["probe-output"].as<std::string>();
+    if(!ConfiguredProbeOutput.empty() && ConfiguredProbeOutput != "-")
+        ConfiguredOutputs.push_back(
+            {"probe-output", std::filesystem::path(ConfiguredProbeOutput)});
+    ddisasm::atomic_output::requireDistinctPaths(
+        std::filesystem::path(Filename), ConfiguredOutputs);
 
     // TODO: Use a temporary directory if `--debug-dir' isn't specified.
     if(vm.count("interpreter") && !vm.count("debug-dir"))
@@ -278,11 +439,12 @@ int main(int argc, char **argv)
 
     checkOutputParamIsWritable(vm, "ir");
     checkOutputParamIsWritable(vm, "json");
+    if(!ConfiguredProbeOutput.empty() && ConfiguredProbeOutput != "-")
+        checkPathIsWritable(ConfiguredProbeOutput);
 
     // Parse and build a GTIRB module from a supported binary object file.
     std::cerr << "Building the initial gtirb representation " << std::flush;
     auto StartBuildZeroIR = std::chrono::high_resolution_clock::now();
-    std::string Filename = vm["input-file"].as<std::string>();
     auto GTIRB = GtirbBuilder::read(
         Filename,
         vm.count("analyzer-imports") ? vm["analyzer-imports"].as<std::string>() : std::string());
@@ -293,7 +455,16 @@ int main(int argc, char **argv)
     }
 
     auto Modules = GTIRB->IR->modules();
-    unsigned int ModuleCount = std::distance(std::begin(Modules), std::end(Modules));
+    const size_t ModuleCount = static_cast<size_t>(
+        std::distance(std::begin(Modules), std::end(Modules)));
+    std::vector<ddisasm::atomic_output::NamedPath> ExactOutputs;
+    if(auto Path = configuredFileOutput(vm, "ir"))
+        ExactOutputs.push_back({"ir", *Path});
+    if(auto Path = configuredFileOutput(vm, "json"))
+        ExactOutputs.push_back({"json", *Path});
+    if(!ConfiguredProbeOutput.empty() && ConfiguredProbeOutput != "-")
+        ExactOutputs.push_back(
+            {"probe-output", std::filesystem::path(ConfiguredProbeOutput)});
     if(vm.count("asm") != 0)
     {
         // We don't know whether we will be creating a directory and writing
@@ -304,7 +475,27 @@ int main(int argc, char **argv)
         {
             checkOutputParamIsWritable(vm, "asm");
         }
+        else if(auto Configured = configuredFileOutput(vm, "asm"))
+        {
+            std::error_code Error;
+            std::filesystem::create_directories(*Configured, Error);
+            if(Error)
+                throw std::system_error(
+                    Error, "cannot create multi-module ASM output directory");
+            for(const gtirb::Module &Module : Modules)
+            {
+                const std::filesystem::path Path = assemblyOutputPath(
+                    *Configured, Module, ModuleCount);
+                checkPathIsWritable(Path.string());
+                ExactOutputs.push_back({"asm:" + Module.getName(), Path});
+            }
+        }
     }
+    if(auto Configured = configuredFileOutput(vm, "asm");
+       Configured && ModuleCount == 1)
+        ExactOutputs.push_back({"asm", *Configured});
+    ddisasm::atomic_output::requireDistinctPaths(
+        std::filesystem::path(Filename), ExactOutputs);
 
     // Add `ddisasmVersion' aux data table.
     GTIRB->IR->addAuxData<gtirb::schema::DdisasmVersion>(DDISASM_FULL_VERSION_STRING);
@@ -329,12 +520,19 @@ int main(int argc, char **argv)
         }
         else
         {
-            std::ofstream out(name, std::ios::out | std::ios::binary);
-            GTIRB->IR->save(out);
+            ddisasm::atomic_output::writeAtomically(
+                std::filesystem::path(name), true,
+                [&](std::ostream &Out) { GTIRB->IR->save(Out); },
+                validateBinaryGtirb,
+                atomicOutputFault("ir"), RunId);
         }
         return 0;
     }
 
+    // Destroy Souffle programs and their large relation indexes before
+    // serialize-and-reload validation. Keeping the pipeline alive here would
+    // make atomic GTIRB validation duplicate its peak memory footprint.
+    {
     AnalysisPipeline Pipeline;
     Pipeline.addListener(std::make_shared<DDisasmPipelineListener>());
     const std::vector<std::string> ProbeRelations =
@@ -444,6 +642,7 @@ int main(int argc, char **argv)
 
     if(!ProbeRelations.empty())
         return 0;
+    }
 
     // Output GTIRB
     if(vm.count("ir") != 0)
@@ -457,8 +656,11 @@ int main(int argc, char **argv)
         }
         else
         {
-            std::ofstream out(name, std::ios::out | std::ios::binary);
-            GTIRB->IR->save(out);
+            ddisasm::atomic_output::writeAtomically(
+                std::filesystem::path(name), true,
+                [&](std::ostream &Out) { GTIRB->IR->save(Out); },
+                validateBinaryGtirb,
+                atomicOutputFault("ir"), RunId);
         }
     }
     // Output json GTIRB
@@ -472,8 +674,11 @@ int main(int argc, char **argv)
         }
         else
         {
-            std::ofstream out(name);
-            GTIRB->IR->saveJSON(out);
+            ddisasm::atomic_output::writeAtomically(
+                std::filesystem::path(name), false,
+                [&](std::ostream &Out) { GTIRB->IR->saveJSON(Out); },
+                validateJsonGtirb,
+                atomicOutputFault("json"), RunId);
         }
     }
 
@@ -528,41 +733,28 @@ int main(int argc, char **argv)
                 }
             }
 
-            fs::path AsmPath;
-            std::ofstream AsmFileStream;
-            bool UseStdout = true;
-            if(vm.count("asm") != 0)
-            {
-                std::string name = vm["asm"].as<std::string>();
-                if(name != "-")
-                {
-                    AsmPath = name;
-                }
-            }
-
-            if(!AsmPath.empty())
-            {
-                // If there are multiple modules, use the asm argument as a directory.
-                // Each module will get its own .s file.
-                if(ModuleCount > 1)
-                {
-                    fs::create_directories(AsmPath);
-                    std::string name = Module.getName();
-
-                    // Strip ".o" extension if it exists.
-                    if(name.compare(name.size() - 2, 2, ".o") == 0)
-                    {
-                        name.erase(name.size() - 2);
-                    }
-                    AsmPath /= name + ".s";
-                }
-                AsmFileStream.open(AsmPath.string());
-                UseStdout = false;
-            }
+            std::optional<std::filesystem::path> AsmPath;
+            if(auto Configured = configuredFileOutput(vm, "asm"))
+                AsmPath = assemblyOutputPath(
+                    *Configured, Module, ModuleCount);
 
             std::cerr << "Printing assembler " << std::flush;
             auto StartPrinting = std::chrono::high_resolution_clock::now();
-            pprinter.print(UseStdout ? std::cout : AsmFileStream, *GTIRB->Context, Module);
+            auto PrintAssembly = [&](std::ostream &Output) {
+                const int Result = pprinter.print(
+                    Output, *GTIRB->Context, Module);
+                if(Result != 0)
+                    throw std::runtime_error(
+                        "pretty-printer failed for module "
+                        + Module.getName() + " with status "
+                        + std::to_string(Result));
+            };
+            if(AsmPath)
+                ddisasm::atomic_output::writeAtomically(
+                    *AsmPath, false, PrintAssembly, validateNonEmptyText,
+                    atomicOutputFault("asm"), RunId);
+            else
+                PrintAssembly(std::cout);
             printElapsedTimeSince(StartPrinting);
             std::cerr << "\n";
         }
@@ -574,4 +766,11 @@ int main(int argc, char **argv)
     }
 
     return EXIT_SUCCESS;
+    }
+    catch(const std::exception &Error)
+    {
+        std::cerr << "FATAL DDisasm exception: " << Error.what() << "\n";
+        std::cerr.flush();
+        return EXIT_FAILURE;
+    }
 }

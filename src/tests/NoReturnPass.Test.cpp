@@ -277,37 +277,3 @@ TEST(Unit_NoReturnPass, loop_no_return)
 
     EXPECT_EQ(7, Cfg.m_edges.size());
 }
-
-TEST(Unit_NoReturnPass, overlapping_blocks_share_address)
-{
-    gtirb::Context Ctx;
-    gtirb::IR* IR = gtirb::IR::Create(Ctx);
-    gtirb::Module* M = IR->addModule(Ctx, "test");
-    gtirb::Section* S = M->addSection(Ctx, "");
-    gtirb::ByteInterval* I = S->addByteInterval(Ctx, gtirb::Addr(0), 2);
-
-    gtirb::CodeBlock* Caller = I->addBlock<gtirb::CodeBlock>(Ctx, 0, 1);
-    gtirb::CodeBlock* Alias = I->addBlock<gtirb::CodeBlock>(Ctx, 0, 1);
-    gtirb::CodeBlock* Next = I->addBlock<gtirb::CodeBlock>(Ctx, 1, 1);
-
-    auto ExitBlock = gtirb::ProxyBlock::Create(Ctx);
-    M->addProxyBlock(ExitBlock);
-    M->addSymbol(Ctx, "exit")->setReferent(ExitBlock);
-    auto TopBlock = gtirb::ProxyBlock::Create(Ctx);
-    M->addProxyBlock(TopBlock);
-
-    gtirb::CFG& Cfg = M->getIR()->getCFG();
-    Cfg[*addEdge(Caller, Next, Cfg)] = simpleFallthrough();
-    Cfg[*addEdge(Caller, ExitBlock, Cfg)] = simpleCall();
-    Cfg[*addEdge(Alias, TopBlock, Cfg)] = simpleReturn();
-    Cfg[*addEdge(Next, TopBlock, Cfg)] = simpleReturn();
-
-    AnalysisPipeline Pipeline;
-    Pipeline.push<SccPass>();
-    Pipeline.push<NoReturnPass>();
-    Pipeline.run(Ctx, *M);
-
-    EXPECT_FALSE(edgeIn(Cfg, Caller, Next));
-    EXPECT_TRUE(edgeIn(Cfg, Alias, TopBlock));
-    EXPECT_EQ(3, Cfg.m_edges.size());
-}

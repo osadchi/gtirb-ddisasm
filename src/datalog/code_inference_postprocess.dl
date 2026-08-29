@@ -110,17 +110,6 @@
 .decl analyzer_pcrel_operand_final(EA:address,Target:address,Instruction:address,InstructionSize:unsigned,Kind:symbol)
 .output analyzer_pcrel_operand_final
 
-// Retain only the exact-instruction and intra-code-edge evidence consumed by
-// the late C++ PC-relative planner.  Keeping dedicated projections avoids
-// retaining the complete analyzer relations solely for the transform.
-.decl analyzer_pcrel_code_target(EA:address)
-.decl analyzer_pcrel_exact_instruction(EA:address,Size:unsigned)
-.output analyzer_pcrel_exact_instruction
-.decl analyzer_pcrel_intra_code_edge(From:address,Size:unsigned,To:address)
-.output analyzer_pcrel_intra_code_edge
-.decl analyzer_pcrel_runtime_function(Begin:address,End:address)
-.output analyzer_pcrel_runtime_function
-
 .decl analyzer_function_entry_final(EA:address)
 .output analyzer_function_entry_final
 
@@ -150,30 +139,6 @@ analyzer_rel32_operand_final(EA,Target,Kind):-
 
 analyzer_pcrel_operand_final(EA,Target,Instruction,InstructionSize,Kind):-
     analyzer_pcrel_operand(EA,Target,Instruction,InstructionSize,Kind).
-
-analyzer_pcrel_code_target(Target):-
-    analyzer_pcrel_operand_final(_,Target,_,_,"jcc8").
-analyzer_pcrel_code_target(Target):-
-    analyzer_pcrel_operand_final(_,Target,_,_,"jcc32").
-analyzer_pcrel_code_target(Target):-
-    analyzer_pcrel_operand_final(_,Target,_,_,"call").
-analyzer_pcrel_code_target(Target):-
-    analyzer_pcrel_operand_final(_,Target,_,_,"jump").
-
-analyzer_pcrel_exact_instruction(Instruction,Size):-
-    analyzer_pcrel_operand_final(_,_,Instruction,Size,_).
-analyzer_pcrel_exact_instruction(Target,Size):-
-    analyzer_pcrel_code_target(Target),
-    analyzer_pcrel_target_instruction(Target,Size).
-
-analyzer_pcrel_intra_code_edge(From,Size,To):-
-    analyzer_pcrel_code_target(To),
-    analyzer_intra_code_edge(From,To),
-    analyzer_code_block(From,Size).
-
-analyzer_pcrel_runtime_function(Begin,End):-
-    pe_runtime_function_entry(_,Begin,End,_).
-
 
 analyzer_function_entry_final(EA):-
     analyzer_function_entry(EA).
@@ -451,28 +416,6 @@ analyzer_retyped_delphi_property_block(Block):-
 
 analyzer_jump_table_entry_start(EA):-
     analyzer_jump_table_entry(_,EA,_).
-
-.decl analyzer_conditional_branch_target_block_evidence(Jump:address,Block:address,Size:unsigned,Function:address)
-.output analyzer_conditional_branch_target_block_evidence
-
-.decl analyzer_short_conditional_operand(Operand:address,Target:address,Jump:address,InstructionSize:unsigned)
-
-analyzer_short_conditional_operand(Operand,Target,Jump,InstructionSize):-
-    analyzer_pcrel_operand(Operand,Target,Jump,InstructionSize,"jne8").
-
-analyzer_short_conditional_operand(Operand,Target,Jump,InstructionSize):-
-    analyzer_pcrel_operand(Operand,Target,Jump,InstructionSize,"jcc8").
-
-analyzer_conditional_branch_target_block_evidence(Jump,Block,Size,Function):-
-    analyzer_short_conditional_operand(Operand,Block,Jump,2),
-    Operand = Jump + 1,
-    analyzer_code_block_owner(Source,SourceSize,Function),
-    Source <= Jump,
-    Jump + 2 <= Source + SourceSize,
-    analyzer_code_block_owner(Block,Size,Function),
-    analyzer_intra_code_edge(Source,Block),
-    code_in_refined_block(Block,_),
-    !analyzer_jump_table_entry_start(Block).
 
 // Recover only analyzer-confirmed procedure entries that did not survive the
 // final code-block selection.  Ghidra supplies the exact span and IDA must

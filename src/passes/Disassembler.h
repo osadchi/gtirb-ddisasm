@@ -22,10 +22,6 @@
 //===----------------------------------------------------------------------===//
 #ifndef GTIRB_MODULE_DISASSEMBLER_H_
 #define GTIRB_MODULE_DISASSEMBLER_H_
-#include <cstdint>
-#include <utility>
-#include <vector>
-
 #include <souffle/SouffleInterface.h>
 
 #include <gtirb/gtirb.hpp>
@@ -36,10 +32,6 @@ void disassembleModule(gtirb::Context &context, gtirb::Module &module,
                        souffle::SouffleProgram &Program, bool selfDiagnose);
 void recoverPeHighlowExpressions(gtirb::Module &Module);
 void normalizeSplitPeHighlowDataBlocks(gtirb::Context &Context, gtirb::Module &Module);
-void recoverAnalyzerX64PcRelativeOperandsForTest(
-    gtirb::Context &Context, gtirb::Module &Module,
-    souffle::SouffleProgram &Program,
-    std::vector<std::pair<gtirb::Addr, gtirb::Addr>> &AnalyzerOwnedBlocks);
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,
                          bool selfDiagnose, bool ignoreErrors);
 

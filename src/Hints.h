@@ -69,7 +69,6 @@ private:
         uint64_t Size;
         uint32_t MnemonicId;
         bool InFunction;
-        uint64_t FunctionEntry;
     };
 
     void addTuple(const std::string& Namespace, const std::string& RelationName,

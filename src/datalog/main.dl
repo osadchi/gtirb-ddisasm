@@ -213,40 +213,11 @@ binary_isa(ArchName):-
 .decl option(Option:symbol)
 .input option
 
-// The C++ transform consumes these analyzer facts after runAll returns.  Mark
-// the original relations as outputs so pruneImdtRels preserves them; projected
-// copies are not an equivalent lifecycle guarantee.
 .decl analyzer_code_block(EA:address,Size:unsigned)
 .input analyzer_code_block
-.output analyzer_code_block
-
-.decl analyzer_code_block_owner(EA:address,Size:unsigned,Function:address)
-.input analyzer_code_block_owner
-.output analyzer_code_block_owner
-
-.decl analyzer_instruction_owner(EA:address,Size:unsigned,Function:address)
-.input analyzer_instruction_owner
-.output analyzer_instruction_owner
-
-.decl analyzer_instruction_extent(EA:address,Size:unsigned)
-.input analyzer_instruction_extent
-.output analyzer_instruction_extent
-
-.decl analyzer_conditional_branch(EA:address,Size:unsigned,Operand:address,Width:unsigned,Target:address,Opcode:unsigned,Owner:address)
-.input analyzer_conditional_branch
-.output analyzer_conditional_branch
-
-.decl analyzer_pcrel_input_summary(PcRel:unsigned,Conditional:unsigned,Jne:unsigned)
-.input analyzer_pcrel_input_summary
-.output analyzer_pcrel_input_summary
-
-.decl analyzer_pcrel_target_instruction(EA:address,Size:unsigned)
-.input analyzer_pcrel_target_instruction
-.output analyzer_pcrel_target_instruction
 
 .decl analyzer_intra_code_edge(From:address,To:address)
 .input analyzer_intra_code_edge
-.output analyzer_intra_code_edge
 
 .decl analyzer_function_fallthrough_block(EA:address,Size:unsigned)
 .input analyzer_function_fallthrough_block
@@ -262,11 +233,9 @@ binary_isa(ArchName):-
 
 .decl analyzer_exact_instruction(EA:address,Size:unsigned)
 .input analyzer_exact_instruction
-.output analyzer_exact_instruction
 
 .decl analyzer_ghidra_instruction(EA:address,Size:unsigned)
 .input analyzer_ghidra_instruction
-.output analyzer_ghidra_instruction
 
 .decl analyzer_ida_function_instruction(EA:address,Size:unsigned)
 .input analyzer_ida_function_instruction
@@ -306,12 +275,6 @@ analyzer_ida_procedure_candidate(EA):-
 
 .decl analyzer_data_block(EA:address,Size:unsigned,Kind:symbol,Section:symbol)
 .input analyzer_data_block
-
-// Alignment gaps are required by the late PC-relative geometry repair but
-// must not participate in the ordinary analyzer_data_block fixed point.
-.decl analyzer_alignment_data(EA:address,Size:unsigned,Section:symbol,FillByte:unsigned)
-.input analyzer_alignment_data
-.output analyzer_alignment_data
 
 .decl analyzer_string_range(Begin:address,End:address)
 .input analyzer_string_range
@@ -366,7 +329,6 @@ analyzer_ida_procedure_candidate(EA):-
 // changing the selected code/data partition.
 .decl analyzer_pcrel_operand(EA:address,Target:address,Instruction:address,InstructionSize:unsigned,Kind:symbol)
 .input analyzer_pcrel_operand
-.output analyzer_pcrel_operand
 
 .decl analyzer_immediate_address(EA:address)
 .input analyzer_immediate_address
@@ -435,20 +397,6 @@ analyzer_ida_aligned_double_candidate(EA):-
 // data-run relations, this fact never crosses a subsequent listing item.
 .decl analyzer_ida_exact_data_item(EA:address,Size:unsigned)
 .input analyzer_ida_exact_data_item
-
-// Exact IDA grammar for an inline PE64 DWORD RVA jump table.  The listing
-// reader emits these tuples only after matching one unique load to one unique
-// definition with Count ordered `dd offset` entries and one common reference.
-.decl analyzer_ida_inline_rva_jump_table_entry(Jump:address,Index:unsigned,Count:unsigned,Reference:address,Destination:address)
-.input analyzer_ida_inline_rva_jump_table_entry
-
-// Intrinsic targets from the fail-closed MSVC FH4 decoder.  Publish these
-// before the fixed point so ordinary block splitting owns the final topology.
-.decl pe_eh_code_target(EA:address)
-.input pe_eh_code_target
-
-.decl pe_eh_data_target(EA:address)
-.input pe_eh_data_target
 
 .decl analyzer_computed_jump_target(From:address,To:address)
 .input analyzer_computed_jump_target

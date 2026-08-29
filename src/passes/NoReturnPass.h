@@ -25,8 +25,6 @@
 
 #include <gtirb/gtirb.hpp>
 
-#include <set>
-
 #include "DatalogAnalysisPass.h"
 
 /**
@@ -55,13 +53,9 @@ class NoReturnPass : public DatalogAnalysisPass
     }
 
 protected:
-    void analyzeImpl(AnalysisPassResult& Result, const gtirb::Module& Module) override;
     void loadImpl(AnalysisPassResult& Result, const gtirb::Context& Context,
                   const gtirb::Module& Module, AnalysisPass* PreviousPass = nullptr) override;
     void transformImpl(AnalysisPassResult& Result, gtirb::Context& Context,
                        gtirb::Module& Module) override;
-
-private:
-    std::set<gtirb::Addr> NoReturnCallBlocks;
 };
 #endif // NO_RETURN_PASS_H_

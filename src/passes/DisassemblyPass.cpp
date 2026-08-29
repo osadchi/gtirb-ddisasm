@@ -27,10 +27,8 @@
 #include "../gtirb-decoder/Relations.h"
 #include "../gtirb-decoder/core/ModuleLoader.h"
 #include "Disassembler.h"
-#include "PeEhMetadata.h"
 
 #include <fstream>
-#include <set>
 
 std::map<DisassemblyPass::Target, DisassemblyPass::Factory>& DisassemblyPass::loaders()
 {
@@ -70,22 +68,6 @@ void DisassemblyPass::loadImpl(AnalysisPassResult& Result, const gtirb::Context&
         std::vector<std::string> Options;
         Options.push_back("no-cfi-directives");
         relations::insert(*Program, "option", Options);
-    }
-
-    if(Program && Module.getFileFormat() == gtirb::FileFormat::PE
-       && Module.getISA() == gtirb::ISA::X64)
-    {
-        const ddisasm::PeEhMetadata Metadata = ddisasm::recoverPeEhMetadata(Module);
-        if(Metadata.Accepted)
-        {
-            std::set<gtirb::Addr> CodeTargets;
-            for(const ddisasm::PeEhRvaField &Field : Metadata.Fields)
-            {
-                if(Field.CodeTarget)
-                    CodeTargets.insert(gtirb::Addr(Field.Target));
-            }
-            relations::insert(*Program, "pe_eh_code_target", CodeTargets);
-        }
     }
 }
 

@@ -20,9 +20,6 @@ add_executable(
   CompositeLoader.Test.cpp
   ArchiveReader.Test.cpp
   InstructionRelations.Test.cpp
-  AnalyzerRelationLifecycle.Test.cpp
-  AtomicOutput.Test.cpp
-  PcRelativePreflight.Test.cpp
   DatalogIO.Test.cpp
   Functors.Test.cpp)
 

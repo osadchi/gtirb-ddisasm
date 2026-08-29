@@ -82,23 +82,6 @@ struct IdaProcedureInstruction
     uint64_t RunBegin = 0;
 };
 
-constexpr uint64_t MaxIdaInlineRvaJumpTableEntries = 4096;
-
-struct IdaInlineRvaJumpTableEntry
-{
-    uint64_t Destination = 0;
-    uint64_t Reference = 0;
-    uint32_t Line = 0;
-};
-
-struct IdaInlineRvaJumpTableDefinition
-{
-    std::vector<IdaInlineRvaJumpTableEntry> Entries;
-    uint64_t EntryCount = 0;
-    uint32_t Line = 0;
-    bool Malformed = false;
-};
-
 std::vector<std::string> splitTab(const std::string &Line)
 {
     std::vector<std::string> Fields;
@@ -451,363 +434,6 @@ std::string upperCopy(std::string Text)
     return Text;
 }
 
-bool containsIdaJumpTableMarker(const std::string &Text)
-{
-    constexpr std::string_view Marker = "JPT_";
-    if(Text.size() < Marker.size())
-    {
-        return false;
-    }
-    for(size_t I = 0; I + Marker.size() <= Text.size(); ++I)
-    {
-        bool Match = true;
-        for(size_t J = 0; J < Marker.size(); ++J)
-        {
-            if(std::toupper(static_cast<unsigned char>(Text[I + J])) != Marker[J])
-            {
-                Match = false;
-                break;
-            }
-        }
-        if(Match)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool parseIdaRequiredHex(std::string Text, uint64_t &Out)
-{
-    Text = trimWhitespace(std::move(Text));
-    if(Text.size() < 2 || Text.back() != 'H')
-    {
-        return false;
-    }
-    Text.pop_back();
-    if(Text.empty()
-       || !std::all_of(Text.begin(), Text.end(),
-                       [](unsigned char C) { return std::isxdigit(C); }))
-    {
-        return false;
-    }
-    try
-    {
-        size_t Parsed = 0;
-        Out = std::stoull(Text, &Parsed, 16);
-        return Parsed == Text.size();
-    }
-    catch(const std::exception &)
-    {
-        return false;
-    }
-}
-
-bool parseIdaJumpTableName(const std::string &Upper, uint64_t &Jump, size_t &MarkerPos,
-                           size_t &JumpEnd)
-{
-    constexpr std::string_view Marker = "JPT_";
-    MarkerPos = Upper.find(Marker);
-    if(MarkerPos == std::string::npos
-       || (MarkerPos != 0
-           && (std::isalnum(static_cast<unsigned char>(Upper[MarkerPos - 1]))
-               || Upper[MarkerPos - 1] == '_')))
-    {
-        return false;
-    }
-
-    const size_t JumpBegin = MarkerPos + Marker.size();
-    JumpEnd = JumpBegin;
-    while(JumpEnd < Upper.size()
-          && std::isxdigit(static_cast<unsigned char>(Upper[JumpEnd])))
-    {
-        ++JumpEnd;
-    }
-    if(JumpEnd == JumpBegin
-       || (JumpEnd < Upper.size()
-           && (std::isalnum(static_cast<unsigned char>(Upper[JumpEnd]))
-               || Upper[JumpEnd] == '_')))
-    {
-        return false;
-    }
-
-    try
-    {
-        size_t Parsed = 0;
-        Jump = std::stoull(Upper.substr(JumpBegin, JumpEnd - JumpBegin), &Parsed, 16);
-        return Parsed == JumpEnd - JumpBegin;
-    }
-    catch(const std::exception &)
-    {
-        return false;
-    }
-}
-
-bool isX64DwordRegister(const std::string &Register)
-{
-    if(Register == "EAX" || Register == "EBX" || Register == "ECX"
-       || Register == "EDX" || Register == "ESI" || Register == "EDI"
-       || Register == "EBP" || Register == "ESP")
-    {
-        return true;
-    }
-    if(Register.size() < 3 || Register.size() > 4 || Register.front() != 'R'
-       || Register.back() != 'D')
-    {
-        return false;
-    }
-    uint64_t Number = 0;
-    return parseUnsigned(Register.substr(1, Register.size() - 2), Number) && Number >= 8
-           && Number <= 15;
-}
-
-bool isX64AddressRegister(const std::string &Register)
-{
-    if(Register == "RAX" || Register == "RBX" || Register == "RCX"
-       || Register == "RDX" || Register == "RSI" || Register == "RDI"
-       || Register == "RBP" || Register == "RSP")
-    {
-        return true;
-    }
-    if(Register.size() < 2 || Register.size() > 3 || Register.front() != 'R')
-    {
-        return false;
-    }
-    uint64_t Number = 0;
-    return parseUnsigned(Register.substr(1), Number) && Number >= 8 && Number <= 15;
-}
-
-bool parseIdaInlineRvaJumpTableLoad(const std::string &Upper, uint64_t &Jump,
-                                    uint64_t &EntryCount, uint64_t &Reference)
-{
-    const size_t First = Upper.find_first_not_of(" \t");
-    if(First == std::string::npos || Upper.compare(First, 3, "MOV") != 0
-       || First + 3 >= Upper.size()
-       || !std::isspace(static_cast<unsigned char>(Upper[First + 3])))
-    {
-        return false;
-    }
-
-    const size_t Comment = Upper.find(';', First + 3);
-    if(Comment == std::string::npos || Upper.find(';', Comment + 1) != std::string::npos)
-    {
-        return false;
-    }
-    const size_t Comma = Upper.find(',', First + 3);
-    if(Comma == std::string::npos || Comma >= Comment
-       || Upper.find(',', Comma + 1) != std::string::npos)
-    {
-        return false;
-    }
-    const std::string Destination =
-        trimWhitespace(Upper.substr(First + 3, Comma - First - 3));
-    if(!isX64DwordRegister(Destination))
-    {
-        return false;
-    }
-
-    const std::string Source =
-        trimWhitespace(Upper.substr(Comma + 1, Comment - Comma - 1));
-    if(Source.size() < 12
-       || (Source.compare(0, 4, "DS:(") != 0 && Source.compare(0, 4, "SS:(") != 0))
-    {
-        return false;
-    }
-    size_t MarkerPos = 0;
-    size_t JumpEnd = 0;
-    if(!parseIdaJumpTableName(Source, Jump, MarkerPos, JumpEnd) || MarkerPos != 4
-       || Source.compare(JumpEnd, 3, " - ") != 0)
-    {
-        return false;
-    }
-    const size_t CloseParen = Source.find(')', JumpEnd + 3);
-    if(CloseParen == std::string::npos
-       || !parseIdaRequiredHex(Source.substr(JumpEnd + 3, CloseParen - JumpEnd - 3),
-                               Reference)
-       || CloseParen + 2 >= Source.size() || Source[CloseParen + 1] != '['
-       || Source.back() != ']')
-    {
-        return false;
-    }
-    const std::string IndexExpression =
-        Source.substr(CloseParen + 2, Source.size() - CloseParen - 3);
-    const size_t Plus = IndexExpression.find('+');
-    if(Plus == std::string::npos || IndexExpression.find('+', Plus + 1) != std::string::npos
-       || IndexExpression.size() <= Plus + 3
-       || IndexExpression.compare(IndexExpression.size() - 2, 2, "*4") != 0)
-    {
-        return false;
-    }
-    const std::string BaseRegister = IndexExpression.substr(0, Plus);
-    const std::string IndexRegister =
-        IndexExpression.substr(Plus + 1, IndexExpression.size() - Plus - 3);
-    if(!isX64AddressRegister(BaseRegister) || !isX64AddressRegister(IndexRegister))
-    {
-        return false;
-    }
-
-    constexpr std::string_view SwitchPrefix = "SWITCH ";
-    constexpr std::string_view CasesSuffix = " CASES";
-    const std::string SwitchComment = trimWhitespace(Upper.substr(Comment + 1));
-    if(SwitchComment.size() <= SwitchPrefix.size() + CasesSuffix.size()
-       || SwitchComment.compare(0, SwitchPrefix.size(), SwitchPrefix) != 0
-       || SwitchComment.compare(SwitchComment.size() - CasesSuffix.size(),
-                                CasesSuffix.size(), CasesSuffix)
-              != 0)
-    {
-        return false;
-    }
-    const std::string CountText = SwitchComment.substr(
-        SwitchPrefix.size(), SwitchComment.size() - SwitchPrefix.size() - CasesSuffix.size());
-    if(CountText.empty()
-       || !std::all_of(CountText.begin(), CountText.end(),
-                       [](unsigned char C) { return std::isdigit(C); }))
-    {
-        return false;
-    }
-    try
-    {
-        size_t Parsed = 0;
-        EntryCount = std::stoull(CountText, &Parsed, 10);
-        return Parsed == CountText.size() && EntryCount != 0;
-    }
-    catch(const std::exception &)
-    {
-        return false;
-    }
-}
-
-bool looksLikeIdaInlineRvaJumpTableLoad(const std::string &Upper, uint64_t &Jump)
-{
-    const size_t First = Upper.find_first_not_of(" \t");
-    size_t MarkerPos = 0;
-    size_t JumpEnd = 0;
-    if(First == std::string::npos || Upper.compare(First, 3, "MOV") != 0
-       || !parseIdaJumpTableName(Upper, Jump, MarkerPos, JumpEnd))
-    {
-        return false;
-    }
-    const size_t Comment = Upper.find(';', JumpEnd);
-    return Comment != std::string::npos
-           && trimWhitespace(Upper.substr(Comment + 1)).rfind("SWITCH ", 0) == 0;
-}
-
-bool parseIdaInlineRvaJumpTableEntry(const std::string &Upper, size_t Directive,
-                                     uint64_t &Destination, uint64_t &Reference)
-{
-    if(Directive == std::string::npos || Upper.compare(Directive, 2, "DD") != 0
-       || Directive + 2 >= Upper.size()
-       || !std::isspace(static_cast<unsigned char>(Upper[Directive + 2])))
-    {
-        return false;
-    }
-    size_t Offset = Upper.find_first_not_of(" \t", Directive + 2);
-    if(Offset == std::string::npos || Upper.compare(Offset, 6, "OFFSET") != 0
-       || Offset + 6 >= Upper.size()
-       || !std::isspace(static_cast<unsigned char>(Upper[Offset + 6])))
-    {
-        return false;
-    }
-    const size_t OperandBegin = Upper.find_first_not_of(" \t", Offset + 6);
-    if(OperandBegin == std::string::npos)
-    {
-        return false;
-    }
-    const size_t Comment = Upper.find(';', OperandBegin);
-    const size_t OperandEnd = Comment == std::string::npos ? Upper.size() : Comment;
-    const std::string Operand =
-        trimWhitespace(Upper.substr(OperandBegin, OperandEnd - OperandBegin));
-    const size_t Minus = Operand.find(" - ");
-    if(Minus == std::string::npos || Operand.find(" - ", Minus + 3) != std::string::npos)
-    {
-        return false;
-    }
-    const std::string Target = trimWhitespace(Operand.substr(0, Minus));
-    size_t HexBegin = std::string::npos;
-    if(Target.rfind("LOC_", 0) == 0)
-    {
-        HexBegin = 4;
-    }
-    else if(Target.rfind("LOCRET_", 0) == 0)
-    {
-        HexBegin = 7;
-    }
-    if(HexBegin == std::string::npos || HexBegin == Target.size()
-       || !std::all_of(Target.begin() + static_cast<std::ptrdiff_t>(HexBegin), Target.end(),
-                       [](unsigned char C) { return std::isxdigit(C); }))
-    {
-        return false;
-    }
-    try
-    {
-        size_t Parsed = 0;
-        Destination = std::stoull(Target.substr(HexBegin), &Parsed, 16);
-        if(Parsed != Target.size() - HexBegin)
-        {
-            return false;
-        }
-    }
-    catch(const std::exception &)
-    {
-        return false;
-    }
-    return parseIdaRequiredHex(Operand.substr(Minus + 3), Reference);
-}
-
-bool parseIdaInlineRvaJumpTableDefinition(
-    const std::string &Upper, uint64_t &Jump, IdaInlineRvaJumpTableEntry &Entry)
-{
-    size_t MarkerPos = 0;
-    size_t JumpEnd = 0;
-    if(!parseIdaJumpTableName(Upper, Jump, MarkerPos, JumpEnd)
-       || MarkerPos != Upper.find_first_not_of(" \t"))
-    {
-        return false;
-    }
-    const size_t Directive = Upper.find_first_not_of(" \t", JumpEnd);
-    const size_t Comment = Upper.find(';', Directive);
-    constexpr std::string_view TableComment = "; JUMP TABLE FOR SWITCH STATEMENT";
-    return Comment != std::string::npos
-           && Upper.find(';', Comment + 1) == std::string::npos
-           && trimWhitespace(Upper.substr(Comment)) == TableComment
-           && parseIdaInlineRvaJumpTableEntry(
-               Upper.substr(0, Comment), Directive, Entry.Destination, Entry.Reference);
-}
-
-bool looksLikeIdaInlineRvaJumpTableDefinition(const std::string &Upper, uint64_t &Jump)
-{
-    size_t MarkerPos = 0;
-    size_t JumpEnd = 0;
-    return parseIdaJumpTableName(Upper, Jump, MarkerPos, JumpEnd)
-           && MarkerPos == Upper.find_first_not_of(" \t");
-}
-
-bool looksLikeIdaOffsetDword(const std::string &Upper)
-{
-    const size_t Directive = Upper.find_first_not_of(" \t");
-    if(Directive == std::string::npos || Upper.compare(Directive, 2, "DD") != 0
-       || Directive + 2 >= Upper.size()
-       || !std::isspace(static_cast<unsigned char>(Upper[Directive + 2])))
-    {
-        return false;
-    }
-    const size_t Offset = Upper.find_first_not_of(" \t", Directive + 2);
-    return Offset != std::string::npos && Upper.compare(Offset, 6, "OFFSET") == 0
-           && Offset + 6 < Upper.size()
-           && std::isspace(static_cast<unsigned char>(Upper[Offset + 6]));
-}
-
-bool parseIdaInlineRvaJumpTableContinuation(const std::string &Upper,
-                                             IdaInlineRvaJumpTableEntry &Entry)
-{
-    if(Upper.find(';') != std::string::npos)
-    {
-        return false;
-    }
-    return parseIdaInlineRvaJumpTableEntry(
-        Upper, Upper.find_first_not_of(" \t"), Entry.Destination, Entry.Reference);
-}
-
 bool isPointerLikeType(const std::string &Type)
 {
     return Type.find('*') != std::string::npos || containsCaseInsensitive(Type, "pointer");
@@ -932,7 +558,6 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
 
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
-    uint64_t OwnerCount = 0;
     uint64_t FunctionFallthroughCount = 0;
     uint64_t IntraCodeEdgeCount = 0;
     std::unordered_map<std::string, uint64_t> CodeSectionBytes;
@@ -997,14 +622,6 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         }
 
         getField(Header, Row, "function_entry", FunctionEntry);
-        uint64_t FunctionAddress = 0;
-        if(parseUnsigned(FunctionEntry, FunctionAddress))
-        {
-            addTuple(AnalyzerNamespace, "analyzer_code_block_owner", LineNumber,
-                     std::to_string(Start) + "\t" + std::to_string(Size)
-                         + "\t" + std::to_string(FunctionAddress));
-            ++OwnerCount;
-        }
         getField(Header, Row, "fallthrough", FallthroughText);
         if(HavePreviousFallthrough && PreviousFallthrough == Start
            && !FunctionEntry.empty() && FunctionEntry == PreviousFunctionEntry)
@@ -1029,7 +646,6 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer intra-function fallthrough blocks: "
               << FunctionFallthroughCount << "\n";
-    std::cerr << "Loaded analyzer code block owners: " << OwnerCount << "\n";
     std::cerr << "Loaded analyzer intra-code edges: " << IntraCodeEdgeCount << "\n";
 }
 
@@ -1052,8 +668,6 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t FunctionInstructionCount = 0;
-    uint64_t InstructionExtentCount = 0;
-    uint64_t InstructionOwnerCount = 0;
     uint64_t FunctionEntryCount = 0;
     uint64_t ComputedJumpTableBaseCount = 0;
     std::set<uint64_t> FunctionEntries;
@@ -1103,16 +717,8 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
                 static_cast<uint32_t>(AnalyzerMnemonicIds.size());
             const auto [MnemonicIt, Inserted] =
                 AnalyzerMnemonicIds.emplace(UpperMnemonic, NextMnemonicId);
-            uint64_t ParsedFunctionEntry = 0;
-            const bool HasFunctionEntry =
-                parseUnsigned(FunctionEntry, ParsedFunctionEntry);
             AnalyzerInstructions.push_back(
-                {Va, Size, MnemonicIt->second, HasFunctionEntry,
-                 HasFunctionEntry ? ParsedFunctionEntry : 0});
-            addTuple(AnalyzerNamespace, "analyzer_instruction_extent",
-                     LineNumber,
-                     std::to_string(Va) + "\t" + std::to_string(Size));
-            ++InstructionExtentCount;
+                {Va, Size, MnemonicIt->second, !FunctionEntry.empty()});
 
             // IA-32 absolute indexed indirect jump:
             //   FF /4, mod=00 r/m=SIB, scale=4, base=disp32.
@@ -1150,18 +756,11 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
             {
                 ++FunctionInstructionCount;
                 uint64_t Entry = 0;
-                if(parseUnsigned(FunctionEntry, Entry))
+                if(parseUnsigned(FunctionEntry, Entry) && FunctionEntries.insert(Entry).second)
                 {
-                    addTuple(AnalyzerNamespace, "analyzer_instruction_owner", LineNumber,
-                             std::to_string(Va) + "\t" + std::to_string(Size)
-                                 + "\t" + std::to_string(Entry));
-                    ++InstructionOwnerCount;
-                    if(FunctionEntries.insert(Entry).second)
-                    {
-                        addTuple(AnalyzerNamespace, "analyzer_function_entry", LineNumber,
-                                 std::to_string(Entry));
-                        ++FunctionEntryCount;
-                    }
+                    addTuple(AnalyzerNamespace, "analyzer_function_entry", LineNumber,
+                             std::to_string(Entry));
+                    ++FunctionEntryCount;
                 }
             }
         }
@@ -1198,9 +797,6 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     AnalyzerInstructions.resize(WriteIndex);
     std::cerr << "Loaded analyzer call fallthrough targets: " << Count << "\n";
     std::cerr << "Loaded analyzer function instructions: " << FunctionInstructionCount << "\n";
-    std::cerr << "Loaded analyzer instruction extents: "
-              << InstructionExtentCount << "\n";
-    std::cerr << "Loaded analyzer instruction owners: " << InstructionOwnerCount << "\n";
     std::cerr << "Loaded analyzer function entries: " << FunctionEntryCount << "\n";
     std::cerr << "Loaded analyzer computed jump table bases: "
               << ComputedJumpTableBaseCount << "\n";
@@ -1240,26 +836,6 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaSymbolicInstructionCount = 0;
     uint64_t IdaDwordRangeCount = 0;
     uint64_t IdaExactDataItemCount = 0;
-    uint64_t IdaInlineRvaJumpTableCount = 0;
-    uint64_t IdaInlineRvaJumpTableEntryCount = 0;
-    uint64_t IdaRejectedInlineRvaJumpTableCount = 0;
-    std::map<uint64_t, std::map<std::pair<uint64_t, uint64_t>, uint32_t>>
-        IdaInlineRvaJumpTableLoads;
-    std::set<uint64_t> IdaMalformedInlineRvaJumpTableLoads;
-    std::map<uint64_t, std::vector<IdaInlineRvaJumpTableDefinition>>
-        IdaInlineRvaJumpTableDefinitions;
-    bool HaveActiveInlineRvaJumpTableDefinition = false;
-    uint64_t ActiveInlineRvaJumpTableJump = 0;
-    IdaInlineRvaJumpTableDefinition ActiveInlineRvaJumpTableDefinition;
-    auto FinishInlineRvaJumpTableDefinition = [&]() {
-        if(HaveActiveInlineRvaJumpTableDefinition)
-        {
-            IdaInlineRvaJumpTableDefinitions[ActiveInlineRvaJumpTableJump].push_back(
-                std::move(ActiveInlineRvaJumpTableDefinition));
-            ActiveInlineRvaJumpTableDefinition = {};
-            HaveActiveInlineRvaJumpTableDefinition = false;
-        }
-    };
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -1289,89 +865,6 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
-        // The listing is hundreds of megabytes, but only `jpt_` lines and the
-        // short run of `dd offset` continuations can describe this exact
-        // switch-table grammar.  Avoid uppercasing every unrelated line.
-        if(HaveActiveInlineRvaJumpTableDefinition || containsIdaJumpTableMarker(Line))
-        {
-            const std::string UpperSwitchLine = upperCopy(Line);
-            uint64_t SwitchJump = 0;
-            uint64_t SwitchEntryCount = 0;
-            uint64_t SwitchReference = 0;
-            if(parseIdaInlineRvaJumpTableLoad(
-                   UpperSwitchLine, SwitchJump, SwitchEntryCount, SwitchReference))
-            {
-                IdaInlineRvaJumpTableLoads[SwitchJump][{SwitchEntryCount, SwitchReference}] =
-                    LineNumber;
-            }
-            else if(looksLikeIdaInlineRvaJumpTableLoad(UpperSwitchLine, SwitchJump))
-            {
-                IdaMalformedInlineRvaJumpTableLoads.insert(SwitchJump);
-            }
-
-            IdaInlineRvaJumpTableEntry FirstEntry;
-            uint64_t DefinitionJump = 0;
-            const bool ExactDefinition = parseIdaInlineRvaJumpTableDefinition(
-                UpperSwitchLine, DefinitionJump, FirstEntry);
-            uint64_t DefinitionCandidateJump = DefinitionJump;
-            const bool DefinitionLike =
-                ExactDefinition
-                || looksLikeIdaInlineRvaJumpTableDefinition(
-                    UpperSwitchLine, DefinitionCandidateJump);
-            if(DefinitionLike)
-            {
-                FinishInlineRvaJumpTableDefinition();
-                if(ExactDefinition)
-                {
-                    FirstEntry.Line = LineNumber;
-                    ActiveInlineRvaJumpTableJump = DefinitionJump;
-                    ActiveInlineRvaJumpTableDefinition.Line = LineNumber;
-                    ActiveInlineRvaJumpTableDefinition.EntryCount = 1;
-                    ActiveInlineRvaJumpTableDefinition.Entries.push_back(FirstEntry);
-                    HaveActiveInlineRvaJumpTableDefinition = true;
-                }
-                else
-                {
-                    IdaInlineRvaJumpTableDefinition MalformedDefinition;
-                    MalformedDefinition.Line = LineNumber;
-                    MalformedDefinition.Malformed = true;
-                    IdaInlineRvaJumpTableDefinitions[DefinitionCandidateJump].push_back(
-                        std::move(MalformedDefinition));
-                }
-            }
-            else if(HaveActiveInlineRvaJumpTableDefinition)
-            {
-                IdaInlineRvaJumpTableEntry Entry;
-                if(parseIdaInlineRvaJumpTableContinuation(UpperSwitchLine, Entry))
-                {
-                    Entry.Line = LineNumber;
-                    ++ActiveInlineRvaJumpTableDefinition.EntryCount;
-                    if(Entry.Reference
-                       != ActiveInlineRvaJumpTableDefinition.Entries.front().Reference)
-                    {
-                        ActiveInlineRvaJumpTableDefinition.Malformed = true;
-                    }
-                    if(ActiveInlineRvaJumpTableDefinition.EntryCount
-                       <= MaxIdaInlineRvaJumpTableEntries)
-                    {
-                        ActiveInlineRvaJumpTableDefinition.Entries.push_back(Entry);
-                    }
-                    else
-                    {
-                        ActiveInlineRvaJumpTableDefinition.Malformed = true;
-                    }
-                }
-                else
-                {
-                    if(looksLikeIdaOffsetDword(UpperSwitchLine))
-                    {
-                        ActiveInlineRvaJumpTableDefinition.Malformed = true;
-                    }
-                    FinishInlineRvaJumpTableDefinition();
-                }
-            }
-        }
-
         constexpr std::string_view CollapsedMarker = " BYTES: COLLAPSED FUNCTION";
         const size_t CollapsedPos = Line.find(CollapsedMarker);
         const size_t CollapsedColon = Line.find(':');
@@ -2364,58 +1857,6 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               [](const IdaPointerRecord &Lhs, const IdaPointerRecord &Rhs) {
                   return Lhs.Va < Rhs.Va;
               });
-    FinishInlineRvaJumpTableDefinition();
-    for(const auto &[Jump, Loads] : IdaInlineRvaJumpTableLoads)
-    {
-        const auto Definitions = IdaInlineRvaJumpTableDefinitions.find(Jump);
-        bool Accepted = IdaMalformedInlineRvaJumpTableLoads.count(Jump) == 0
-                        && Loads.size() == 1
-                        && Definitions != IdaInlineRvaJumpTableDefinitions.end()
-                        && Definitions->second.size() == 1;
-        if(Accepted)
-        {
-            const auto &[Load, LoadLine] = *Loads.begin();
-            const auto &[LoadEntryCount, LoadReference] = Load;
-            const auto &Definition = Definitions->second.front();
-            Accepted = !Definition.Malformed && LoadEntryCount != 0
-                       && LoadEntryCount <= MaxIdaInlineRvaJumpTableEntries
-                       && Definition.EntryCount == LoadEntryCount
-                       && Definition.Entries.size() == LoadEntryCount;
-            if(Accepted)
-            {
-                for(const auto &Entry : Definition.Entries)
-                {
-                    if(Entry.Reference != LoadReference)
-                    {
-                        Accepted = false;
-                        break;
-                    }
-                }
-            }
-            if(Accepted)
-            {
-                for(size_t Index = 0; Index < Definition.Entries.size(); ++Index)
-                {
-                    const auto &Entry = Definition.Entries[Index];
-                    addTuple(
-                        AnalyzerNamespace,
-                        "analyzer_ida_inline_rva_jump_table_entry", Entry.Line,
-                        std::to_string(Jump) + "\t" + std::to_string(Index) + "\t"
-                            + std::to_string(LoadEntryCount) + "\t"
-                            + std::to_string(LoadReference) + "\t"
-                            + std::to_string(Entry.Destination));
-                    ++IdaInlineRvaJumpTableEntryCount;
-                }
-                ++IdaInlineRvaJumpTableCount;
-                (void)LoadLine;
-            }
-        }
-        if(!Accepted)
-        {
-            ++IdaRejectedInlineRvaJumpTableCount;
-        }
-    }
-
     std::set<uint64_t> KnownPointerRecordVas;
     for(const auto &Record : PointerRecords)
     {
@@ -2540,12 +1981,6 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
               << IdaSymbolicInstructionCount << "\n";
     std::cerr << "Loaded IDA DWORD ranges: " << IdaDwordRangeCount << "\n";
     std::cerr << "Loaded exact IDA data items: " << IdaExactDataItemCount << "\n";
-    std::cerr << "Loaded exact IDA inline RVA jump tables: "
-              << IdaInlineRvaJumpTableCount << "\n";
-    std::cerr << "Loaded exact IDA inline RVA jump table entries: "
-              << IdaInlineRvaJumpTableEntryCount << "\n";
-    std::cerr << "Rejected IDA inline RVA jump tables: "
-              << IdaRejectedInlineRvaJumpTableCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
     std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
     std::cerr << "Loaded IDA structure padding ranges: " << IdaStructurePaddingCount << "\n";
@@ -2592,7 +2027,6 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t ScalarCount = 0;
     uint64_t ByteRunScalarCount = 0;
-    uint64_t AlignmentCount = 0;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -2613,37 +2047,6 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
            || !parseUnsigned(SizeText, Size) || Size == 0)
         {
             continue;
-        }
-
-        // Keep exact analyzer alignment extents isolated from the general
-        // analyzer_data_block relation.  The late PC-relative geometry repair
-        // uses these facts only to preserve bytes between independently
-        // decoded CodeBlocks; feeding them into code inference would change
-        // the fixed point for every alignment run in executable sections.
-        std::string Bytes;
-        if(Type == "Alignment"
-           && getField(Header, Row, "bytes", Bytes)
-           && Size <= std::numeric_limits<size_t>::max() / 2
-           && Bytes.size() == static_cast<size_t>(Size) * 2
-           && std::all_of(Bytes.begin(), Bytes.end(), [](unsigned char C) {
-                  return std::isxdigit(C) != 0;
-              }))
-        {
-            const uint64_t FillByte =
-                std::stoull(Bytes.substr(0, 2), nullptr, 16);
-            bool Uniform = true;
-            for(size_t Offset = 2; Offset < Bytes.size(); Offset += 2)
-                Uniform = Uniform
-                    && std::stoull(Bytes.substr(Offset, 2), nullptr, 16)
-                           == FillByte;
-            if(Uniform)
-            {
-                addTuple(
-                    AnalyzerNamespace, "analyzer_alignment_data", LineNumber,
-                    std::to_string(Va) + "\t" + std::to_string(Size) + "\t"
-                        + Section + "\t" + std::to_string(FillByte));
-                ++AlignmentCount;
-            }
         }
 
         // Exact pointer-sized scalar evidence is used only as anti-symbol
@@ -2685,7 +2088,6 @@ void HintsLoader::readAnalyzerDataUnits(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer scalar anti-symbol slots: " << ScalarCount << "\n";
     std::cerr << "Loaded Ghidra/IDA byte-run scalar slots: " << ByteRunScalarCount << "\n";
-    std::cerr << "Loaded analyzer alignment data spans: " << AlignmentCount << "\n";
 }
 
 void HintsLoader::readAnalyzerStructuredData(const std::string &FileName)
@@ -2983,9 +2385,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t AbsoluteOperandCount = 0;
     uint64_t Rel32OperandCount = 0;
     uint64_t PcRelativeOperandCount = 0;
-    uint64_t ConditionalBranchCount = 0;
-    uint64_t JneCount = 0;
-    std::vector<std::pair<uint64_t, uint64_t>> PcRelTargetInstructions;
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
@@ -3070,106 +2469,17 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                 if(MatchCount == 1)
                 {
                     std::string Kind = "data";
-                    uint64_t ConditionalOpcode = 0;
-                    const std::string UpperBytes = upperCopy(InstructionBytes);
-                    if(RefType.find("CALL") != std::string::npos
-                       && InstructionSize == 5 && MatchOffset == 1
-                       && UpperBytes.rfind("E8", 0) == 0)
+                    if(RefType.find("CALL") != std::string::npos)
                         Kind = "call";
                     else if(RefType.find("JUMP") != std::string::npos)
-                    {
-                        if(InstructionSize == 6 && MatchOffset == 2
-                           && UpperBytes.rfind("0F", 0) == 0
-                           && parseLittleEndianHexValue(
-                               InstructionBytes.substr(2, 2), 1,
-                               ConditionalOpcode)
-                           && ConditionalOpcode >= 0x80
-                           && ConditionalOpcode <= 0x8f)
-                            Kind = "jcc32";
-                        else if(InstructionSize == 5 && MatchOffset == 1
-                                && UpperBytes.rfind("E9", 0) == 0)
-                            Kind = "jump";
-                    }
+                        Kind = "jump";
                     addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
                              std::to_string(From + MatchOffset) + "\t"
                                  + std::to_string(Target) + "\t"
                                  + std::to_string(From) + "\t"
                                  + std::to_string(InstructionSize) + "\t" + Kind);
                     ++PcRelativeOperandCount;
-                    if((Kind == "call" || Kind == "jump" || Kind == "jcc32"))
-                    {
-                        if(const AnalyzerInstruction *TargetInstruction =
-                               findAnalyzerInstruction(Target))
-                            PcRelTargetInstructions.emplace_back(
-                                Target, TargetInstruction->Size);
-                    }
-                    if(Kind == "jcc32")
-                    {
-                        const AnalyzerInstruction *Instruction =
-                            findAnalyzerInstruction(From);
-                        const uint64_t Owner = Instruction
-                            ? Instruction->FunctionEntry
-                            : 0;
-                        addTuple(AnalyzerNamespace, "analyzer_conditional_branch",
-                                 LineNumber,
-                                 std::to_string(From) + "\t"
-                                     + std::to_string(InstructionSize) + "\t"
-                                     + std::to_string(From + MatchOffset) + "\t4\t"
-                                     + std::to_string(Target) + "\t"
-                                     + std::to_string(ConditionalOpcode) + "\t"
-                                     + std::to_string(Owner));
-                        ++ConditionalBranchCount;
-                        if(ConditionalOpcode == 0x85)
-                            ++JneCount;
-                    }
                 }
-            }
-        }
-
-        // A short Jcc carries a signed disp8 rather than a disp32.  Preserve
-        // the same exact xref/bytes/next-instruction proof used above, with a
-        // distinct kind so downstream recovery retains the one-byte width.
-        if(FromKind == "code" && RefType.find("JUMP") != std::string::npos
-           && getField(Header, Row, "instr_size", InstructionSizeText)
-           && getField(Header, Row, "instr_bytes", InstructionBytes)
-           && parseUnsigned(InstructionSizeText, InstructionSize) && InstructionSize == 2
-           && InstructionBytes.size() == 4
-           && From + InstructionSize <= static_cast<uint64_t>(INT64_MAX)
-           && Target <= static_cast<uint64_t>(INT64_MAX))
-        {
-            const int64_t Displacement = static_cast<int64_t>(Target)
-                                       - static_cast<int64_t>(From + InstructionSize);
-            uint64_t Opcode = 0;
-            uint64_t Encoded = 0;
-            if(parseLittleEndianHexValue(InstructionBytes.substr(0, 2), 1, Opcode)
-               && Opcode >= 0x70 && Opcode <= 0x7f
-               && Displacement >= INT8_MIN && Displacement <= INT8_MAX
-               && parseLittleEndianHexValue(InstructionBytes.substr(2), 1, Encoded)
-               && static_cast<uint8_t>(Encoded)
-                      == static_cast<uint8_t>(static_cast<int8_t>(Displacement)))
-            {
-                addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
-                         std::to_string(From + 1) + "\t" + std::to_string(Target) + "\t"
-                             + std::to_string(From) + "\t2\tjcc8");
-                ++PcRelativeOperandCount;
-                const AnalyzerInstruction *Instruction =
-                    findAnalyzerInstruction(From);
-                const uint64_t Owner = Instruction
-                    ? Instruction->FunctionEntry
-                    : 0;
-                addTuple(AnalyzerNamespace, "analyzer_conditional_branch", LineNumber,
-                         std::to_string(From) + "\t2\t"
-                             + std::to_string(From + 1) + "\t1\t"
-                             + std::to_string(Target) + "\t"
-                             + std::to_string(Opcode) + "\t"
-                             + std::to_string(Owner));
-                ++ConditionalBranchCount;
-                if(Opcode == 0x75)
-                    ++JneCount;
-                if(const AnalyzerInstruction *TargetInstruction =
-                       findAnalyzerInstruction(Target))
-                    PcRelTargetInstructions.emplace_back(
-                        Target, TargetInstruction->Size);
             }
         }
 
@@ -3267,24 +2577,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer rel32 operands: " << Rel32OperandCount << "\n";
     std::cerr << "Loaded analyzer PC-relative operands: "
               << PcRelativeOperandCount << "\n";
-    std::cerr << "Loaded analyzer conditional branches: "
-              << ConditionalBranchCount << "\n";
-    std::cerr << "Loaded analyzer JNE branches: " << JneCount << "\n";
-    std::sort(PcRelTargetInstructions.begin(), PcRelTargetInstructions.end());
-    PcRelTargetInstructions.erase(
-        std::unique(PcRelTargetInstructions.begin(),
-                    PcRelTargetInstructions.end()),
-        PcRelTargetInstructions.end());
-    for(const auto &[Target, Size] : PcRelTargetInstructions)
-        addTuple(AnalyzerNamespace, "analyzer_pcrel_target_instruction",
-                 LineNumber, std::to_string(Target) + "\t"
-                     + std::to_string(Size));
-    std::cerr << "Loaded analyzer PC-relative target instructions: "
-              << PcRelTargetInstructions.size() << "\n";
-    addTuple(AnalyzerNamespace, "analyzer_pcrel_input_summary", LineNumber,
-             std::to_string(PcRelativeOperandCount) + "\t"
-                 + std::to_string(ConditionalBranchCount) + "\t"
-                 + std::to_string(JneCount));
 }
 
 void HintsLoader::readAnalyzerImports(const std::string &FileName)
@@ -3372,42 +2664,14 @@ void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Na
     for(auto &[RelationName, Hints] : NamespaceIt->second)
     {
         souffle::Relation *Relation = Program.getRelation(RelationName);
-        if(!Relation)
-        {
-            // This evidence is consumed only by IA32 register-call rules.
-            // Souffle removes the input relation from an X64 program, so this
-            // is an intentional architecture suppression rather than a stale
-            // loader/schema mismatch.  Every other absent relation remains a
-            // warning below.
-            if(RelationName == "analyzer_heavily_referenced_import_iat")
-            {
-                if(!Hints.empty())
-                {
-                    std::cerr << "INFO: suppressed " << Hints.size()
-                              << " X86-only analyzer IAT hints for this program\n";
-                }
-                if(Consume)
-                {
-                    decltype(Hints)().swap(Hints);
-                }
-                continue;
-            }
-            if(!Hints.empty())
-            {
-                std::cerr << "WARNING: ignoring " << Hints.size()
-                          << " hints for unknown relation " << RelationName
-                          << " (first input line " << Hints.front().first << ")\n";
-            }
-            if(Consume)
-            {
-                decltype(Hints)().swap(Hints);
-            }
-            continue;
-        }
-
         for(const auto &[LineNumber, Hint] : Hints)
         {
-            if(!DatalogIO::insertTuple(Hint, Program, Relation))
+            if(!Relation)
+            {
+                std::cerr << "WARNING: ignoring hint in line " << LineNumber
+                          << ": unknown relation " << RelationName << std::endl;
+            }
+            else if(!DatalogIO::insertTuple(Hint, Program, Relation))
             {
                 std::cerr << "WARNING: ignoring hint in line " << LineNumber << ": bad format"
                           << std::endl;

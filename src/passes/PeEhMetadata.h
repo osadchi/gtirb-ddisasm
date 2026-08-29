@@ -14,7 +14,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -95,39 +94,24 @@ PeEhMetadata recoverPeEhMetadata(const gtirb::Module &Module);
 
 struct PeEhIntegrationStats
 {
-    bool Applied{false};
-    size_t BoundaryCandidates{0};
-    size_t BoundariesAdded{0};
-    size_t SourceSymbols{0};
-    size_t TargetSymbols{0};
-    size_t SymbolicExpressions{0};
-    size_t ExistingSymbolicExpressions{0};
-    std::string Diagnostic;
+    size_t Boundaries{0};
+    size_t Symbols{0};
 };
 
-/// Materialize validated FH4 RVA semantics without imposing data-block
-/// boundaries on decoded objects, field sources, or non-code targets.
-/// Symbolic expressions attach directly to ByteInterval offsets and do not
-/// require one block or label per object/member.  Code targets must already be
-/// exact positive CodeBlock starts produced from the decoder's pre-analysis
-/// target facts.  Each internal field is emitted as a four-byte
-///
-///     TargetAnchor + Addend - __ImageBase
-///
-/// expression with scale 1 and empty attributes.  Existing exact or preceding
-/// symbols are reused as target anchors; a target label is created only when no
-/// prior anchor exists.  The enclosing
-/// UNWIND_INFO FuncInfo field is intentionally excluded because the PE unwind
-/// metadata path already owns its block, symbol, and expression.  All sources,
-/// existing expressions, size metadata, and label names are preflighted before
-/// anything is changed, so a conflicting graph is rejected atomically.
-PeEhIntegrationStats addPeEhMetadata(
-    gtirb::Context &Context, gtirb::Module &Module, const PeEhMetadata &Metadata,
-    std::set<gtirb::Addr> &DataBoundaries,
-    std::map<gtirb::Offset, uint64_t> &SymbolicExpressionSizes);
+/// Add the topology encoded by the PE: every decoded object start and every
+/// internal FH4 RVA-field source.  The UNWIND_INFO
+/// FuncInfo source remains inside its owning PEx64_UnwindInfo block and is
+/// intentionally excluded.  Objects contribute boundaries but not synthetic
+/// names.  A `$L_<sourceVA>` address symbol is added only for an internal RVA
+/// field boundary newly introduced by this recovery and only when no symbol
+/// already exists there.  Numeric FH4 payloads are intentionally not turned
+/// into symbolic expressions.
+PeEhIntegrationStats addPeEhBoundariesAndSourceSymbols(
+    gtirb::Context &Context, gtirb::Module &Module,
+    const PeEhMetadata &Metadata, std::set<gtirb::Addr> &DataBoundaries);
 
-/// Exact local-label spelling used for a recovered source or target address.
-std::string peEhSourceLabel(uint64_t Address);
+/// Exact local-label spelling used for a recovered RVA field source.
+std::string peEhSourceLabel(uint64_t Source);
 
 const char *peEhFieldKindName(PeEhFieldKind Kind);
 const char *peEhObjectKindName(PeEhObjectKind Kind);

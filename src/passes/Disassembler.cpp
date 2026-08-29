@@ -14141,7 +14141,9 @@ void recoverPartiallyCoveredRvaTables(gtirb::Context &Context,
 // plan atomically while preserving every outside block fragment.
 void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
                                         gtirb::Module &Module,
-                                        souffle::SouffleProgram &Program)
+                                        souffle::SouffleProgram &Program,
+                                        bool RecoverValidatedTables,
+                                        bool RecoverScalarCells)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
        || Module.getISA() != gtirb::ISA::X64)
@@ -14196,6 +14198,8 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
         if(Begin <= std::numeric_limits<uint64_t>::max() - 4)
             RawSpans.push_back({Begin, Begin + 4});
     }
+    if(!RecoverValidatedTables)
+        RawSpans.clear();
     struct ScalarSpan
     {
         uint64_t Begin;
@@ -14309,6 +14313,8 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
                             && Left.Size == Right.Size;
                     }),
         ScalarInputs.end());
+    if(!RecoverScalarCells)
+        ScalarInputs.clear();
     for(const ScalarInput &Input : ScalarInputs)
         {
             ++ScalarCandidates;
@@ -14382,14 +14388,23 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
                 ++RejectedMissingExpression;
                 continue;
             }
-            bool CoveredByCode = false;
-            for(const gtirb::CodeBlock &Block :
-                Module.findCodeBlocksOn(gtirb::Addr(EA)))
-                CoveredByCode = CoveredByCode
-                    || (Block.getAddress() && Block.getSize() != 0
-                        && EA + 4
-                               <= static_cast<uint64_t>(*Block.getAddress())
-                                      + Block.getSize());
+            bool HasCodeOverlap = false;
+            for(uint64_t Address = EA;
+                Address < EA + 4 && !HasCodeOverlap; ++Address)
+                for(const gtirb::CodeBlock &Block :
+                    Module.findCodeBlocksOn(gtirb::Addr(Address)))
+                {
+                    if(!Block.getAddress() || Block.getSize() == 0)
+                        continue;
+                    const uint64_t Begin =
+                        static_cast<uint64_t>(*Block.getAddress());
+                    const uint64_t End = Begin + Block.getSize();
+                    if(Begin < EA + 4 && EA < End)
+                    {
+                        HasCodeOverlap = true;
+                        break;
+                    }
+                }
             size_t TargetIntervals = 0;
             for(const gtirb::ByteInterval &TargetInterval :
                 Module.findByteIntervalsOn(gtirb::Addr(Target)))
@@ -14411,7 +14426,7 @@ void recoverValidatedInlineRvaTableData(gtirb::Context &Context,
                     || (Symbol.getAddress() && !Symbol.getAtEnd()
                         && static_cast<uint64_t>(*Symbol.getAddress())
                                == Target);
-            if(!CoveredByCode || TargetIntervals != 1
+            if(!HasCodeOverlap || TargetIntervals != 1
                || TargetPositiveBlocks != 1 || !TargetSymbol)
             {
                 ++RejectedUnmappedTarget;
@@ -21696,7 +21711,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     runTransformStage("recoverValidatedInlineRvaTableData",
                       [&] {
                           recoverValidatedInlineRvaTableData(
-                              Context, Module, Program);
+                              Context, Module, Program, true, false);
                       });
     runTransformStage("recoverAnalyzerConditionalBranchTargetBlocks",
                       [&] {
@@ -21741,6 +21756,11 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                                 AnalyzerOwnerlessTransformBlocks,
                                 AnalyzerFunctionsToMaterialize,
                                 AnalyzerFunctionSymbols);
+                      });
+    runTransformStage("recoverValidatedInlineRvaScalarData",
+                      [&] {
+                          recoverValidatedInlineRvaTableData(
+                              Context, Module, Program, false, true);
                       });
     // These full analyzer relations have three late consumers above:
     // conditional-RET recovery, exact-target materialization, and the PCREL

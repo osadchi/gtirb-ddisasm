@@ -26,15 +26,45 @@
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
+#include <chrono>
 #include <initializer_list>
+#include <iostream>
+#include <optional>
 #include <regex>
 #include <sstream>
+#include <utility>
 
 #include "../AuxDataSchema.h"
 #include "../gtirb-decoder/Relations.h"
 
 using ImmOp = int64_t;
 using IndirectOp = relations::IndirectOp;
+
+class TransformStageTimer
+{
+public:
+    explicit TransformStageTimer(std::string StageName, std::optional<size_t> TupleCount = {})
+        : Name(std::move(StageName)), Start(std::chrono::steady_clock::now())
+    {
+        std::cerr << "TRANSFORM_STAGE_BEGIN " << Name;
+        if(TupleCount)
+        {
+            std::cerr << " tuples=" << *TupleCount;
+        }
+        std::cerr << "\n";
+    }
+
+    ~TransformStageTimer()
+    {
+        const auto Elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - Start);
+        std::cerr << "TRANSFORM_STAGE_END " << Name << " [" << Elapsed.count() << "ms]\n";
+    }
+
+private:
+    std::string Name;
+    std::chrono::steady_clock::time_point Start;
+};
 
 souffle::tuple &operator>>(souffle::tuple &t, gtirb::Addr &ea)
 {
@@ -300,6 +330,7 @@ void purgeRelations(souffle::SouffleProgram &Program,
     {
         if(souffle::Relation *Relation = Program.getRelation(Name))
         {
+            TransformStageTimer Timer(std::string("purgeRelations:") + Name, Relation->size());
             Relation->purge();
         }
     }
@@ -5433,6 +5464,18 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
     }
 
     std::map<gtirb::Symbol *, std::tuple<gtirb::Node *, bool>> ConnectToBlock;
+    size_t IntegralSymbolWarnings = 0;
+    std::vector<std::string> IntegralSymbolWarningSamples;
+    constexpr size_t MaxIntegralSymbolWarningSamples = 5;
+    auto RecordIntegralSymbolWarning = [&](const gtirb::Symbol &Symbol) {
+        ++IntegralSymbolWarnings;
+        if(IntegralSymbolWarningSamples.size() < MaxIntegralSymbolWarningSamples)
+        {
+            IntegralSymbolWarningSamples.push_back(Symbol.getName());
+        }
+    };
+    std::optional<gtirb::Addr> LastExactBlockAddress;
+    gtirb::Node *LastExactBlock = nullptr;
     for(auto &Symbol : Module.symbols_by_addr())
     {
         if(Symbol.getAddress())
@@ -5449,10 +5492,15 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
             else
             {
-                if(auto BlockIt = Module.findBlocksAt(Addr); !BlockIt.empty())
+                if(!LastExactBlockAddress || *LastExactBlockAddress != Addr)
                 {
-                    gtirb::Node &Block = BlockIt.front();
-                    ConnectToBlock[&Symbol] = {&Block, false};
+                    LastExactBlockAddress = Addr;
+                    auto Blocks = Module.findBlocksAt(Addr);
+                    LastExactBlock = Blocks.empty() ? nullptr : &Blocks.front();
+                }
+                if(LastExactBlock)
+                {
+                    ConnectToBlock[&Symbol] = {LastExactBlock, false};
                     continue;
                 }
 
@@ -5473,8 +5521,7 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 gtirb::CodeBlock &Block = It.front();
                 if(Addr > *Block.getAddress())
                 {
-                    std::cerr << "WARNING: Found integral symbol pointing into existing block:"
-                              << Symbol.getName() << std::endl;
+                    RecordIntegralSymbolWarning(Symbol);
                     continue;
                 }
             }
@@ -5483,8 +5530,7 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 gtirb::DataBlock &Block = It.front();
                 if(Addr > *Block.getAddress())
                 {
-                    std::cerr << "WARNING: Found integral symbol pointing into existing block: "
-                              << Symbol.getName() << std::endl;
+                    RecordIntegralSymbolWarning(Symbol);
                     continue;
                 }
             }
@@ -5505,6 +5551,21 @@ void connectSymbolsToBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 }
             }
         }
+    }
+    if(IntegralSymbolWarnings != 0)
+    {
+        std::cerr << "WARNING: Found " << IntegralSymbolWarnings
+                  << " integral symbols pointing into existing blocks";
+        if(!IntegralSymbolWarningSamples.empty())
+        {
+            std::cerr << " (samples:";
+            for(const std::string &Name : IntegralSymbolWarningSamples)
+            {
+                std::cerr << ' ' << Name;
+            }
+            std::cerr << ')';
+        }
+        std::cerr << '\n';
     }
     for(auto [Symbol, T] : ConnectToBlock)
     {
@@ -5731,19 +5792,29 @@ std::map<gtirb::Addr, std::string> getPltBlocks(gtirb::Module &Module,
 void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SouffleProgram &Program)
 {
     auto &Cfg = Module.getIR()->getCFG();
+    std::optional<gtirb::Addr> LastSourceAddress;
+    const gtirb::CodeBlock *LastSourceBlock = nullptr;
+    auto FindSourceBlock = [&](gtirb::Addr Address) -> const gtirb::CodeBlock * {
+        if(!LastSourceAddress || *LastSourceAddress != Address)
+        {
+            LastSourceAddress = Address;
+            auto Blocks = Module.findCodeBlocksOn(Address);
+            LastSourceBlock = Blocks.empty() ? nullptr : &*Blocks.begin();
+        }
+        return LastSourceBlock;
+    };
     for(auto &Output : *Program.getRelation("cfg_edge"))
     {
         gtirb::Addr SrcAddr, DestAddr;
         std::string Conditional, Indirect, Type;
         Output >> SrcAddr >> DestAddr >> Conditional >> Indirect >> Type;
 
-        auto SrcBlocks = Module.findCodeBlocksOn(SrcAddr);
+        const gtirb::CodeBlock *Src = FindSourceBlock(SrcAddr);
         auto DestBlocks = Module.findCodeBlocksOn(DestAddr);
-        if(SrcBlocks.empty() || DestBlocks.empty())
+        if(!Src || DestBlocks.empty())
         {
             continue;
         }
-        const gtirb::CodeBlock *Src = &*SrcBlocks.begin();
         const gtirb::CodeBlock *Dest = &*DestBlocks.begin();
 
         auto IsConditional = Conditional == "true" ? gtirb::ConditionalEdge::OnTrue
@@ -5756,17 +5827,18 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         Cfg[*E] = std::make_tuple(IsConditional, IsIndirect, edgeType);
     }
     auto *TopBlock = Module.addProxyBlock(Context);
+    LastSourceAddress.reset();
+    LastSourceBlock = nullptr;
     for(auto &Output : *Program.getRelation("cfg_edge_to_top"))
     {
         gtirb::Addr SrcAddr;
         std::string Conditional, Type;
         Output >> SrcAddr >> Conditional >> Type;
-        auto SrcBlocks = Module.findCodeBlocksOn(SrcAddr);
-        if(SrcBlocks.empty())
+        const gtirb::CodeBlock *Src = FindSourceBlock(SrcAddr);
+        if(!Src)
         {
             continue;
         }
-        const gtirb::CodeBlock *Src = &*SrcBlocks.begin();
         auto isConditional = Conditional == "true" ? gtirb::ConditionalEdge::OnTrue
                                                    : gtirb::ConditionalEdge::OnFalse;
         gtirb::EdgeType EdgeType = getEdgeType(Type);
@@ -5774,6 +5846,8 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         Cfg[*E] = std::make_tuple(isConditional, gtirb::DirectEdge::IsIndirect, EdgeType);
     }
     auto PltBlocks = getPltBlocks(Module, Program);
+    LastSourceAddress.reset();
+    LastSourceBlock = nullptr;
     for(auto &T : *Program.getRelation("cfg_edge_to_symbol"))
     {
         gtirb::Addr EA;
@@ -5781,12 +5855,11 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         std::string Conditional, Indirect, Type;
         T >> EA >> Name >> Conditional >> Indirect >> Type;
 
-        auto CodeBlocks = Module.findCodeBlocksOn(EA);
-        if(CodeBlocks.empty())
+        const gtirb::CodeBlock *CodeBlock = FindSourceBlock(EA);
+        if(!CodeBlock)
         {
             continue;
         }
-        const gtirb::CodeBlock *CodeBlock = &*CodeBlocks.begin();
         auto It = Module.findSymbols(Name);
         if(It.empty())
         {
@@ -6306,6 +6379,7 @@ void removePreviousModuleContent(gtirb::Module &Module)
 void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                        souffle::SouffleProgram &Program, bool SelfDiagnose)
 {
+    TransformStageTimer TotalTimer("disassembleModule");
     removeSectionSymbols(Context, Module);
     removeEntryPoint(Module);
     removePreviousModuleContent(Module);

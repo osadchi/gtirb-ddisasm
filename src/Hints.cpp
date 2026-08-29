@@ -2664,14 +2664,24 @@ void HintsLoader::insert(souffle::SouffleProgram &Program, const std::string &Na
     for(auto &[RelationName, Hints] : NamespaceIt->second)
     {
         souffle::Relation *Relation = Program.getRelation(RelationName);
+        if(!Relation)
+        {
+            if(!Hints.empty())
+            {
+                std::cerr << "WARNING: ignoring " << Hints.size()
+                          << " hints for unknown relation " << RelationName
+                          << " (first input line " << Hints.front().first << ")\n";
+            }
+            if(Consume)
+            {
+                decltype(Hints)().swap(Hints);
+            }
+            continue;
+        }
+
         for(const auto &[LineNumber, Hint] : Hints)
         {
-            if(!Relation)
-            {
-                std::cerr << "WARNING: ignoring hint in line " << LineNumber
-                          << ": unknown relation " << RelationName << std::endl;
-            }
-            else if(!DatalogIO::insertTuple(Hint, Program, Relation))
+            if(!DatalogIO::insertTuple(Hint, Program, Relation))
             {
                 std::cerr << "WARNING: ignoring hint in line " << LineNumber << ": bad format"
                           << std::endl;

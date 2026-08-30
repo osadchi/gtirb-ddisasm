@@ -330,6 +330,20 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_pcrel_operand(EA:address,Target:address,Instruction:address,InstructionSize:unsigned,Kind:symbol)
 .input analyzer_pcrel_operand
 
+// Analyzer-confirmed x64 instructions whose leading legacy segment override
+// bytes are semantically redundant.  The late builder rechecks the original
+// bytes and final code span before asking the MASM printer to preserve their
+// width as one-byte NOPs.
+.decl analyzer_redundant_segment_prefix(EA:address,InstructionSize:unsigned,Count:unsigned)
+.input analyzer_redundant_segment_prefix
+
+// Compact analyzer evidence for instructions that may require a data-typed
+// MASM alias for an indexed DWORD displacement.  The late native pass still
+// decodes and validates the exact bytes, operand width, scale and existing
+// image-relative expression before changing only its symbol type.
+.decl analyzer_indexed_dword_instruction(EA:address,InstructionSize:unsigned)
+.input analyzer_indexed_dword_instruction
+
 .decl analyzer_immediate_address(EA:address)
 .input analyzer_immediate_address
 

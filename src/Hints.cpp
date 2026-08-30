@@ -670,6 +670,8 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     uint64_t FunctionInstructionCount = 0;
     uint64_t FunctionEntryCount = 0;
     uint64_t ComputedJumpTableBaseCount = 0;
+    uint64_t RedundantSegmentPrefixCount = 0;
+    uint64_t IndexedDwordInstructionCount = 0;
     std::set<uint64_t> FunctionEntries;
     if(const auto RowsBegin = Stream.tellg(); RowsBegin != std::streampos(-1))
     {
@@ -696,7 +698,7 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
         }
         auto Row = splitTab(Line);
         std::string FlowType, FallthroughText, Section, VaText, SizeText, Mnemonic,
-            FunctionEntry, InstructionBytes;
+            FunctionEntry, InstructionBytes, Operands;
         uint64_t Fallthrough = 0;
         uint64_t Va = 0, Size = 0;
         if(!getField(Header, Row, "flow_type", FlowType)
@@ -719,6 +721,66 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
                 AnalyzerMnemonicIds.emplace(UpperMnemonic, NextMnemonicId);
             AnalyzerInstructions.push_back(
                 {Va, Size, MnemonicIt->second, !FunctionEntry.empty()});
+
+            // In 64-bit mode DS/SS/CS bases are fixed, so analyzer-confirmed
+            // legacy overrides on an actual memory operand are redundant.
+            // Ghidra does not print the otherwise implicit DS segment on LEA,
+            // although Capstone (and therefore the MASM printer) does.  Treat
+            // a leading DS override on LEA as the same proven memory-operand
+            // case.  Keep only a compact fact here; the final builder rechecks
+            // the bytes after code/data selection.  This deliberately excludes
+            // look-alike bytes in tables that have no analyzer instruction.
+            if(Size <= 15 && getField(Header, Row, "bytes", InstructionBytes)
+               && getField(Header, Row, "operands", Operands)
+               && InstructionBytes.size() == Size * 2)
+            {
+                uint64_t PrefixCount = 0;
+                uint64_t PrefixByte = 0;
+                while(PrefixCount < Size)
+                {
+                    uint64_t Byte = 0;
+                    if(!parseLittleEndianHexValue(
+                           InstructionBytes.substr(PrefixCount * 2, 2), 1, Byte)
+                       || (Byte != 0x2e && Byte != 0x36 && Byte != 0x3e))
+                    {
+                        break;
+                    }
+                    PrefixByte = Byte;
+                    ++PrefixCount;
+                }
+                const bool MatchingOperand =
+                    (PrefixByte == 0x2e
+                     && containsCaseInsensitive(Operands, "CS:["))
+                    || (PrefixByte == 0x36
+                        && containsCaseInsensitive(Operands, "SS:["))
+                    || (PrefixByte == 0x3e
+                        && (containsCaseInsensitive(Operands, "DS:[")
+                            || (UpperMnemonic == "LEA"
+                                && Operands.find('[') != std::string::npos)));
+                if(PrefixCount != 0 && PrefixCount < Size && MatchingOperand)
+                {
+                    addTuple(AnalyzerNamespace,
+                             "analyzer_redundant_segment_prefix", LineNumber,
+                             std::to_string(Va) + "\t" + std::to_string(Size)
+                                 + "\t" + std::to_string(PrefixCount));
+                    ++RedundantSegmentPrefixCount;
+                }
+
+                // Keep a compact source-instruction fact for indexed DWORD
+                // memory operands.  Text is used only as a cheap prefilter:
+                // the late PE64 pass decodes the exact original bytes with
+                // Capstone and requires width=4, scale=4, disp32 and an
+                // existing matching IMAGEREL expression before acting.
+                if(UpperMnemonic == "MOV"
+                   && containsCaseInsensitive(Operands, "DWORD PTR")
+                   && Operands.find('*') != std::string::npos)
+                {
+                    addTuple(AnalyzerNamespace,
+                             "analyzer_indexed_dword_instruction", LineNumber,
+                             std::to_string(Va) + "\t" + std::to_string(Size));
+                    ++IndexedDwordInstructionCount;
+                }
+            }
 
             // IA-32 absolute indexed indirect jump:
             //   FF /4, mod=00 r/m=SIB, scale=4, base=disp32.
@@ -800,6 +862,10 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
     std::cerr << "Loaded analyzer function entries: " << FunctionEntryCount << "\n";
     std::cerr << "Loaded analyzer computed jump table bases: "
               << ComputedJumpTableBaseCount << "\n";
+    std::cerr << "Loaded analyzer redundant x64 segment-prefix instructions: "
+              << RedundantSegmentPrefixCount << "\n";
+    std::cerr << "Loaded analyzer indexed DWORD instructions: "
+              << IndexedDwordInstructionCount << "\n";
 }
 
 void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
@@ -2468,11 +2534,33 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                 }
                 if(MatchCount == 1)
                 {
-                    std::string Kind = "data";
+                    std::string Kind =
+                        ToSection == ".text"
+                                && findAnalyzerInstruction(Target) != nullptr
+                            ? "data_instruction"
+                            : "data";
                     if(RefType.find("CALL") != std::string::npos)
                         Kind = "call";
                     else if(RefType.find("JUMP") != std::string::npos)
-                        Kind = "jump";
+                    {
+                        const std::string UpperBytes = upperCopy(InstructionBytes);
+                        const bool ExactInstructionTarget =
+                            findAnalyzerInstruction(Target) != nullptr;
+                        if(ExactInstructionTarget && InstructionSize == 6
+                           && MatchOffset == 2
+                           && UpperBytes.rfind("0F85", 0) == 0)
+                            Kind = "jne32";
+                        else if(ExactInstructionTarget && InstructionSize == 6
+                                && MatchOffset == 2
+                                && UpperBytes.rfind("0F84", 0) == 0)
+                            Kind = "je32";
+                        else if(ExactInstructionTarget && InstructionSize == 5
+                                && MatchOffset == 1
+                                && UpperBytes.rfind("E9", 0) == 0)
+                            Kind = "jmp32";
+                        else
+                            Kind = "jump";
+                    }
                     addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
                              std::to_string(From + MatchOffset) + "\t"
                                  + std::to_string(Target) + "\t"
@@ -2480,6 +2568,41 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                                  + std::to_string(InstructionSize) + "\t" + Kind);
                     ++PcRelativeOperandCount;
                 }
+            }
+        }
+
+        // Short Jcc/JMP instructions carry a signed disp8 rather than a
+        // disp32. Preserve the same exact xref/bytes/next-instruction proof,
+        // and require the target to be an analyzer instruction boundary.
+        if(FromKind == "code" && RefType.find("JUMP") != std::string::npos
+           && getField(Header, Row, "instr_size", InstructionSizeText)
+           && getField(Header, Row, "instr_bytes", InstructionBytes)
+           && parseUnsigned(InstructionSizeText, InstructionSize) && InstructionSize == 2
+           && InstructionBytes.size() == 4
+           && findAnalyzerInstruction(Target) != nullptr
+           && From + InstructionSize <= static_cast<uint64_t>(INT64_MAX)
+           && Target <= static_cast<uint64_t>(INT64_MAX))
+        {
+            const std::string UpperBytes = upperCopy(InstructionBytes);
+            std::string Kind;
+            if(UpperBytes.rfind("75", 0) == 0)
+                Kind = "jne8";
+            else if(UpperBytes.rfind("74", 0) == 0)
+                Kind = "je8";
+            else if(UpperBytes.rfind("EB", 0) == 0)
+                Kind = "jmp8";
+            const int64_t Displacement = static_cast<int64_t>(Target)
+                                       - static_cast<int64_t>(From + InstructionSize);
+            uint64_t Encoded = 0;
+            if(!Kind.empty() && Displacement >= INT8_MIN && Displacement <= INT8_MAX
+               && parseLittleEndianHexValue(InstructionBytes.substr(2), 1, Encoded)
+               && static_cast<uint8_t>(Encoded)
+                      == static_cast<uint8_t>(static_cast<int8_t>(Displacement)))
+            {
+                addTuple(AnalyzerNamespace, "analyzer_pcrel_operand", LineNumber,
+                         std::to_string(From + 1) + "\t" + std::to_string(Target) + "\t"
+                             + std::to_string(From) + "\t2\t" + Kind);
+                ++PcRelativeOperandCount;
             }
         }
 

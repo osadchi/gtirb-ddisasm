@@ -508,6 +508,54 @@ pe_runtime_function_symbolic_expr(Entry+8,4,ImageBaseSymbol,TargetSymbol,1,0):-
     pe_image_base_symbol(ImageBaseSymbol),
     pe_runtime_pd_target_symbol(Unwind,TargetSymbol).
 
+// Recover layout-free ThrowInfo roots from the Microsoft x64 calling
+// convention. Export only explicit 64-bit image-address LEAs in executable
+// bytes. A bounded raw-instruction scan in the C++ integration requires a
+// unique final containing block and follows each seed to its first same-block
+// call while treating every RDX-family write and every intervening call as a
+// barrier. Keeping the path out of Datalog avoids a large address-pair join
+// without trusting an analyzer or an address-specific helper name.
+.decl pe_throw_rdx_image_lea(EA:address,Target:address) inline
+
+pe_throw_rdx_image_lea(EA,Target):-
+    arch.pc_relative_addr(EA,"RDX",Target),
+    instruction_get_dest_op(EA,_,DestOp),
+    op_regdirect(DestOp,"RDX").
+
+// These predicates mirror only the call-evidence preconditions checked before
+// graph parsing by the C++ decoder. Do not inspect ThrowInfo contents here:
+// malformed mapped roots must reach the parser and remain negative evidence
+// against accepting their callee family.
+.decl pe_throw_executable_address(EA:address) inline
+
+pe_throw_executable_address(EA):-
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Executable"),
+    Begin <= EA,
+    EA < End,
+    @functor_data_valid(EA,1) = 1.
+
+.decl pe_throw_root_address(EA:address) inline
+
+pe_throw_root_address(EA):-
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Initialized"),
+    !section_property(Section,"Executable"),
+    Begin <= EA,
+    EA < End,
+    EA % 4 = 0,
+    @functor_data_valid(EA,1) = 1.
+
+.decl pe_throw_lea_seed(EA:address,ThrowInfo:address)
+.output pe_throw_lea_seed
+
+pe_throw_lea_seed(EA,ThrowInfo):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    pe_throw_rdx_image_lea(EA,ThrowInfo),
+    pe_throw_executable_address(EA),
+    pe_throw_root_address(ThrowInfo).
+
 reg_has_base_image(EA,Reg):-
     base_address(ImageBase),
     pc_relative_operand(EA,_,ImageBase),

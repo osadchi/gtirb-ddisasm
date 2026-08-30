@@ -7152,15 +7152,23 @@ struct PeDecodedRvaField
 struct PeRvaExpressionStats
 {
     size_t Fields{0};
+    size_t CodeFields{0};
+    size_t DataFields{0};
     size_t NullFields{0};
     size_t Added{0};
     size_t Existing{0};
+    size_t CreatedAnchorSymbols{0};
+    size_t AddendMarkers{0};
     size_t InvalidSource{0};
     size_t SourceInCode{0};
     size_t RawMismatch{0};
     size_t ConflictingSlot{0};
     size_t MissingAnchor{0};
+    size_t MissingCodeAnchor{0};
+    size_t MissingDataAnchor{0};
     size_t AmbiguousTarget{0};
+    size_t AmbiguousCodeTarget{0};
+    size_t AmbiguousDataTarget{0};
 };
 
 struct PeRvaSourceLocation
@@ -7292,7 +7300,8 @@ bool sourceOverlapsPositiveCode(gtirb::Module &Module, uint64_t Source)
 }
 
 PeRvaExpressionStats materializePeRvaExpressions(
-    gtirb::Module &Module, const std::vector<PeDecodedRvaField> &Fields)
+    gtirb::Context &Context, gtirb::Module &Module,
+    const std::vector<PeDecodedRvaField> &Fields)
 {
     PeRvaExpressionStats Stats;
     Stats.Fields = Fields.size();
@@ -7311,6 +7320,21 @@ PeRvaExpressionStats materializePeRvaExpressions(
         return Stats;
     }
     const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+
+    auto *ImageRelativeAddends =
+        Module.getAuxData<gtirb::schema::MasmImageRelativeAddends>();
+    if(!ImageRelativeAddends)
+    {
+        Module.addAuxData<gtirb::schema::MasmImageRelativeAddends>(
+            gtirb::schema::MasmImageRelativeAddends::Type{});
+        ImageRelativeAddends =
+            Module.getAuxData<gtirb::schema::MasmImageRelativeAddends>();
+    }
+    if(!ImageRelativeAddends)
+    {
+        Stats.InvalidSource = Fields.size();
+        return Stats;
+    }
 
     std::map<gtirb::UUID, std::vector<gtirb::Symbol *>> SymbolsByReferent;
     for(gtirb::Symbol &Symbol : Module.symbols())
@@ -7355,22 +7379,30 @@ PeRvaExpressionStats materializePeRvaExpressions(
 
         gtirb::UUID OwnerUuid;
         gtirb::ByteInterval *OwnerInterval = nullptr;
+        gtirb::CodeBlock *CodeOwner = nullptr;
+        gtirb::DataBlock *DataOwner = nullptr;
         uint64_t OwnerAddress = 0;
         size_t OwnerCount = 0;
         if(CodeTarget)
         {
             for(gtirb::CodeBlock &Block :
-                Module.findCodeBlocksAt(gtirb::Addr(Target)))
+                Module.findCodeBlocksOn(gtirb::Addr(Target)))
             {
-                if(Block.getSize() == 0 || !Block.getAddress()
-                   || static_cast<uint64_t>(*Block.getAddress()) != Target)
+                if(Block.getSize() == 0 || !Block.getAddress())
+                {
+                    continue;
+                }
+                const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+                if(Begin > std::numeric_limits<uint64_t>::max() - Block.getSize()
+                   || Target < Begin || Target >= Begin + Block.getSize())
                 {
                     continue;
                 }
                 ++OwnerCount;
                 OwnerUuid = Block.getUUID();
                 OwnerInterval = Block.getByteInterval();
-                OwnerAddress = Target;
+                OwnerAddress = Begin;
+                CodeOwner = &Block;
             }
         }
         else
@@ -7392,6 +7424,7 @@ PeRvaExpressionStats materializePeRvaExpressions(
                 OwnerUuid = Block.getUUID();
                 OwnerInterval = Block.getByteInterval();
                 OwnerAddress = Begin;
+                DataOwner = &Block;
             }
         }
         if(OwnerCount != 1 || !OwnerInterval)
@@ -7409,6 +7442,14 @@ PeRvaExpressionStats materializePeRvaExpressions(
         {
             for(gtirb::Symbol *Symbol : Symbols->second)
             {
+                const std::string &Name = Symbol->getName();
+                if(Name.rfind(".L_", 0) == 0 || Name.rfind("$L_", 0) == 0)
+                {
+                    // FH4/ThrowInfo fields live outside a PROC.  A MASM local
+                    // label is therefore not a usable cross-procedure anchor,
+                    // even when its GTIRB address is numerically correct.
+                    continue;
+                }
                 const std::optional<gtirb::Addr> Address = Symbol->getAddress();
                 if(Address && static_cast<uint64_t>(*Address) == OwnerAddress
                    && Target >= OwnerAddress
@@ -7422,6 +7463,44 @@ PeRvaExpressionStats materializePeRvaExpressions(
                     return Result;
                 }
             }
+        }
+
+        // Keep the existing positive owner and give it a global base identity
+        // only when no usable one already exists.  The exact target remains
+        // OwnerAddress + Addend; no block is split or added.
+        std::ostringstream BaseName;
+        BaseName << "L_" << std::hex << std::nouppercase << OwnerAddress
+                 << "_pe_rva_base";
+        std::string Name = BaseName.str();
+        uint64_t Suffix = 0;
+        while(Module.findSymbols(Name))
+        {
+            std::ostringstream Candidate;
+            Candidate << BaseName.str() << '_' << std::dec << ++Suffix;
+            Name = Candidate.str();
+        }
+        gtirb::Symbol *BaseSymbol = nullptr;
+        if(CodeOwner)
+        {
+            BaseSymbol = Module.addSymbol(Context, CodeOwner, Name);
+        }
+        else if(DataOwner)
+        {
+            BaseSymbol = Module.addSymbol(Context, DataOwner, Name);
+        }
+        if(BaseSymbol && !BaseSymbol->getAtEnd() && BaseSymbol->getAddress()
+           && static_cast<uint64_t>(*BaseSymbol->getAddress()) == OwnerAddress
+           && Target >= OwnerAddress
+           && Target - OwnerAddress
+                  <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        {
+            SymbolsByReferent[OwnerUuid].push_back(BaseSymbol);
+            ++Stats.CreatedAnchorSymbols;
+            const PeRvaAnchorResult Result{
+                PeRvaAnchorStatus::Found,
+                {BaseSymbol, static_cast<int64_t>(Target - OwnerAddress)}};
+            AnchorCache.emplace(Key, Result);
+            return Result;
         }
 
         // An existing zero-sized block at the exact byte is also a stable
@@ -7462,6 +7541,14 @@ PeRvaExpressionStats materializePeRvaExpressions(
 
     for(const PeDecodedRvaField &Field : Fields)
     {
+        if(Field.CodeTarget)
+        {
+            ++Stats.CodeFields;
+        }
+        else
+        {
+            ++Stats.DataFields;
+        }
         if(Field.Target == 0)
         {
             ++Stats.NullFields;
@@ -7500,12 +7587,21 @@ PeRvaExpressionStats materializePeRvaExpressions(
                                           Source->Offset);
         size_t ExpressionCount = 0;
         bool ExistingMatches = false;
+        int64_t ExistingAddend = 0;
         for(auto Existing :
             Source->Interval->findSymbolicExpressionsAtOffset(Source->Offset))
         {
             ++ExpressionCount;
             ExistingMatches = expressionResolvesToTarget(
                 Existing.getSymbolicExpression(), Field.Target, ImageBaseSymbol);
+            if(ExistingMatches)
+            {
+                if(const auto *Value = std::get_if<gtirb::SymAddrAddr>(
+                       &Existing.getSymbolicExpression()))
+                {
+                    ExistingAddend = Value->Offset;
+                }
+            }
         }
         if(ExpressionCount != 0)
         {
@@ -7514,6 +7610,11 @@ PeRvaExpressionStats materializePeRvaExpressions(
                && (Size == ExpressionSizes->end() || Size->second == 4))
             {
                 (*ExpressionSizes)[ExpressionKey] = 4;
+                if(ExistingAddend != 0
+                   && ImageRelativeAddends->insert(ExpressionKey).second)
+                {
+                    ++Stats.AddendMarkers;
+                }
                 ++Stats.Existing;
             }
             else
@@ -7528,11 +7629,27 @@ PeRvaExpressionStats materializePeRvaExpressions(
         if(Anchor.Status == PeRvaAnchorStatus::Ambiguous)
         {
             ++Stats.AmbiguousTarget;
+            if(Field.CodeTarget)
+            {
+                ++Stats.AmbiguousCodeTarget;
+            }
+            else
+            {
+                ++Stats.AmbiguousDataTarget;
+            }
             continue;
         }
         if(Anchor.Status != PeRvaAnchorStatus::Found || !Anchor.Anchor.Symbol)
         {
             ++Stats.MissingAnchor;
+            if(Field.CodeTarget)
+            {
+                ++Stats.MissingCodeAnchor;
+            }
+            else
+            {
+                ++Stats.MissingDataAnchor;
+            }
             continue;
         }
         const std::optional<gtirb::Addr> AnchorAddress =
@@ -7545,6 +7662,14 @@ PeRvaExpressionStats materializePeRvaExpressions(
         if(!Resolved || *Resolved != Field.Target)
         {
             ++Stats.MissingAnchor;
+            if(Field.CodeTarget)
+            {
+                ++Stats.MissingCodeAnchor;
+            }
+            else
+            {
+                ++Stats.MissingDataAnchor;
+            }
             continue;
         }
 
@@ -7552,6 +7677,11 @@ PeRvaExpressionStats materializePeRvaExpressions(
             Source->Offset, int64_t{1}, Anchor.Anchor.Addend,
             Anchor.Anchor.Symbol, ImageBaseSymbol, gtirb::SymAttributeSet{});
         (*ExpressionSizes)[ExpressionKey] = 4;
+        if(Anchor.Anchor.Addend != 0
+           && ImageRelativeAddends->insert(ExpressionKey).second)
+        {
+            ++Stats.AddendMarkers;
+        }
         ++Stats.Added;
     }
     return Stats;
@@ -7561,17 +7691,26 @@ void printPeRvaExpressionStats(const char *Kind,
                                const PeRvaExpressionStats &Stats)
 {
     std::cerr << Kind << " RVA expressions: fields " << Stats.Fields
+              << " (code " << Stats.CodeFields << ", data " << Stats.DataFields
+              << ')'
               << ", added " << Stats.Added << ", existing " << Stats.Existing
+              << ", created anchor symbols " << Stats.CreatedAnchorSymbols
+              << ", addend markers " << Stats.AddendMarkers
               << ", null " << Stats.NullFields
               << ", invalid source " << Stats.InvalidSource
               << ", source in code " << Stats.SourceInCode
               << ", raw mismatch " << Stats.RawMismatch
               << ", conflicting slot " << Stats.ConflictingSlot
               << ", missing anchor " << Stats.MissingAnchor
-              << ", ambiguous target " << Stats.AmbiguousTarget << std::endl;
+              << " (code " << Stats.MissingCodeAnchor << ", data "
+              << Stats.MissingDataAnchor << ')'
+              << ", ambiguous target " << Stats.AmbiguousTarget << " (code "
+              << Stats.AmbiguousCodeTarget << ", data "
+              << Stats.AmbiguousDataTarget << ')' << std::endl;
 }
 
-void materializePeExceptionRvaExpressions(gtirb::Module &Module,
+void materializePeExceptionRvaExpressions(gtirb::Context &Context,
+                                          gtirb::Module &Module,
                                           souffle::SouffleProgram &Program)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
@@ -7595,7 +7734,8 @@ void materializePeExceptionRvaExpressions(gtirb::Module &Module,
     }
     std::cerr << "PE FH4 metadata: " << EhMetadata.Diagnostic << std::endl;
     printPeRvaExpressionStats("PE FH4",
-                              materializePeRvaExpressions(Module, EhFields));
+                              materializePeRvaExpressions(Context, Module,
+                                                          EhFields));
 
     const std::vector<ddisasm::PeThrowCallSite> CallSites =
         collectPeThrowCallSites(Module, Program);
@@ -7615,7 +7755,8 @@ void materializePeExceptionRvaExpressions(gtirb::Module &Module,
     std::cerr << "PE ThrowInfo metadata: " << ThrowMetadata.Diagnostic
               << std::endl;
     printPeRvaExpressionStats(
-        "PE ThrowInfo", materializePeRvaExpressions(Module, ThrowFields));
+        "PE ThrowInfo",
+        materializePeRvaExpressions(Context, Module, ThrowFields));
 }
 
 void buildFunctions(gtirb::Module &Module, souffle::SouffleProgram &Program)
@@ -8357,7 +8498,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
         shiftThumbBlocks(Module);
     }
     materializePeRuntimeTargetAnchors(Context, Module, Program);
-    materializePeExceptionRvaExpressions(Module, Program);
+    materializePeExceptionRvaExpressions(Context, Module, Program);
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

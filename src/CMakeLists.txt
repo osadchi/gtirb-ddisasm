@@ -500,24 +500,29 @@ target_link_libraries(ddisasm_pipeline PRIVATE gtirb gtirb_decoder)
 add_executable(ddisasm Registration.cpp Main.cpp Functors.cpp)
 
 if(${CMAKE_CXX_COMPILER_ID} STREQUAL MSVC)
-  find_package(mimalloc CONFIG QUIET)
-  if(mimalloc_FOUND)
-    target_compile_definitions(ddisasm PRIVATE SOUFFLE_USE_MIMALLOC_BTREE)
-    foreach(DATALOG_TARGET ddisasm_datalog_x86_32 ddisasm_datalog_x86_64)
-      if(TARGET ${DATALOG_TARGET})
-        target_compile_definitions(${DATALOG_TARGET}
-                                   PRIVATE SOUFFLE_USE_MIMALLOC_BTREE)
-      endif()
-    endforeach()
-    add_custom_command(
-      TARGET ddisasm POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              $<TARGET_FILE:mimalloc> $<TARGET_FILE_DIR:ddisasm>)
-    install(
-      FILES $<TARGET_FILE:mimalloc>
-      COMPONENT ddisasm
-      DESTINATION bin)
-  endif()
+  find_package(mimalloc CONFIG REQUIRED)
+  target_compile_definitions(ddisasm PRIVATE SOUFFLE_USE_MIMALLOC_BTREE)
+  target_link_libraries(ddisasm PRIVATE mimalloc)
+  foreach(DATALOG_TARGET ddisasm_datalog_x86_32 ddisasm_datalog_x86_64)
+    if(TARGET ${DATALOG_TARGET})
+      target_compile_definitions(${DATALOG_TARGET}
+                                 PRIVATE SOUFFLE_USE_MIMALLOC_BTREE)
+      target_link_libraries(${DATALOG_TARGET} PUBLIC mimalloc)
+    endif()
+  endforeach()
+  add_custom_command(
+    TARGET ddisasm POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:mimalloc> $<TARGET_FILE_DIR:ddisasm>
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE_DIR:mimalloc>/mimalloc-redirect.dll
+            $<TARGET_FILE_DIR:ddisasm>
+    VERBATIM)
+  install(
+    FILES $<TARGET_FILE:mimalloc>
+          $<TARGET_FILE_DIR:mimalloc>/mimalloc-redirect.dll
+    COMPONENT ddisasm
+    DESTINATION bin)
 endif()
 
 if(${CMAKE_CXX_COMPILER_ID} STREQUAL GNU)

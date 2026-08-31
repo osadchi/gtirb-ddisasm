@@ -25,6 +25,7 @@
 #include "PeEhMetadata.h"
 #include "PeRttiMetadata.h"
 #include "PeThrowMetadata.h"
+#include "PeUnwindMetadata.h"
 
 #include <boost/uuid/uuid_generators.hpp>
 #include <capstone/capstone.h>
@@ -8330,7 +8331,195 @@ void printPeRvaExpressionStats(const char *Kind,
               << Stats.MissingDataAnchor << ')'
               << ", ambiguous target " << Stats.AmbiguousTarget << " (code "
               << Stats.AmbiguousCodeTarget << ", data "
-              << Stats.AmbiguousDataTarget << ')' << std::endl;
+               << Stats.AmbiguousDataTarget << ')' << std::endl;
+}
+
+struct PeNativeInlineRvaRecovery
+{
+    std::vector<PeDecodedRvaField> Fields;
+    size_t Candidates{0};
+    size_t Accepted{0};
+    size_t Entries{0};
+    size_t RejectedGeometry{0};
+    size_t RejectedTable{0};
+    size_t RejectedSelector{0};
+};
+
+bool isUniqueExactExecutableCodeTarget(const gtirb::Module &Module,
+                                       const ModuleByteReader &Reader,
+                                       uint64_t Target)
+{
+    const std::optional<bool> Executable =
+        peRangeExecutableClass(Module, Reader, Target, 1);
+    if(!Executable || !*Executable)
+    {
+        return false;
+    }
+
+    size_t Owners = 0;
+    bool Exact = false;
+    for(const gtirb::CodeBlock &Block :
+        Module.findCodeBlocksOn(gtirb::Addr(Target)))
+    {
+        if(Block.getSize() == 0 || !Block.getAddress())
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+        if(Begin > std::numeric_limits<uint64_t>::max() - Block.getSize()
+           || Target < Begin || Target >= Begin + Block.getSize())
+        {
+            continue;
+        }
+        ++Owners;
+        Exact = Exact || Begin == Target;
+    }
+    return Owners == 1 && Exact;
+}
+
+std::optional<gtirb::UUID> uniquePositiveCodeOwner(
+    gtirb::Module &Module, uint64_t Address)
+{
+    std::optional<gtirb::UUID> Owner;
+    size_t Owners = 0;
+    for(gtirb::CodeBlock &Block :
+        Module.findCodeBlocksOn(gtirb::Addr(Address)))
+    {
+        if(Block.getSize() == 0 || !Block.getAddress())
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+        if(Begin > std::numeric_limits<uint64_t>::max() - Block.getSize()
+           || Address < Begin || Address >= Begin + Block.getSize())
+        {
+            continue;
+        }
+        ++Owners;
+        Owner = Block.getUUID();
+    }
+    return Owners == 1 ? Owner : std::nullopt;
+}
+
+PeNativeInlineRvaRecovery recoverLatePeNativeInlineRvaFields(
+    gtirb::Module &Module, souffle::SouffleProgram &Program)
+{
+    PeNativeInlineRvaRecovery Result;
+    souffle::Relation *Candidates =
+        Program.getRelation("pe_x64_native_inline_rva_consumer_candidate");
+    if(!Candidates || Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::X64)
+    {
+        return Result;
+    }
+
+    const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+    const ModuleByteReader Reader(Module);
+    std::set<uint64_t> RelocatedSlots;
+    if(const auto *Relocations =
+           Module.getAuxData<gtirb::schema::Relocations>())
+    {
+        for(const auto &[Address, Type, Name, Addend, SymbolIndex, Section,
+                         RelocationType] : *Relocations)
+        {
+            (void)Type;
+            (void)Name;
+            (void)Addend;
+            (void)SymbolIndex;
+            (void)Section;
+            (void)RelocationType;
+            RelocatedSlots.insert(static_cast<uint64_t>(Address));
+        }
+    }
+
+    for(auto &Tuple : *Candidates)
+    {
+        gtirb::Addr IndexLoadAddress, TableLoadAddress, JumpAddress,
+            IndexFieldAddress, TableFieldAddress, IndexTableAddress,
+            TableAddress;
+        Tuple >> IndexLoadAddress >> TableLoadAddress >> JumpAddress
+            >> IndexFieldAddress >> TableFieldAddress >> IndexTableAddress
+            >> TableAddress;
+        ++Result.Candidates;
+
+        const uint64_t IndexLoad = static_cast<uint64_t>(IndexLoadAddress);
+        const uint64_t TableLoad = static_cast<uint64_t>(TableLoadAddress);
+        const uint64_t Jump = static_cast<uint64_t>(JumpAddress);
+        const uint64_t IndexField = static_cast<uint64_t>(IndexFieldAddress);
+        const uint64_t TableField = static_cast<uint64_t>(TableFieldAddress);
+        const uint64_t IndexTable = static_cast<uint64_t>(IndexTableAddress);
+        const uint64_t Table = static_cast<uint64_t>(TableAddress);
+        const std::optional<gtirb::UUID> IndexOwner =
+            uniquePositiveCodeOwner(Module, IndexLoad);
+        const std::optional<gtirb::UUID> TableOwner =
+            uniquePositiveCodeOwner(Module, TableLoad);
+        const std::optional<gtirb::UUID> JumpOwner =
+            uniquePositiveCodeOwner(Module, Jump);
+        if(!IndexOwner || !TableOwner || !JumpOwner
+           || *IndexOwner != *TableOwner || *IndexOwner != *JumpOwner
+           || Table >= IndexTable || IndexTable - Table < 8
+           || IndexTable - Table > 65536
+           || RelocatedSlots.count(IndexField) != 0
+           || RelocatedSlots.count(TableField) != 0)
+        {
+            ++Result.RejectedGeometry;
+            continue;
+        }
+        const std::optional<bool> TableExecutable =
+            peRangeExecutableClass(Module, Reader, Table, IndexTable - Table);
+        const std::optional<bool> SelectorExecutable =
+            peRangeExecutableClass(Module, Reader, IndexTable, 2);
+        if(!TableExecutable || !*TableExecutable || !SelectorExecutable
+           || !*SelectorExecutable)
+        {
+            ++Result.RejectedGeometry;
+            continue;
+        }
+
+        std::vector<PeDecodedRvaField> Entries;
+        for(uint64_t Entry = Table; Entry <= IndexTable - 4; Entry += 4)
+        {
+            if(RelocatedSlots.count(Entry) != 0)
+            {
+                break;
+            }
+            const std::optional<uint64_t> Raw = Reader.read(Entry, 4);
+            if(!Raw || ImageBase > std::numeric_limits<uint64_t>::max() - *Raw)
+            {
+                break;
+            }
+            const uint64_t Target = ImageBase + *Raw;
+            if(!isUniqueExactExecutableCodeTarget(Module, Reader, Target))
+            {
+                break;
+            }
+            Entries.push_back(PeDecodedRvaField{
+                Entry, Target, true, PeRvaSourceClass::ExecutableData});
+        }
+        if(Entries.size() < 2)
+        {
+            ++Result.RejectedTable;
+            continue;
+        }
+
+        const std::optional<uint64_t> Selector0 = Reader.read(IndexTable, 1);
+        const std::optional<uint64_t> Selector1 = Reader.read(IndexTable + 1, 1);
+        if(!Selector0 || !Selector1 || *Selector0 >= Entries.size()
+           || *Selector1 >= Entries.size())
+        {
+            ++Result.RejectedSelector;
+            continue;
+        }
+
+        Result.Fields.push_back(PeDecodedRvaField{
+            IndexField, IndexTable, false, PeRvaSourceClass::ExecutableCode});
+        Result.Fields.push_back(PeDecodedRvaField{
+            TableField, Table, false, PeRvaSourceClass::ExecutableCode});
+        Result.Fields.insert(Result.Fields.end(), Entries.begin(), Entries.end());
+        ++Result.Accepted;
+        Result.Entries += Entries.size();
+    }
+    return Result;
 }
 
 void materializePeExceptionRvaExpressions(gtirb::Context &Context,
@@ -8366,6 +8555,15 @@ void materializePeExceptionRvaExpressions(gtirb::Context &Context,
                                   : PeRvaSourceClass::ExecutableData});
         }
     }
+    const PeNativeInlineRvaRecovery LateInline =
+        recoverLatePeNativeInlineRvaFields(Module, Program);
+    InlineRvaFields.insert(InlineRvaFields.end(), LateInline.Fields.begin(),
+                           LateInline.Fields.end());
+    std::cerr << "PE native inline dispatch late validation: candidates "
+              << LateInline.Candidates << ", accepted " << LateInline.Accepted
+              << ", entries " << LateInline.Entries << ", rejected geometry/table/selector "
+              << LateInline.RejectedGeometry << '/' << LateInline.RejectedTable
+              << '/' << LateInline.RejectedSelector << std::endl;
     std::sort(InlineRvaFields.begin(), InlineRvaFields.end(),
               [](const PeDecodedRvaField &Left,
                  const PeDecodedRvaField &Right) {
@@ -9137,6 +9335,25 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildCodeBlocks(Context, Module, Program);
     purgeRelations(Program, {"block_information"});
     buildDataBlocks(Context, Module, Program);
+    {
+        TransformStageTimer Timer("repairPeX64CanonicalUnwindMetadata");
+        const ddisasm::PeUnwindRepairStats Stats =
+            ddisasm::repairPeX64CanonicalUnwindMetadata(Module);
+        if(Module.getFileFormat() == gtirb::FileFormat::PE
+           && Module.getISA() == gtirb::ISA::X64)
+        {
+            std::cerr << "PE canonical unwind metadata: " << Stats.Diagnostic
+                      << ", runtime functions=" << Stats.RuntimeFunctions
+                      << ", candidate uses=" << Stats.CandidateUses
+                      << ", candidate records=" << Stats.CandidateRecords
+                      << ", patched records=" << Stats.PatchedRecords
+                      << ", patched bytes=" << Stats.PatchedBytes
+                      << ", skipped mixed=" << Stats.SkippedMixedOwners
+                      << ", skipped shape=" << Stats.SkippedShape
+                      << ", skipped encoding=" << Stats.SkippedEncoding
+                      << '\n';
+        }
+    }
     purgeRelations(Program,
                     {"analyzer_image_base_offset_symbolic_expr",
                      "analyzer_pe_metadata_image_base_offset_symbolic_expr",

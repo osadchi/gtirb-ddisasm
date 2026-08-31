@@ -211,12 +211,12 @@ pe_x64_inline_rva_switch_table(Jump,Table,Size):-
 // selected instruction targets, and in-range leading selector bytes.  This
 // admits carried nonvolatile ImageBase registers after an earlier indirect
 // dispatch while rejecting an arbitrary scale-four memory load.
-.decl pe_x64_native_inline_rva_consumer(
+.decl pe_x64_native_inline_rva_consumer_shape(
     IndexLoad:address,TableLoad:address,Jump:address,
     IndexField:address,TableField:address,
     IndexTable:address,Table:address)
 
-pe_x64_native_inline_rva_consumer(
+pe_x64_native_inline_rva_consumer_shape(
     IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table):-
     binary_format("PE"),
     binary_isa("X64"),
@@ -246,10 +246,6 @@ pe_x64_native_inline_rva_consumer(
         Add,ValueReg,BaseReg,ValueReg,1,0),
     next(Add,Jump),
     reg_jump(Jump,ValueReg),
-    code_in_block(IndexLoad,Block),
-    code_in_block(TableLoad,Block),
-    code_in_block(Add,Block),
-    code_in_block(Jump,Block),
     IndexRva > 0,
     TableRva > 0,
     IndexTable = ImageBase + as(IndexRva,unsigned),
@@ -270,6 +266,41 @@ pe_x64_native_inline_rva_consumer(
     data_uword(TableField,4,TableRawRva),
     IndexTable = ImageBase + IndexRawRva,
     Table = ImageBase + TableRawRva.
+
+// Keep the original selected-code requirement for the ordinary Souffle path.
+// The shape relation above is also exported for a final-topology validation:
+// some complete consumer blocks are selected only by the later C++ recovery.
+.decl pe_x64_native_inline_rva_consumer(
+    IndexLoad:address,TableLoad:address,Jump:address,
+    IndexField:address,TableField:address,
+    IndexTable:address,Table:address)
+
+pe_x64_native_inline_rva_consumer(
+    IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table):-
+    pe_x64_native_inline_rva_consumer_shape(
+        IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table),
+    next(TableLoad,Add),
+    code_in_block(IndexLoad,Block),
+    code_in_block(TableLoad,Block),
+    code_in_block(Add,Block),
+    code_in_block(Jump,Block).
+
+// Some exact target CodeBlocks are restored by the C++ post-processing passes
+// after Souffle has reached its fixed point.  Preserve the already proven
+// consumer geometry so a final, fill-only pass can revalidate its table against
+// the completed GTIRB topology.  This relation deliberately does not claim
+// that the table itself is valid; the late pass must independently prove every
+// accepted entry and selector bound before materializing any expression.
+.decl pe_x64_native_inline_rva_consumer_candidate(
+    IndexLoad:address,TableLoad:address,Jump:address,
+    IndexField:address,TableField:address,
+    IndexTable:address,Table:address)
+.output pe_x64_native_inline_rva_consumer_candidate
+
+pe_x64_native_inline_rva_consumer_candidate(
+    IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table):-
+    pe_x64_native_inline_rva_consumer_shape(
+        IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table).
 
 .decl pe_x64_native_inline_rva_start(
     Jump:address,IndexTable:address,Table:address)

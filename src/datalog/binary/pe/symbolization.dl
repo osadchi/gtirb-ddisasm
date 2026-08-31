@@ -810,6 +810,8 @@ analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,
 .decl pe_dir64_defined_data_target(Target:address)
 .decl pe_dir64_defined_data_fallback_target(Target:address)
 .decl pe_dir64_defined_data_target_symbol(Target:address,Name:symbol)
+.decl pe_readonly_dir64_exact_code_slot(EA:address,Target:address)
+.decl pe_readonly_contiguous_dir64_code_pointer(EA:address,Target:address)
 
 pe_dir64_defined_data_pointer(EA,Target):-
     binary_format("PE"),
@@ -852,6 +854,46 @@ data_object_boundary(Target):-
 analyzer_dir64_defined_data_symbolic_expr(EA,8,TargetSymbol,0):-
     pe_dir64_defined_data_pointer(EA,Target),
     pe_dir64_defined_data_target_symbol(Target,TargetSymbol).
+
+// Read-only C++ virtual/function-pointer tables are not analyzer-defined data,
+// but their native DIR64 relocations still have to survive re-linking.  Keep
+// this independent of names and analyzer types: accept only an interior slot
+// of a contiguous run of three native DIR64 relocations, and require every raw
+// value in that run to be the exact start of selected executable code.  The
+// GTIRB builder performs the final unique-owner and symbol-address checks and
+// adds the expression fill-only, so this rule creates no blocks or symbols.
+pe_readonly_dir64_exact_code_slot(EA,Target):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    relocation(EA,"DIR64",_,_,_,_,_),
+    data_uword(EA,8,RawTarget),
+    Target = as(RawTarget,address),
+    loaded_section(SourceBeg,SourceEnd,SourceSection),
+    data_section(SourceSection),
+    SourceSection != "Headers",
+    !section_property(SourceSection,"Writable"),
+    SourceBeg <= EA,
+    EA + 8 <= SourceEnd,
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    section_property(TargetSection,"Executable"),
+    TargetBeg <= Target,
+    Target < TargetEnd,
+    instruction(Target,_,_,_,_,_,_,_,_,_),
+    code_in_block(Target,Target).
+
+pe_readonly_contiguous_dir64_code_pointer(EA,Target):-
+    pe_readonly_dir64_exact_code_slot(EA-8,_),
+    pe_readonly_dir64_exact_code_slot(EA,Target),
+    pe_readonly_dir64_exact_code_slot(EA+8,_).
+
+.decl pe_readonly_contiguous_dir64_code_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output pe_readonly_contiguous_dir64_code_symbolic_expr
+
+pe_readonly_contiguous_dir64_code_symbolic_expr(EA,8,TargetSymbol,0):-
+    pe_readonly_contiguous_dir64_code_pointer(EA,Target),
+    !symbolic_expr(EA,_,_,_),
+    !symbolic_expr_symbol_minus_symbol(EA,_,_,_,_,_),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
 
 pe_optional_metadata_offset(EA,Target,Size):-
     binary_format("PE"),

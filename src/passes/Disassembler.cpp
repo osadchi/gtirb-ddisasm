@@ -6878,8 +6878,10 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         "analyzer_dir64_defined_data_symbolic_expr", Program);
     AnalyzerDelayImportAbsolute.insert(AnalyzerDir64DefinedData.begin(),
                                        AnalyzerDir64DefinedData.end());
-    auto PeIa32TlsExpressions = convertSortedRelation<VectorByEA<SymbolicExpr>>(
-        "pe_ia32_tls_symbolic_expr", Program);
+    auto PeReadonlyContiguousDir64Code = convertSortedRelation<VectorByEA<SymbolicExpr>>(
+        "pe_readonly_contiguous_dir64_code_symbolic_expr", Program);
+    auto PeIa32TlsExpressions =
+        convertSortedRelation<VectorByEA<SymbolicExpr>>("pe_ia32_tls_symbolic_expr", Program);
 
     auto DataStrings = convertSortedRelation<VectorByEA<StringDataObject>>("string", Program);
     auto SymbolSpecialTypes =
@@ -7072,6 +7074,99 @@ void buildDataBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 }
             }
         }
+    }
+    // Preserve native absolute code pointers in read-only contiguous tables.
+    // Datalog supplies only structurally proven candidates; repeat all
+    // address-sensitive checks against the final GTIRB topology.  This path is
+    // deliberately fill-only and never creates a block, symbol, or boundary.
+    size_t PeReadonlyDir64Added = 0;
+    size_t PeReadonlyDir64Existing = 0;
+    size_t PeReadonlyDir64Rejected = 0;
+    for(const auto &SymExpr : PeReadonlyContiguousDir64Code)
+    {
+        auto Intervals = Module.findByteIntervalsOn(SymExpr.EA);
+        if(Intervals.empty())
+        {
+            ++PeReadonlyDir64Rejected;
+            continue;
+        }
+        gtirb::ByteInterval &ByteInterval = *Intervals.begin();
+        const std::optional<gtirb::Addr> Base = ByteInterval.getAddress();
+        if(!Base || SymExpr.EA < *Base)
+        {
+            ++PeReadonlyDir64Rejected;
+            continue;
+        }
+        const uint64_t BlockOffset = SymExpr.EA - *Base;
+        if(BlockOffset > ByteInterval.getInitializedSize()
+           || 8 > ByteInterval.getInitializedSize() - BlockOffset)
+        {
+            ++PeReadonlyDir64Rejected;
+            continue;
+        }
+        if(!ByteInterval.findSymbolicExpressionsAtOffset(BlockOffset).empty())
+        {
+            ++PeReadonlyDir64Existing;
+            continue;
+        }
+
+        const uint8_t *Bytes = ByteInterval.rawBytes<const uint8_t>();
+        uint64_t RawTarget = 0;
+        for(unsigned I = 0; I != 8; ++I)
+        {
+            RawTarget |= static_cast<uint64_t>(Bytes[BlockOffset + I]) << (I * 8);
+        }
+        gtirb::Symbol *Symbol = findFirstSymbol(Module, SymExpr.Symbol);
+        if(!Symbol || Symbol->getAtEnd() || !Symbol->getAddress()
+           || static_cast<uint64_t>(*Symbol->getAddress()) != RawTarget)
+        {
+            ++PeReadonlyDir64Rejected;
+            continue;
+        }
+
+        gtirb::CodeBlock *ExactOwner = nullptr;
+        size_t PositiveOwners = 0;
+        for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(gtirb::Addr(RawTarget)))
+        {
+            if(Block.getSize() == 0 || !Block.getAddress())
+            {
+                continue;
+            }
+            const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+            if(Begin > std::numeric_limits<uint64_t>::max() - Block.getSize() || RawTarget < Begin
+               || RawTarget >= Begin + Block.getSize())
+            {
+                continue;
+            }
+            ++PositiveOwners;
+            if(Begin == RawTarget)
+            {
+                ExactOwner = &Block;
+            }
+        }
+        // Inferred symbols are still integral at this stage; the common
+        // connectSymbolsToBlocks pass binds them after all blocks exist.  The
+        // exact address plus a unique positive code owner is the invariant we
+        // can and must prove here.
+        if(PositiveOwners != 1 || !ExactOwner)
+        {
+            ++PeReadonlyDir64Rejected;
+            continue;
+        }
+
+        const gtirb::SymAttributeSet Attributes =
+            buildSymbolicExpressionAttributes(SymExpr.EA, SymbolicExprAttributes);
+        ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(BlockOffset, SymExpr.Addend, Symbol,
+                                                                Attributes);
+        SymbolicSizes[gtirb::Offset(ByteInterval.getUUID(), BlockOffset)] = SymExpr.Size;
+        ++PeReadonlyDir64Added;
+    }
+    if(Module.getFileFormat() == gtirb::FileFormat::PE && Module.getISA() == gtirb::ISA::X64)
+    {
+        std::cerr << "PE read-only contiguous DIR64 code pointers: candidates="
+                  << PeReadonlyContiguousDir64Code.size() << ", added=" << PeReadonlyDir64Added
+                  << ", existing=" << PeReadonlyDir64Existing
+                  << ", rejected=" << PeReadonlyDir64Rejected << '\n';
     }
     // A PE32 TLS descriptor without callbacks still contains relocation-backed
     // absolute fields.  Add them inside the descriptor block so publishing
@@ -9354,15 +9449,16 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                       << '\n';
         }
     }
-    purgeRelations(Program,
-                    {"analyzer_image_base_offset_symbolic_expr",
-                     "analyzer_pe_metadata_image_base_offset_symbolic_expr",
-                     "analyzer_optional_pe_image_base_offset_symbolic_expr",
-                     "analyzer_dir64_defined_data_symbolic_expr",
-                    "pe_runtime_function_symbolic_expr",
-                    "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr",
-                    "string", "symbol_special_encoding", "data_object_boundary",
-                    "initialized_data_segment", "bss_data", "bss_section"});
+    purgeRelations(
+        Program,
+        {"analyzer_image_base_offset_symbolic_expr",
+         "analyzer_pe_metadata_image_base_offset_symbolic_expr",
+         "analyzer_optional_pe_image_base_offset_symbolic_expr",
+         "analyzer_dir64_defined_data_symbolic_expr",
+         "pe_readonly_contiguous_dir64_code_symbolic_expr", "pe_runtime_function_symbolic_expr",
+         "analyzer_delay_import_absolute_symbolic_expr", "pe_ia32_tls_symbolic_expr", "string",
+         "symbol_special_encoding", "data_object_boundary", "initialized_data_segment", "bss_data",
+         "bss_section"});
     buildAlignments(Module, Program);
     purgeRelations(Program, {"alignment"});
     buildCodeSymbolicInformation(Module, Program);

@@ -141,6 +141,7 @@ set(DATALOG_BASE_SOURCES
     datalog/binary/elf/tls.dl
     datalog/binary/pe/pe_binaries.dl
     datalog/binary/pe/exceptions.dl
+    datalog/binary/pe/jump_tables.dl
     datalog/binary/pe/relocations.dl
     datalog/binary/pe/symbolization.dl
     datalog/basic_def_used.dl

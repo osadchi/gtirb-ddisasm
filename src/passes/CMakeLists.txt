@@ -20,7 +20,8 @@ endif()
 # ============ Disassembly pass =================
 
 add_library(disassembly_pass STATIC DisassemblyPass.cpp Disassembler.cpp
-                                    PeEhMetadata.cpp PeThrowMetadata.cpp)
+                                    PeEhMetadata.cpp PeRttiMetadata.cpp
+                                    PeThrowMetadata.cpp)
 
 if(SOUFFLE_INCLUDE_DIR)
   target_include_directories(disassembly_pass SYSTEM

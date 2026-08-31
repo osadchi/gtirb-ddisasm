@@ -23,6 +23,7 @@
 
 #include "Disassembler.h"
 #include "PeEhMetadata.h"
+#include "PeRttiMetadata.h"
 #include "PeThrowMetadata.h"
 
 #include <boost/uuid/uuid_generators.hpp>
@@ -7529,12 +7530,199 @@ void materializePeRuntimeTargetAnchors(gtirb::Context &Context,
               << ", ambiguous zero " << AmbiguousZero << std::endl;
 }
 
+enum class PeRvaSourceClass
+{
+    NonExecutableData,
+    ExecutableData,
+    ExecutableCode
+};
+
 struct PeDecodedRvaField
 {
     uint64_t Source{0};
     uint64_t Target{0};
     bool CodeTarget{false};
+    PeRvaSourceClass SourceClass{PeRvaSourceClass::NonExecutableData};
 };
+
+struct PeRttiSelfRecovery
+{
+    std::vector<PeDecodedRvaField> Fields;
+    size_t Dir64Relocations{0};
+    size_t CandidateVftables{0};
+    size_t AcceptedLocators{0};
+    size_t RejectedCandidates{0};
+    std::string Diagnostic;
+};
+
+// Return the unique initialized-section execution class covering the complete
+// byte range.  Ambiguous or partially mapped ranges are rejected instead of
+// being guessed from a section name.
+std::optional<bool> peRangeExecutableClass(const gtirb::Module &Module,
+                                            const ModuleByteReader &Reader,
+                                            uint64_t Address, uint64_t Size)
+{
+    if(Size == 0 || !Reader.mapped(Address, Size))
+    {
+        return std::nullopt;
+    }
+
+    std::optional<bool> Result;
+    for(const gtirb::Section &Section :
+        Module.findSectionsOn(gtirb::Addr(Address)))
+    {
+        if(!Section.isFlagSet(gtirb::SectionFlag::Loaded)
+           || !Section.isFlagSet(gtirb::SectionFlag::Initialized))
+        {
+            continue;
+        }
+        for(const gtirb::ByteInterval &Interval :
+            Section.findByteIntervalsOn(gtirb::Addr(Address)))
+        {
+            if(!Interval.getAddress())
+            {
+                continue;
+            }
+            const uint64_t Begin =
+                static_cast<uint64_t>(*Interval.getAddress());
+            if(Address < Begin || Address - Begin > Interval.getInitializedSize()
+               || Size > Interval.getInitializedSize() - (Address - Begin))
+            {
+                continue;
+            }
+            const bool Executable =
+                Section.isFlagSet(gtirb::SectionFlag::Executable);
+            if(Result && *Result != Executable)
+            {
+                return std::nullopt;
+            }
+            Result = Executable;
+        }
+    }
+    return Result;
+}
+
+// Recover only the PE32+ CompleteObjectLocator self-RVA fields required by
+// the native RTTI ABI.  The evidence is the same fail-closed seed used by the
+// historical native RTTI decoder: two exact consecutive DIR64 slots for
+// vftable[-1]/vftable[0], a non-code revision-1 COL, an executable first
+// virtual function, and pSelf equal to the COL's own original image RVA.
+// No analyzer type, symbol spelling, project identity, or reference GTIRB is
+// consulted.
+PeRttiSelfRecovery recoverPeRttiSelfFields(const gtirb::Module &Module)
+{
+    PeRttiSelfRecovery Result;
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::X64)
+    {
+        Result.Diagnostic = "applies only to PE32+ x64 modules";
+        return Result;
+    }
+
+    const auto *Relocations =
+        Module.getAuxData<gtirb::schema::Relocations>();
+    if(!Relocations)
+    {
+        Result.Diagnostic = "PE base-relocation data is unavailable";
+        return Result;
+    }
+
+    std::set<uint64_t> Dir64Slots;
+    for(const auto &[Address, Type, Name, Addend, SymbolIndex, Section,
+                     RelocationType] : *Relocations)
+    {
+        (void)Name;
+        (void)Addend;
+        (void)SymbolIndex;
+        (void)Section;
+        (void)RelocationType;
+        if(Type == "DIR64")
+        {
+            Dir64Slots.insert(Address);
+        }
+    }
+    Result.Dir64Relocations = Dir64Slots.size();
+    if(Dir64Slots.empty())
+    {
+        Result.Diagnostic = "PE image contains no DIR64 relocations";
+        return Result;
+    }
+
+    // Loader writes covered by DIR64 must not overlap.  Refuse the complete
+    // recovery if relocation provenance itself is contradictory.
+    std::optional<uint64_t> Previous;
+    for(uint64_t Slot : Dir64Slots)
+    {
+        if(Slot > std::numeric_limits<uint64_t>::max() - 8
+           || (Previous && *Previous + 8 > Slot))
+        {
+            Result.Diagnostic = "overlapping or overflowing DIR64 extents";
+            return Result;
+        }
+        Previous = Slot;
+    }
+
+    const uint64_t ImageBase =
+        static_cast<uint64_t>(Module.getPreferredAddr());
+    const ModuleByteReader Reader(Module);
+    std::map<uint64_t, PeDecodedRvaField> FieldsByLocator;
+    for(uint64_t Source : Dir64Slots)
+    {
+        if((Source & 7) != 0
+           || Source > std::numeric_limits<uint64_t>::max() - 16
+           || Dir64Slots.count(Source + 8) == 0)
+        {
+            continue;
+        }
+        ++Result.CandidateVftables;
+
+        const std::optional<bool> SeedClass =
+            peRangeExecutableClass(Module, Reader, Source, 16);
+        const std::optional<uint64_t> Locator = Reader.read(Source, 8);
+        const std::optional<uint64_t> FirstFunction = Reader.read(Source + 8, 8);
+        if(!SeedClass || *SeedClass || !Locator || !FirstFunction
+           || *Locator < ImageBase
+           || *Locator - ImageBase > std::numeric_limits<uint32_t>::max()
+           || ((*Locator - ImageBase) & 3) != 0)
+        {
+            ++Result.RejectedCandidates;
+            continue;
+        }
+
+        const std::optional<bool> LocatorClass =
+            peRangeExecutableClass(Module, Reader, *Locator, 24);
+        const std::optional<bool> FunctionClass =
+            peRangeExecutableClass(Module, Reader, *FirstFunction, 1);
+        const std::optional<uint64_t> Signature = Reader.read(*Locator, 4);
+        const std::optional<uint64_t> SelfRva = Reader.read(*Locator + 20, 4);
+        if(!LocatorClass || *LocatorClass || !FunctionClass || !*FunctionClass
+           || !Signature || *Signature != 1 || !SelfRva
+           || *SelfRva != *Locator - ImageBase)
+        {
+            ++Result.RejectedCandidates;
+            continue;
+        }
+
+        FieldsByLocator.emplace(
+            *Locator,
+            PeDecodedRvaField{*Locator + 20, *Locator, false});
+    }
+
+    Result.Fields.reserve(FieldsByLocator.size());
+    for(const auto &[Locator, Field] : FieldsByLocator)
+    {
+        (void)Locator;
+        Result.Fields.push_back(Field);
+    }
+    Result.AcceptedLocators = Result.Fields.size();
+    std::ostringstream Message;
+    Message << "DIR64=" << Result.Dir64Relocations
+            << ", candidate_vftables=" << Result.CandidateVftables
+            << ", accepted_locators=" << Result.AcceptedLocators
+            << ", rejected_candidates=" << Result.RejectedCandidates;
+    Result.Diagnostic = Message.str();
+    return Result;
+}
 
 struct PeRvaExpressionStats
 {
@@ -7640,8 +7828,8 @@ gtirb::Symbol *findUniqueImageBaseProxy(gtirb::Module &Module)
     return Result;
 }
 
-std::optional<PeRvaSourceLocation> findPeRvaSource(gtirb::Module &Module,
-                                                    uint64_t Source)
+std::optional<PeRvaSourceLocation> findPeRvaSource(
+    gtirb::Module &Module, uint64_t Source, PeRvaSourceClass SourceClass)
 {
     if(Source > std::numeric_limits<uint64_t>::max() - 4)
     {
@@ -7650,8 +7838,15 @@ std::optional<PeRvaSourceLocation> findPeRvaSource(gtirb::Module &Module,
     std::optional<PeRvaSourceLocation> Result;
     for(gtirb::ByteInterval &Interval : Module.findByteIntervalsOn(gtirb::Addr(Source)))
     {
-        if(!Interval.getAddress() || !Interval.getSection()
-           || Interval.getSection()->isFlagSet(gtirb::SectionFlag::Executable))
+        if(!Interval.getAddress() || !Interval.getSection())
+        {
+            continue;
+        }
+        const bool Executable =
+            Interval.getSection()->isFlagSet(gtirb::SectionFlag::Executable);
+        if((SourceClass == PeRvaSourceClass::NonExecutableData && Executable)
+           || (SourceClass != PeRvaSourceClass::NonExecutableData
+               && !Executable))
         {
             continue;
         }
@@ -7686,9 +7881,34 @@ bool sourceOverlapsPositiveCode(gtirb::Module &Module, uint64_t Source)
     return false;
 }
 
+bool sourceContainedInPositiveCode(gtirb::Module &Module, uint64_t Source)
+{
+    if(Source > std::numeric_limits<uint64_t>::max() - 4)
+    {
+        return false;
+    }
+    size_t Owners = 0;
+    for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(gtirb::Addr(Source)))
+    {
+        if(Block.getSize() == 0 || !Block.getAddress())
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+        if(Begin <= Source && Source - Begin <= Block.getSize()
+           && 4 <= Block.getSize() - (Source - Begin))
+        {
+            ++Owners;
+        }
+    }
+    return Owners == 1;
+}
+
 PeRvaExpressionStats materializePeRvaExpressions(
     gtirb::Context &Context, gtirb::Module &Module,
-    const std::vector<PeDecodedRvaField> &Fields)
+    const std::vector<PeDecodedRvaField> &Fields,
+    bool AllowCreatedAnchorSymbols = true,
+    bool AllowLocalExactAnchor = false)
 {
     PeRvaExpressionStats Stats;
     Stats.Fields = Fields.size();
@@ -7830,7 +8050,9 @@ PeRvaExpressionStats materializePeRvaExpressions(
             for(gtirb::Symbol *Symbol : Symbols->second)
             {
                 const std::string &Name = Symbol->getName();
-                if(Name.rfind(".L_", 0) == 0 || Name.rfind("$L_", 0) == 0)
+                if(!AllowLocalExactAnchor
+                   && (Name.rfind(".L_", 0) == 0
+                       || Name.rfind("$L_", 0) == 0))
                 {
                     // FH4/ThrowInfo fields live outside a PROC.  A MASM local
                     // label is therefore not a usable cross-procedure anchor,
@@ -7852,42 +8074,46 @@ PeRvaExpressionStats materializePeRvaExpressions(
             }
         }
 
-        // Keep the existing positive owner and give it a global base identity
-        // only when no usable one already exists.  The exact target remains
-        // OwnerAddress + Addend; no block is split or added.
-        std::ostringstream BaseName;
-        BaseName << "L_" << std::hex << std::nouppercase << OwnerAddress
-                 << "_pe_rva_base";
-        std::string Name = BaseName.str();
-        uint64_t Suffix = 0;
-        while(Module.findSymbols(Name))
+        if(AllowCreatedAnchorSymbols)
         {
-            std::ostringstream Candidate;
-            Candidate << BaseName.str() << '_' << std::dec << ++Suffix;
-            Name = Candidate.str();
-        }
-        gtirb::Symbol *BaseSymbol = nullptr;
-        if(CodeOwner)
-        {
-            BaseSymbol = Module.addSymbol(Context, CodeOwner, Name);
-        }
-        else if(DataOwner)
-        {
-            BaseSymbol = Module.addSymbol(Context, DataOwner, Name);
-        }
-        if(BaseSymbol && !BaseSymbol->getAtEnd() && BaseSymbol->getAddress()
-           && static_cast<uint64_t>(*BaseSymbol->getAddress()) == OwnerAddress
-           && Target >= OwnerAddress
-           && Target - OwnerAddress
-                  <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
-        {
-            SymbolsByReferent[OwnerUuid].push_back(BaseSymbol);
-            ++Stats.CreatedAnchorSymbols;
-            const PeRvaAnchorResult Result{
-                PeRvaAnchorStatus::Found,
-                {BaseSymbol, static_cast<int64_t>(Target - OwnerAddress)}};
-            AnchorCache.emplace(Key, Result);
-            return Result;
+            // Keep the existing positive owner and give it a global base
+            // identity only when the caller permits it.  The RTTI pSelf path
+            // deliberately disables this branch: it is fill-only and may use
+            // only an identity already present on the COL.
+            std::ostringstream BaseName;
+            BaseName << "L_" << std::hex << std::nouppercase << OwnerAddress
+                     << "_pe_rva_base";
+            std::string Name = BaseName.str();
+            uint64_t Suffix = 0;
+            while(Module.findSymbols(Name))
+            {
+                std::ostringstream Candidate;
+                Candidate << BaseName.str() << '_' << std::dec << ++Suffix;
+                Name = Candidate.str();
+            }
+            gtirb::Symbol *BaseSymbol = nullptr;
+            if(CodeOwner)
+            {
+                BaseSymbol = Module.addSymbol(Context, CodeOwner, Name);
+            }
+            else if(DataOwner)
+            {
+                BaseSymbol = Module.addSymbol(Context, DataOwner, Name);
+            }
+            if(BaseSymbol && !BaseSymbol->getAtEnd() && BaseSymbol->getAddress()
+               && static_cast<uint64_t>(*BaseSymbol->getAddress()) == OwnerAddress
+               && Target >= OwnerAddress
+               && Target - OwnerAddress
+                      <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+            {
+                SymbolsByReferent[OwnerUuid].push_back(BaseSymbol);
+                ++Stats.CreatedAnchorSymbols;
+                const PeRvaAnchorResult Result{
+                    PeRvaAnchorStatus::Found,
+                    {BaseSymbol, static_cast<int64_t>(Target - OwnerAddress)}};
+                AnchorCache.emplace(Key, Result);
+                return Result;
+            }
         }
 
         // An existing zero-sized block at the exact byte is also a stable
@@ -7942,13 +8168,24 @@ PeRvaExpressionStats materializePeRvaExpressions(
             continue;
         }
         const std::optional<PeRvaSourceLocation> Source =
-            findPeRvaSource(Module, Field.Source);
+            findPeRvaSource(Module, Field.Source, Field.SourceClass);
         if(!Source)
         {
             ++Stats.InvalidSource;
             continue;
         }
-        if(sourceOverlapsPositiveCode(Module, Field.Source))
+        const bool SourceInCode =
+            sourceOverlapsPositiveCode(Module, Field.Source);
+        if(Field.SourceClass == PeRvaSourceClass::ExecutableCode)
+        {
+            if(!SourceInCode
+               || !sourceContainedInPositiveCode(Module, Field.Source))
+            {
+                ++Stats.InvalidSource;
+                continue;
+            }
+        }
+        else if(SourceInCode)
         {
             ++Stats.SourceInCode;
             continue;
@@ -8106,6 +8343,52 @@ void materializePeExceptionRvaExpressions(gtirb::Context &Context,
         return;
     }
 
+    std::vector<PeDecodedRvaField> InlineRvaFields;
+    if(souffle::Relation *Fields =
+           Program.getRelation("pe_x64_native_inline_rva_field"))
+    {
+        InlineRvaFields.reserve(Fields->size());
+        for(auto &Tuple : *Fields)
+        {
+            gtirb::Addr SourceAddress, TargetAddress;
+            uint64_t SourceInCode = 0;
+            uint64_t TargetIsCode = 0;
+            Tuple >> SourceAddress >> TargetAddress >> SourceInCode
+                >> TargetIsCode;
+            if(SourceInCode > 1 || TargetIsCode > 1)
+            {
+                continue;
+            }
+            InlineRvaFields.push_back(PeDecodedRvaField{
+                static_cast<uint64_t>(SourceAddress),
+                static_cast<uint64_t>(TargetAddress), TargetIsCode != 0,
+                SourceInCode != 0 ? PeRvaSourceClass::ExecutableCode
+                                  : PeRvaSourceClass::ExecutableData});
+        }
+    }
+    std::sort(InlineRvaFields.begin(), InlineRvaFields.end(),
+              [](const PeDecodedRvaField &Left,
+                 const PeDecodedRvaField &Right) {
+                  return std::tie(Left.Source, Left.Target,
+                                  Left.CodeTarget, Left.SourceClass)
+                       < std::tie(Right.Source, Right.Target,
+                                  Right.CodeTarget, Right.SourceClass);
+              });
+    InlineRvaFields.erase(
+        std::unique(InlineRvaFields.begin(), InlineRvaFields.end(),
+                    [](const PeDecodedRvaField &Left,
+                       const PeDecodedRvaField &Right) {
+                        return Left.Source == Right.Source
+                            && Left.Target == Right.Target
+                            && Left.CodeTarget == Right.CodeTarget
+                            && Left.SourceClass == Right.SourceClass;
+                    }),
+        InlineRvaFields.end());
+    printPeRvaExpressionStats(
+        "PE native inline dispatch",
+        materializePeRvaExpressions(Context, Module, InlineRvaFields,
+                                    true, true));
+
     const ddisasm::PeEhMetadata EhMetadata =
         ddisasm::recoverPeEhMetadata(Module);
     std::vector<PeDecodedRvaField> EhFields;
@@ -8144,6 +8427,39 @@ void materializePeExceptionRvaExpressions(gtirb::Context &Context,
     printPeRvaExpressionStats(
         "PE ThrowInfo",
         materializePeRvaExpressions(Context, Module, ThrowFields));
+
+    const PeRttiSelfRecovery RttiSelf = recoverPeRttiSelfFields(Module);
+    std::cerr << "PE RTTI COL pSelf metadata: " << RttiSelf.Diagnostic
+              << std::endl;
+    printPeRvaExpressionStats(
+        "PE RTTI COL pSelf",
+        materializePeRvaExpressions(Context, Module, RttiSelf.Fields,
+                                    false, true));
+
+    // Recover the complete relocation-proven PE32+ MSVC RTTI graph.  This is
+    // deliberately a late, fill-only address-semantics pass: it changes no
+    // blocks or boundaries and it never replaces an existing expression.
+    // The narrow pSelf recovery above remains independent so a damaged class
+    // graph cannot discard an otherwise proven COL self-RVA.
+    const ddisasm::PeRttiMetadata RttiMetadata =
+        ddisasm::recoverPeRttiMetadata(Module);
+    std::vector<PeDecodedRvaField> RttiFields;
+    if(RttiMetadata.Accepted)
+    {
+        RttiFields.reserve(RttiMetadata.RvaFields.size());
+        for(const ddisasm::PeRttiRvaField &Field : RttiMetadata.RvaFields)
+        {
+            RttiFields.push_back(PeDecodedRvaField{
+                Field.Source, Field.Target, false,
+                PeRvaSourceClass::NonExecutableData});
+        }
+    }
+    std::cerr << "PE RTTI graph metadata: " << RttiMetadata.Diagnostic
+              << std::endl;
+    printPeRvaExpressionStats(
+        "PE RTTI graph",
+        materializePeRvaExpressions(Context, Module, RttiFields,
+                                    false, true));
 }
 
 void buildFunctions(gtirb::Module &Module, souffle::SouffleProgram &Program)

@@ -781,6 +781,14 @@ data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"analyzer jump table"):-
     analyzer_jump_table_entry(_,EA,Size).
 
+// The exact x64 MOV/ADD/JMP proof in the PE jump-table rules is stronger than
+// a coincidental instruction decode in the table bytes.  Preserve the complete
+// validated run as one data object; its entry expressions may still introduce
+// internal labels without fragmenting the physical table into 4-byte blocks.
+data_block_candidate(EA,Size),
+known_block(EA,"data",Size,"PE x64 inline RVA switch"):-
+    pe_x64_inline_rva_switch_table(_,EA,Size).
+
 // A pointer value whose bytes exactly encode its analyzer-reported target is
 // data even when it is embedded in an executable section.  This covers
 // compiler-emitted pointer tables that otherwise happen to decode as code.
@@ -1573,6 +1581,17 @@ discarded_block(Block,"code",Size,"analyzer jump table",0):-
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg,
     analyzer_jump_table_entry(_,Data,DataSize),
+    Beg < Data + DataSize,
+    Data < End.
+
+// Discard all code candidates overlapping a structurally proven inline-RVA
+// table, including candidates marked known by analyzer consensus.  Keeping
+// even one such candidate truncates the table and leaves a layout-bound raw
+// RVA in the reassembled image.
+discarded_block(Block,"code",Size,"PE x64 inline RVA switch",0):-
+    block_candidate_boundaries(Block,"code",Beg,End),
+    Size = End - Beg,
+    pe_x64_inline_rva_switch_table(_,Data,DataSize),
     Beg < Data + DataSize,
     Data < End.
 

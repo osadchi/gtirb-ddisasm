@@ -972,8 +972,24 @@ Information about alignment in bits for a given address
 .decl alignment(EA:address,AlignInBits:unsigned)
 .output alignment
 
+.decl alignment_inside_analyzer_wide_string(EA:address)
+
+// Alignment inferred from an address or an aligned-memory use describes the
+// original layout; it is not permission for the assembler to insert bytes in
+// the middle of a proven UTF-16 object.  Such an ALIGN is a no-op when the
+// original address happens to be aligned, but can split the string after
+// unrelated layout changes.  Preserve alignment at the string's own start and
+// after its end, and suppress only candidates strictly inside the object.
+alignment_inside_analyzer_wide_string(EA):-
+    binary_format("PE"),
+    alignment_candidate(EA,_),
+    analyzer_wide_string_range(Begin,End,_),
+    EA > Begin,
+    EA < End.
+
 alignment(DataEA, AlignInBits):-
     alignment_candidate(DataEA, AlignInBits),
+    !alignment_inside_analyzer_wide_string(DataEA),
     AlignInBits = max X: {alignment_candidate(DataEA, X)}.
 
 //////////////////////////////////////////////////////////////////////////////////

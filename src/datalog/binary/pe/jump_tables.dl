@@ -302,6 +302,62 @@ pe_x64_native_inline_rva_consumer_candidate(
     pe_x64_native_inline_rva_consumer_shape(
         IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table).
 
+// Recover an image-relative variant dispatch whose selector is already held
+// in an object/stack byte rather than loaded from a neighboring selector
+// table:
+//
+//   movsx/movzx index64, BYTE PTR [...]
+//   mov          value32, DWORD PTR [image_base + index64*4 + TableRva]
+//   add          value64, image_base
+//   jmp          value64
+//
+// The raw TableRva is only a candidate here.  The late C++ pass must prove
+// that it names an existing data-owned run of image-relative expressions and
+// that the first two entries resolve to exact executable instructions before
+// filling the displacement slot.  Keeping that proof out of this relation
+// avoids turning arbitrary scale-four structure accesses into addresses.
+.decl pe_x64_native_variant_rva_consumer_candidate(
+    IndexLoad:address,TableLoad:address,Add:address,Jump:address,
+    TableField:address,Table:address)
+.output pe_x64_native_variant_rva_consumer_candidate
+
+pe_x64_native_variant_rva_consumer_candidate(
+    IndexLoad,TableLoad,Add,Jump,TableField,Table):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    base_address(ImageBase),
+    arch.load(IndexLoad,IndexSrcOp,_,IndexReg,_,_,1,_),
+    (
+        instruction_get_operation(IndexLoad,"MOVSX");
+        instruction_get_operation(IndexLoad,"MOVZX")
+    ),
+    instruction_memory_access_size(IndexLoad,IndexSrcOp,1),
+    arch.load(TableLoad,TableSrcOp,_,ValueReg,
+              TableBaseNullable,TableIndexNullable,4,TableRva),
+    instruction_get_operation(TableLoad,"MOV"),
+    instruction_memory_access_size(TableLoad,TableSrcOp,4),
+    reg_nonnull(TableBaseNullable,BaseReg),
+    reg_nonnull(TableIndexNullable,IndexReg),
+    BaseReg != IndexReg,
+    next(IndexLoad,TableLoad),
+    next(TableLoad,Add),
+    arch.reg_reg_arithmetic_operation(
+        Add,ValueReg,ValueReg,BaseReg,1,0),
+    next(Add,Jump),
+    reg_jump(Jump,ValueReg),
+    TableRva > 0,
+    Table = ImageBase + as(TableRva,unsigned),
+    loaded_section(TableBegin,TableEnd,TableSection),
+    code_section(TableSection),
+    TableBegin <= Table,
+    Table + 8 <= TableEnd,
+    instruction_displacement_offset(
+        TableLoad,TableSrcOp,TableDispOffset,4),
+    TableField = TableLoad + TableDispOffset,
+    !relocation(TableField,_,_,_,_,_,_),
+    data_uword(TableField,4,TableRawRva),
+    Table = ImageBase + TableRawRva.
+
 .decl pe_x64_native_inline_rva_start(
     Jump:address,IndexTable:address,Table:address)
 

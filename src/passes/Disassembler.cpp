@@ -9760,6 +9760,10 @@ struct PeNativeInlineRvaRecovery
     size_t RejectedGeometry{0};
     size_t RejectedTable{0};
     size_t RejectedSelector{0};
+    size_t VariantCandidates{0};
+    size_t VariantAccepted{0};
+    size_t VariantRejectedGeometry{0};
+    size_t VariantRejectedTable{0};
 };
 
 bool isUniqueExactExecutableCodeTarget(const gtirb::Module &Module,
@@ -9936,6 +9940,157 @@ PeNativeInlineRvaRecovery recoverLatePeNativeInlineRvaFields(
         ++Result.Accepted;
         Result.Entries += Entries.size();
     }
+
+    // A second common MSVC form obtains its selector from an object or stack
+    // byte rather than from an adjacent byte table.  The instruction shape
+    // alone is not sufficient proof that its numeric disp32 is an RVA: demand
+    // unique physical data ownership for each of two adjacent, already-
+    // symbolized table entries whose raw DWORDs resolve to exact executable
+    // instructions.  This is fill-only;
+    // it changes neither table bytes nor block topology.
+    souffle::Relation *VariantCandidates =
+        Program.getRelation("pe_x64_native_variant_rva_consumer_candidate");
+    gtirb::Symbol *ImageBaseSymbol = findUniqueImageBaseProxy(Module);
+    const auto *ExpressionSizes =
+        Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
+    auto ExistingRvaEntryMatches =
+        [&](uint64_t Entry) -> bool {
+        if(!ImageBaseSymbol
+           || Entry > std::numeric_limits<uint64_t>::max() - 4)
+        {
+            return false;
+        }
+        const std::optional<PeRvaSourceLocation> Source = findPeRvaSource(
+            Module, Entry, PeRvaSourceClass::ExecutableData);
+        if(!Source || sourceOverlapsPositiveCode(Module, Entry))
+        {
+            return false;
+        }
+        const std::optional<uint64_t> Raw = Reader.read(Entry, 4);
+        if(!Raw || ImageBase > std::numeric_limits<uint64_t>::max() - *Raw)
+        {
+            return false;
+        }
+        const uint64_t Target = ImageBase + *Raw;
+        if(!isUniqueExactExecutableCodeTarget(Module, Reader, Target))
+        {
+            return false;
+        }
+
+        auto Expressions =
+            Source->Interval->findSymbolicExpressionsAtOffset(Source->Offset);
+        if(Expressions.empty()
+           || std::next(Expressions.begin()) != Expressions.end()
+           || !expressionResolvesToTarget(
+               Expressions.front().getSymbolicExpression(), Target,
+               ImageBaseSymbol))
+        {
+            return false;
+        }
+        if(ExpressionSizes)
+        {
+            const auto It = ExpressionSizes->find(
+                gtirb::Offset(Source->Interval->getUUID(), Source->Offset));
+            if(It != ExpressionSizes->end() && It->second != 4)
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    if(VariantCandidates && ImageBaseSymbol)
+    {
+        for(auto &Tuple : *VariantCandidates)
+        {
+            gtirb::Addr IndexLoadAddress, TableLoadAddress, AddAddress,
+                JumpAddress, TableFieldAddress, TableAddress;
+            Tuple >> IndexLoadAddress >> TableLoadAddress >> AddAddress
+                >> JumpAddress >> TableFieldAddress >> TableAddress;
+            ++Result.VariantCandidates;
+
+            const uint64_t IndexLoad =
+                static_cast<uint64_t>(IndexLoadAddress);
+            const uint64_t TableLoad =
+                static_cast<uint64_t>(TableLoadAddress);
+            const uint64_t Add = static_cast<uint64_t>(AddAddress);
+            const uint64_t Jump = static_cast<uint64_t>(JumpAddress);
+            const uint64_t TableField =
+                static_cast<uint64_t>(TableFieldAddress);
+            const uint64_t Table = static_cast<uint64_t>(TableAddress);
+
+            const std::optional<gtirb::UUID> IndexOwner =
+                uniquePositiveCodeOwner(Module, IndexLoad);
+            const std::optional<gtirb::UUID> TableOwner =
+                uniquePositiveCodeOwner(Module, TableLoad);
+            const std::optional<gtirb::UUID> AddOwner =
+                uniquePositiveCodeOwner(Module, Add);
+            const std::optional<gtirb::UUID> JumpOwner =
+                uniquePositiveCodeOwner(Module, Jump);
+            if(!IndexOwner || !TableOwner || !AddOwner || !JumpOwner
+               || *IndexOwner != *TableOwner || *IndexOwner != *AddOwner
+               || *IndexOwner != *JumpOwner
+               || RelocatedSlots.count(TableField) != 0
+               || Table < ImageBase
+               || Table - ImageBase > std::numeric_limits<uint32_t>::max())
+            {
+                ++Result.VariantRejectedGeometry;
+                continue;
+            }
+
+            const std::optional<PeRvaSourceLocation> TableSource =
+                findPeRvaSource(Module, Table,
+                                PeRvaSourceClass::ExecutableData);
+            const std::optional<PeRvaSourceLocation> NextTableSource =
+                findPeRvaSource(Module, Table + 4,
+                                PeRvaSourceClass::ExecutableData);
+            auto CountDataOwners = [&](uint64_t Entry) {
+                size_t Owners = 0;
+                for(gtirb::DataBlock &Block :
+                    Module.findDataBlocksOn(gtirb::Addr(Entry)))
+                {
+                    if(Block.getSize() == 0 || !Block.getAddress())
+                    {
+                        continue;
+                    }
+                    const uint64_t Begin =
+                        static_cast<uint64_t>(*Block.getAddress());
+                    if(Begin <= Entry && Entry - Begin <= Block.getSize()
+                       && 4 <= Block.getSize() - (Entry - Begin))
+                    {
+                        ++Owners;
+                    }
+                }
+                return Owners;
+            };
+            if(!TableSource || !NextTableSource
+               || TableSource->Interval != NextTableSource->Interval
+               || NextTableSource->Offset != TableSource->Offset + 4
+               || CountDataOwners(Table) != 1
+               || CountDataOwners(Table + 4) != 1)
+            {
+                ++Result.VariantRejectedGeometry;
+                continue;
+            }
+            const std::optional<uint64_t> RawField = Reader.read(TableField, 4);
+            if(!RawField || *RawField != Table - ImageBase)
+            {
+                ++Result.VariantRejectedGeometry;
+                continue;
+            }
+
+            if(!ExistingRvaEntryMatches(Table)
+               || !ExistingRvaEntryMatches(Table + 4))
+            {
+                ++Result.VariantRejectedTable;
+                continue;
+            }
+
+            Result.Fields.push_back(PeDecodedRvaField{
+                TableField, Table, false,
+                PeRvaSourceClass::ExecutableCode});
+            ++Result.VariantAccepted;
+        }
+    }
     return Result;
 }
 
@@ -9980,7 +10135,13 @@ void materializePeExceptionRvaExpressions(gtirb::Context &Context,
               << LateInline.Candidates << ", accepted " << LateInline.Accepted
               << ", entries " << LateInline.Entries << ", rejected geometry/table/selector "
               << LateInline.RejectedGeometry << '/' << LateInline.RejectedTable
-              << '/' << LateInline.RejectedSelector << std::endl;
+              << '/' << LateInline.RejectedSelector
+              << "; variant candidates/accepted "
+              << LateInline.VariantCandidates << '/'
+              << LateInline.VariantAccepted
+              << ", rejected geometry/table "
+              << LateInline.VariantRejectedGeometry << '/'
+              << LateInline.VariantRejectedTable << std::endl;
     std::sort(InlineRvaFields.begin(), InlineRvaFields.end(),
               [](const PeDecodedRvaField &Left,
                  const PeDecodedRvaField &Right) {

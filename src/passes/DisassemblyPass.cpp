@@ -28,6 +28,7 @@
 #include "../gtirb-decoder/core/ModuleLoader.h"
 #include "Disassembler.h"
 
+#include <algorithm>
 #include <fstream>
 
 std::map<DisassemblyPass::Target, DisassemblyPass::Factory>& DisassemblyPass::loaders()
@@ -69,6 +70,30 @@ void DisassemblyPass::loadImpl(AnalysisPassResult& Result, const gtirb::Context&
         Options.push_back("no-cfi-directives");
         relations::insert(*Program, "option", Options);
     }
+
+    PeRuntimeFunctions.clear();
+    if(Program)
+    {
+        if(const souffle::Relation *Relation =
+               Program->getRelation("pe_runtime_function"))
+        {
+            PeRuntimeFunctions.reserve(Relation->size());
+            for(auto &Tuple : *Relation)
+            {
+                souffle::RamUnsigned BeginAddress, EndAddress;
+                Tuple >> BeginAddress >> EndAddress;
+                const uint64_t Begin = static_cast<uint64_t>(BeginAddress);
+                const uint64_t End = static_cast<uint64_t>(EndAddress);
+                if(Begin < End)
+                    PeRuntimeFunctions.emplace_back(Begin, End);
+            }
+            std::sort(PeRuntimeFunctions.begin(), PeRuntimeFunctions.end());
+            PeRuntimeFunctions.erase(
+                std::unique(PeRuntimeFunctions.begin(),
+                            PeRuntimeFunctions.end()),
+                PeRuntimeFunctions.end());
+        }
+    }
 }
 
 void DisassemblyPass::transformImpl(AnalysisPassResult& Result, gtirb::Context& Context,
@@ -83,7 +108,8 @@ void DisassemblyPass::transformImpl(AnalysisPassResult& Result, gtirb::Context& 
         return;
     }
 
-    disassembleModule(Context, Module, *Program, SelfDiagnose);
+    disassembleModule(Context, Module, *Program, SelfDiagnose,
+                      PeRuntimeFunctions);
     performSanityChecks(Result, *Program, SelfDiagnose, IgnoreErrors);
 }
 

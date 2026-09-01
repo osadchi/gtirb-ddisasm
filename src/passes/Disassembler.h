@@ -26,10 +26,15 @@
 
 #include <gtirb/gtirb.hpp>
 
+#include <cstdint>
+#include <utility>
+#include <vector>
+
 #include "AnalysisPass.h"
 
 void disassembleModule(gtirb::Context &context, gtirb::Module &module,
-                       souffle::SouffleProgram &Program, bool selfDiagnose);
+                       souffle::SouffleProgram &Program, bool selfDiagnose,
+                       const std::vector<std::pair<uint64_t, uint64_t>> &PeRuntimeFunctions);
 void recoverPeHighlowExpressions(gtirb::Module &Module);
 void normalizeSplitPeHighlowDataBlocks(gtirb::Context &Context, gtirb::Module &Module);
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

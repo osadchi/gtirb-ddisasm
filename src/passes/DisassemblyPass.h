@@ -75,6 +75,7 @@ private:
     std::vector<std::string> ProbeRelations;
     std::string ProbeOutput;
     bool ProbeInputOnly = false;
+    std::vector<std::pair<uint64_t, uint64_t>> PeRuntimeFunctions;
 
     void analyzeImpl(AnalysisPassResult& Result, const gtirb::Module& Module) override;
     void writeProbeRelations();

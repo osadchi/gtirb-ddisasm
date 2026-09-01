@@ -3317,6 +3317,1229 @@ void recoverAnalyzerFunctionFallthroughBlocks(gtirb::Context &Context,
                   << " analyzer intra-function fallthrough blocks as code\n";
 }
 
+// Recursive descent can leave a real x64 fallthrough path in a DataBlock.
+// That becomes a functional defect after reassembly when a raw PC-relative
+// operand's source and target move by different amounts. Recover this case
+// from native PE evidence only: a completely decoded contiguous CodeBlock
+// chain ends in a conditional branch back to the chain's start, so the
+// following byte is a proven executable fallthrough, and a unique
+// IMAGE_RUNTIME_FUNCTION_ENTRY bounds recursive decoding. A chain is needed
+// because calls split an otherwise contiguous loop into adjacent CodeBlocks.
+// Same-section operands remain data and use a link-stable symbol difference.
+// Cross-section operands become exact instruction-sized CodeBlocks so MASM
+// emits a real REL32 relocation. No target block, boundary, or byte is
+// invented.
+struct NativePeX64LoopFallthroughCodeInstruction
+{
+    uint64_t Address;
+    uint64_t Size;
+    std::optional<uint64_t> Function;
+};
+
+void recoverNativePeX64LoopFallthroughPcRelativeCode(
+    gtirb::Context &Context, gtirb::Module &Module, souffle::SouffleProgram &Program,
+    const std::vector<std::pair<uint64_t, uint64_t>> &PeRuntimeFunctions,
+    std::vector<NativePeX64LoopFallthroughCodeInstruction> &LateCodeInstructions,
+    std::set<gtirb::UUID> &NativeTargetSymbols)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE || Module.getISA() != gtirb::ISA::X64)
+        return;
+
+    struct RuntimeRange
+    {
+        uint64_t Begin;
+        uint64_t End;
+    };
+    std::vector<RuntimeRange> RuntimeRanges;
+    RuntimeRanges.reserve(PeRuntimeFunctions.size());
+    for(const auto &[Begin, End] : PeRuntimeFunctions)
+        if(Begin < End)
+            RuntimeRanges.push_back({Begin, End});
+    std::sort(RuntimeRanges.begin(), RuntimeRanges.end(),
+              [](const RuntimeRange &Left, const RuntimeRange &Right)
+              { return std::tie(Left.Begin, Left.End) < std::tie(Right.Begin, Right.End); });
+    if(RuntimeRanges.empty())
+        return;
+
+    std::map<uint64_t, uint64_t> FunctionByBlock;
+    std::set<uint64_t> AmbiguousFunctionBlocks;
+    if(souffle::Relation *InFunction = Program.getRelation("function_inference.in_function"))
+    {
+        for(auto &Tuple : *InFunction)
+        {
+            gtirb::Addr BlockAddress, FunctionAddress;
+            Tuple >> BlockAddress >> FunctionAddress;
+            const uint64_t Block = static_cast<uint64_t>(BlockAddress);
+            const uint64_t Function = static_cast<uint64_t>(FunctionAddress);
+            auto [It, Inserted] = FunctionByBlock.emplace(Block, Function);
+            if(!Inserted && It->second != Function)
+                AmbiguousFunctionBlocks.insert(Block);
+        }
+    }
+
+    csh Handle = 0;
+    if(cs_open(CS_ARCH_X86, CS_MODE_64, &Handle) != CS_ERR_OK)
+    {
+        std::cerr << "Native PE x64 loop-fallthrough recovery: "
+                     "Capstone unavailable\n";
+        return;
+    }
+    cs_option(Handle, CS_OPT_DETAIL, CS_OPT_ON);
+    const ModuleByteReader Reader(Module);
+
+    // Module's address indexes may retain nodes from detached intervals while
+    // the disassembly graph is being rebuilt.  Only intervals reachable from
+    // a Section are serialized, so every proof and mutation in this recovery
+    // must use that same ownership boundary.
+    std::set<const gtirb::ByteInterval *> AttachedIntervals;
+    for(const gtirb::Section &Section : Module.sections())
+        for(const gtirb::ByteInterval &Interval : Section.byte_intervals())
+            AttachedIntervals.insert(&Interval);
+    auto IsAttachedInterval = [&](const gtirb::ByteInterval *Interval)
+    {
+        return Interval && AttachedIntervals.count(Interval) != 0;
+    };
+
+    constexpr size_t MaxCandidates = 10000;
+    constexpr size_t MaxInstructionsPerCandidate = 65536;
+    constexpr size_t MaxDecodedInstructions = 1000000;
+    constexpr uint64_t MaxRuntimeRangeSize = 1024 * 1024;
+
+    struct PcRelativeOperand
+    {
+        uint64_t Instruction;
+        uint64_t InstructionSize;
+        uint64_t Operand;
+        uint64_t OperandSize;
+        uint64_t Target;
+        gtirb::ByteInterval *Interval;
+        gtirb::DataBlock *Owner;
+        gtirb::Section *SourceSection;
+        bool DirectControl;
+        unsigned int InstructionId;
+        std::optional<uint64_t> Function;
+    };
+    struct DecodedInstruction
+    {
+        uint64_t Address;
+        uint64_t Size;
+        gtirb::ByteInterval *Interval;
+        gtirb::DataBlock *Owner;
+        std::optional<PcRelativeOperand> Operand;
+    };
+
+    auto IsExecutableInitialized = [](const gtirb::Section *Section)
+    {
+        return Section && Section->isFlagSet(gtirb::SectionFlag::Loaded)
+               && Section->isFlagSet(gtirb::SectionFlag::Initialized)
+               && Section->isFlagSet(gtirb::SectionFlag::Executable);
+    };
+    auto FindUniqueDataOwner = [&](uint64_t Address, uint64_t Size) -> gtirb::DataBlock *
+    {
+        gtirb::DataBlock *Owner = nullptr;
+        for(gtirb::DataBlock &Block : Module.findDataBlocksOn(gtirb::Addr(Address)))
+        {
+            if(!IsAttachedInterval(Block.getByteInterval()) || !Block.getAddress()
+               || Block.getSize() == 0)
+                continue;
+            const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+            if(Begin > Address || Address - Begin > Block.getSize()
+               || Size > Block.getSize() - (Address - Begin))
+                continue;
+            if(Owner && Owner != &Block)
+                return nullptr;
+            Owner = &Block;
+        }
+        return Owner;
+    };
+    auto HasCodeOverlap = [&](uint64_t Address, uint64_t Size)
+    {
+        for(uint64_t Byte = 0; Byte < Size; ++Byte)
+        {
+            for(const gtirb::CodeBlock &Block :
+                Module.findCodeBlocksOn(gtirb::Addr(Address + Byte)))
+            {
+                if(IsAttachedInterval(Block.getByteInterval()))
+                    return true;
+            }
+        }
+        return false;
+    };
+    auto UniqueSection = [&](uint64_t Address) -> gtirb::Section *
+    {
+        gtirb::Section *Result = nullptr;
+        for(gtirb::Section &Section : Module.findSectionsOn(gtirb::Addr(Address)))
+        {
+            if(Result && Result != &Section)
+                return nullptr;
+            Result = &Section;
+        }
+        return Result;
+    };
+    auto CheckedRelativeTarget = [](uint64_t Next, int64_t Displacement, uint64_t &Target)
+    {
+        if(Displacement >= 0)
+        {
+            const uint64_t Delta = static_cast<uint64_t>(Displacement);
+            if(Next > std::numeric_limits<uint64_t>::max() - Delta)
+                return false;
+            Target = Next + Delta;
+            return true;
+        }
+        const uint64_t Delta = static_cast<uint64_t>(-(Displacement + 1)) + 1;
+        if(Next < Delta)
+            return false;
+        Target = Next - Delta;
+        return true;
+    };
+    auto FindRuntimeRange = [&](uint64_t Address,
+                                uint64_t Fallthrough) -> std::optional<RuntimeRange>
+    {
+        std::optional<RuntimeRange> Best;
+        for(const RuntimeRange &Range : RuntimeRanges)
+        {
+            if(Range.Begin > Address)
+                break;
+            if(Address < Range.End && Fallthrough < Range.End
+               && Range.End - Range.Begin <= MaxRuntimeRangeSize
+               && (!Best || Range.End - Range.Begin < Best->End - Best->Begin))
+                Best = Range;
+        }
+        return Best;
+    };
+    auto HasExactPositiveCodeStart = [&](uint64_t Address)
+    {
+        for(const gtirb::CodeBlock &Block : Module.findCodeBlocksAt(gtirb::Addr(Address)))
+        {
+            if(IsAttachedInterval(Block.getByteInterval()) && Block.getAddress()
+               && Block.getSize() != 0
+               && static_cast<uint64_t>(*Block.getAddress()) == Address)
+                return true;
+        }
+        return false;
+    };
+    auto HasPositiveCodeCoverage = [&](uint64_t Address)
+    {
+        for(const gtirb::CodeBlock &Block : Module.findCodeBlocksOn(gtirb::Addr(Address)))
+        {
+            if(IsAttachedInterval(Block.getByteInterval()) && Block.getAddress()
+               && Block.getSize() != 0)
+                return true;
+        }
+        return false;
+    };
+    auto IsExactCodeInstructionBoundary = [&](uint64_t Address)
+    {
+        constexpr uint64_t MaxBoundaryProofBytes = 4096;
+        for(const gtirb::CodeBlock &Block : Module.findCodeBlocksOn(gtirb::Addr(Address)))
+        {
+            if(!IsAttachedInterval(Block.getByteInterval()) || !Block.getAddress()
+               || Block.getSize() == 0)
+                continue;
+            const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+            if(Begin == Address)
+                return true;
+            if(Begin > Address || Address - Begin >= Block.getSize()
+               || Address - Begin > MaxBoundaryProofBytes)
+                continue;
+            std::vector<uint8_t> Bytes(Address - Begin);
+            bool ReadComplete = true;
+            for(uint64_t Index = 0; Index < Address - Begin; ++Index)
+            {
+                const auto Byte = Reader.read(Begin + Index, 1);
+                if(!Byte)
+                {
+                    ReadComplete = false;
+                    break;
+                }
+                Bytes[Index] = static_cast<uint8_t>(*Byte);
+            }
+            if(!ReadComplete)
+                continue;
+            cs_insn *Decoded = nullptr;
+            const size_t Count = cs_disasm(Handle, Bytes.data(), Bytes.size(), Begin, 0, &Decoded);
+            uint64_t Cursor = Begin;
+            for(size_t Index = 0; Index < Count && Cursor < Address; ++Index)
+            {
+                if(Decoded[Index].address != Cursor || Decoded[Index].size == 0)
+                    break;
+                Cursor += Decoded[Index].size;
+            }
+            if(Decoded)
+                cs_free(Decoded, Count);
+            if(Cursor == Address)
+                return true;
+        }
+        return false;
+    };
+    auto DecodeCompleteCodeChain =
+        [&](uint64_t Begin, uint64_t End, uint64_t ExpectedBranch, uint64_t ExpectedTarget)
+    {
+        if(Begin >= End || End - Begin > 4096 || !HasExactPositiveCodeStart(Begin))
+            return false;
+        std::vector<uint8_t> Bytes(End - Begin);
+        for(uint64_t Index = 0; Index < End - Begin; ++Index)
+        {
+            if(!HasPositiveCodeCoverage(Begin + Index))
+                return false;
+            const auto Byte = Reader.read(Begin + Index, 1);
+            if(!Byte)
+                return false;
+            Bytes[Index] = static_cast<uint8_t>(*Byte);
+        }
+        cs_insn *Instructions = nullptr;
+        const size_t Count = cs_disasm(Handle, Bytes.data(), Bytes.size(), Begin, 0, &Instructions);
+        bool Complete = Count != 0;
+        uint64_t Cursor = Begin;
+        for(size_t Index = 0; Complete && Index < Count; ++Index)
+        {
+            const cs_insn &Instruction = Instructions[Index];
+            Complete = Instruction.address == Cursor && Instruction.size != 0
+                       && Instruction.size <= End - Cursor;
+            Cursor += Instruction.size;
+        }
+        if(Complete)
+        {
+            Complete = Cursor == End && Instructions[Count - 1].address == ExpectedBranch
+                       && Instructions[Count - 1].detail
+                       && cs_insn_group(Handle, &Instructions[Count - 1], CS_GRP_JUMP)
+                       && Instructions[Count - 1].id != X86_INS_JMP;
+            if(Complete)
+            {
+                const cs_x86 &X86 = Instructions[Count - 1].detail->x86;
+                Complete = X86.op_count != 0 && X86.operands[0].type == X86_OP_IMM
+                           && static_cast<uint64_t>(X86.operands[0].imm) == ExpectedTarget;
+            }
+        }
+        if(Instructions)
+            cs_free(Instructions, Count);
+        return Complete;
+    };
+
+    std::vector<const gtirb::CodeBlock *> CodeBlocks;
+    for(const gtirb::CodeBlock &Block : Module.code_blocks())
+        if(IsAttachedInterval(Block.getByteInterval()))
+            CodeBlocks.push_back(&Block);
+
+    std::map<uint64_t, DecodedInstruction> AcceptedInstructions;
+    std::map<uint64_t, PcRelativeOperand> AcceptedOperands;
+    std::set<uint64_t> AcceptedCandidates;
+    size_t CandidateCount = 0;
+    size_t RejectedCandidates = 0;
+    size_t DecodedCount = 0;
+    bool BudgetExceeded = false;
+
+    for(const gtirb::CodeBlock *Predecessor : CodeBlocks)
+    {
+        if(!Predecessor || !Predecessor->getAddress() || Predecessor->getSize() < 2
+           || !Predecessor->getByteInterval()
+           || !IsExecutableInitialized(Predecessor->getByteInterval()->getSection()))
+            continue;
+        const uint64_t Begin = static_cast<uint64_t>(*Predecessor->getAddress());
+        if(Begin > std::numeric_limits<uint64_t>::max() - Predecessor->getSize())
+            continue;
+        const uint64_t Fallthrough = Begin + Predecessor->getSize();
+        uint64_t BranchAddress = 0;
+        uint64_t LoopBegin = 0;
+        bool BackwardLoop = false;
+        const auto ShortOpcode = Reader.read(Fallthrough - 2, 1);
+        const auto ShortDisp = Reader.read(Fallthrough - 1, 1);
+        if(ShortOpcode && ShortDisp && *ShortOpcode >= 0x70 && *ShortOpcode <= 0x7f)
+        {
+            uint64_t Target = 0;
+            if(CheckedRelativeTarget(Fallthrough,
+                                     static_cast<int8_t>(static_cast<uint8_t>(*ShortDisp)), Target)
+               && Target < Fallthrough - 2)
+            {
+                BranchAddress = Fallthrough - 2;
+                LoopBegin = Target;
+                BackwardLoop = true;
+            }
+        }
+        if(!BackwardLoop && Predecessor->getSize() >= 6)
+        {
+            const auto Prefix = Reader.read(Fallthrough - 6, 1);
+            const auto NearOpcode = Reader.read(Fallthrough - 5, 1);
+            const auto NearDisp = Reader.read(Fallthrough - 4, 4);
+            if(Prefix && NearOpcode && NearDisp && *Prefix == 0x0f && *NearOpcode >= 0x80
+               && *NearOpcode <= 0x8f)
+            {
+                uint64_t Target = 0;
+                if(CheckedRelativeTarget(
+                       Fallthrough, static_cast<int32_t>(static_cast<uint32_t>(*NearDisp)), Target)
+                   && Target < Fallthrough - 6)
+                {
+                    BranchAddress = Fallthrough - 6;
+                    LoopBegin = Target;
+                    BackwardLoop = true;
+                }
+            }
+        }
+        constexpr uint64_t MaxLoopChainSize = 64;
+        if(!BackwardLoop || LoopBegin >= Fallthrough || Fallthrough - LoopBegin > MaxLoopChainSize
+           || HasCodeOverlap(Fallthrough, 1) || !FindUniqueDataOwner(Fallthrough, 1)
+           || !DecodeCompleteCodeChain(LoopBegin, Fallthrough, BranchAddress, LoopBegin))
+            continue;
+        const auto RuntimeRange = FindRuntimeRange(LoopBegin, Fallthrough);
+        if(!RuntimeRange)
+            continue;
+        if(++CandidateCount > MaxCandidates)
+        {
+            BudgetExceeded = true;
+            break;
+        }
+
+        std::optional<uint64_t> Function;
+        if(AmbiguousFunctionBlocks.count(LoopBegin) == 0)
+        {
+            if(auto It = FunctionByBlock.find(LoopBegin); It != FunctionByBlock.end())
+                Function = It->second;
+        }
+
+        std::map<uint64_t, DecodedInstruction> Instructions;
+        std::map<uint64_t, PcRelativeOperand> Operands;
+        std::vector<uint64_t> Pending{Fallthrough};
+        bool Rejected = false;
+        bool HasDirectCall = false;
+        bool HasCrossSectionRipMemory = false;
+        while(!Pending.empty() && !Rejected)
+        {
+            uint64_t Cursor = Pending.back();
+            Pending.pop_back();
+            while(Cursor < RuntimeRange->End)
+            {
+                if(Instructions.count(Cursor) != 0)
+                    break;
+                if(auto It = Instructions.upper_bound(Cursor); It != Instructions.begin())
+                {
+                    --It;
+                    if(It->first < Cursor && Cursor < It->first + It->second.Size)
+                    {
+                        Rejected = true;
+                        break;
+                    }
+                }
+                bool CodeAtCursor = false;
+                bool CodeInterior = false;
+                for(const gtirb::CodeBlock &Block : Module.findCodeBlocksOn(gtirb::Addr(Cursor)))
+                {
+                    if(!Block.getAddress() || Block.getSize() == 0)
+                        continue;
+                    if(static_cast<uint64_t>(*Block.getAddress()) == Cursor)
+                        CodeAtCursor = true;
+                    else
+                        CodeInterior = true;
+                }
+                if(CodeInterior)
+                {
+                    // CodeBlocks do not start at every instruction.  Accept
+                    // an interior edge only after independently decoding from
+                    // the owning block's start to this exact boundary.
+                    if(IsExactCodeInstructionBoundary(Cursor))
+                        break;
+                    Rejected = true;
+                    break;
+                }
+                if(CodeAtCursor)
+                    break;
+
+                const size_t Available =
+                    static_cast<size_t>(std::min<uint64_t>(15, RuntimeRange->End - Cursor));
+                std::array<uint8_t, 15> Bytes{};
+                size_t Read = 0;
+                for(; Read < Available; ++Read)
+                {
+                    const auto Byte = Reader.read(Cursor + Read, 1);
+                    if(!Byte)
+                        break;
+                    Bytes[Read] = static_cast<uint8_t>(*Byte);
+                }
+                cs_insn *Decoded = nullptr;
+                const size_t Count =
+                    Read == 0 ? 0 : cs_disasm(Handle, Bytes.data(), Read, Cursor, 1, &Decoded);
+                if(Count != 1 || !Decoded || !Decoded->detail || Decoded->address != Cursor
+                   || Decoded->size == 0 || Decoded->size > Read)
+                {
+                    if(Decoded)
+                        cs_free(Decoded, Count);
+                    Rejected = true;
+                    break;
+                }
+                if(++DecodedCount > MaxDecodedInstructions
+                   || Instructions.size() >= MaxInstructionsPerCandidate)
+                {
+                    cs_free(Decoded, Count);
+                    BudgetExceeded = true;
+                    Rejected = true;
+                    break;
+                }
+                gtirb::DataBlock *Owner = FindUniqueDataOwner(Cursor, Decoded->size);
+                if(!Owner || HasCodeOverlap(Cursor, Decoded->size) || !Owner->getByteInterval()
+                   || !IsExecutableInitialized(Owner->getByteInterval()->getSection()))
+                {
+                    cs_free(Decoded, Count);
+                    Rejected = true;
+                    break;
+                }
+
+                const uint64_t Next = Cursor + Decoded->size;
+                const bool IsCall = cs_insn_group(Handle, Decoded, CS_GRP_CALL);
+                const bool IsJump = cs_insn_group(Handle, Decoded, CS_GRP_JUMP);
+                const bool IsReturn = cs_insn_group(Handle, Decoded, CS_GRP_RET);
+                const bool IsBarrier = IsReturn || cs_insn_group(Handle, Decoded, CS_GRP_INT)
+                                       || Decoded->id == X86_INS_HLT || Decoded->id == X86_INS_UD2
+                                       || Decoded->id == X86_INS_SYSCALL
+                                       || Decoded->id == X86_INS_SYSENTER;
+                const cs_x86 &X86 = Decoded->detail->x86;
+                std::optional<uint64_t> DirectTarget;
+                std::optional<PcRelativeOperand> Operand;
+                if((IsCall || IsJump) && X86.op_count != 0 && X86.operands[0].type == X86_OP_IMM
+                   && (X86.encoding.imm_size == 1 || X86.encoding.imm_size == 4)
+                   && X86.encoding.imm_offset + X86.encoding.imm_size <= Decoded->size)
+                {
+                    DirectTarget = static_cast<uint64_t>(X86.operands[0].imm);
+                    if(X86.encoding.imm_size == 4 && Reader.mapped(*DirectTarget))
+                    {
+                        Operand = PcRelativeOperand{Cursor,
+                                                    Decoded->size,
+                                                    Cursor + X86.encoding.imm_offset,
+                                                    X86.encoding.imm_size,
+                                                    *DirectTarget,
+                                                    Owner->getByteInterval(),
+                                                    Owner,
+                                                    Owner->getByteInterval()->getSection(),
+                                                    true,
+                                                    Decoded->id,
+                                                    Function};
+                        HasDirectCall |= IsCall;
+                    }
+                }
+                for(uint8_t Index = 0; Index < X86.op_count; ++Index)
+                {
+                    const cs_x86_op &Op = X86.operands[Index];
+                    if(Op.type != X86_OP_MEM || Op.mem.base != X86_REG_RIP
+                       || X86.encoding.disp_size != 4
+                       || X86.encoding.disp_offset + 4 > Decoded->size)
+                        continue;
+                    uint64_t Target = 0;
+                    if(!CheckedRelativeTarget(Next, Op.mem.disp, Target) || !Reader.mapped(Target))
+                        continue;
+                    Operand = PcRelativeOperand{Cursor,
+                                                Decoded->size,
+                                                Cursor + X86.encoding.disp_offset,
+                                                4,
+                                                Target,
+                                                Owner->getByteInterval(),
+                                                Owner,
+                                                Owner->getByteInterval()->getSection(),
+                                                false,
+                                                Decoded->id,
+                                                Function};
+                    gtirb::Section *TargetSection = UniqueSection(Target);
+                    HasCrossSectionRipMemory |=
+                        TargetSection && TargetSection != Owner->getByteInterval()->getSection();
+                    break;
+                }
+
+                Instructions.emplace(
+                    Cursor, DecodedInstruction{Cursor, Decoded->size, Owner->getByteInterval(),
+                                               Owner, Operand});
+                if(Operand)
+                    Operands.emplace(Operand->Operand, *Operand);
+
+                const bool UnconditionalJump = IsJump && Decoded->id == X86_INS_JMP;
+                cs_free(Decoded, Count);
+                if(IsJump)
+                {
+                    if(DirectTarget && RuntimeRange->Begin <= *DirectTarget
+                       && *DirectTarget < RuntimeRange->End)
+                        Pending.push_back(*DirectTarget);
+                    if(UnconditionalJump || !DirectTarget)
+                        break;
+                }
+                if(IsBarrier || Next == RuntimeRange->End)
+                    break;
+                if(Next > RuntimeRange->End)
+                {
+                    Rejected = true;
+                    break;
+                }
+                Cursor = Next;
+            }
+        }
+        if(BudgetExceeded)
+            break;
+        // This conjunction describes the compiler-generated path present in
+        // both affected clients and rejects ordinary loop-adjacent data.
+        if(Rejected || Instructions.size() < 8 || !HasDirectCall || !HasCrossSectionRipMemory)
+        {
+            ++RejectedCandidates;
+            continue;
+        }
+
+        bool Conflict = false;
+        for(const auto &[Address, Instruction] : Instructions)
+        {
+            if(auto It = AcceptedInstructions.find(Address);
+               It != AcceptedInstructions.end()
+               && (It->second.Size != Instruction.Size
+                   || It->second.Interval != Instruction.Interval))
+            {
+                Conflict = true;
+                break;
+            }
+        }
+        if(Conflict)
+        {
+            ++RejectedCandidates;
+            continue;
+        }
+        AcceptedInstructions.insert(Instructions.begin(), Instructions.end());
+        AcceptedOperands.insert(Operands.begin(), Operands.end());
+        AcceptedCandidates.insert(Fallthrough);
+    }
+    cs_close(&Handle);
+
+    if(BudgetExceeded)
+    {
+        std::cerr << "Native PE x64 loop-fallthrough recovery: decode budget "
+                     "exceeded; no changes applied\n";
+        return;
+    }
+
+    std::map<uint64_t, PcRelativeOperand> PlannedOperands;
+    std::map<gtirb::DataBlock *, std::vector<std::pair<uint64_t, uint64_t>>> CodeSpansByOwner;
+    std::set<uint64_t> CodeInstructions;
+    size_t RejectedOperands = 0;
+    size_t ExistingOperands = 0;
+    for(const auto &[OperandAddress, Operand] : AcceptedOperands)
+    {
+        gtirb::Section *TargetSection = UniqueSection(Operand.Target);
+        if(Operand.OperandSize != 4 || !Operand.SourceSection || !TargetSection)
+        {
+            ++RejectedOperands;
+            continue;
+        }
+        if(!Operand.Interval || !Operand.Interval->getAddress())
+        {
+            ++RejectedOperands;
+            continue;
+        }
+        const uint64_t Offset =
+            OperandAddress - static_cast<uint64_t>(*Operand.Interval->getAddress());
+        if(!Operand.Interval->findSymbolicExpressionsAtOffset(Offset).empty())
+        {
+            ++ExistingOperands;
+            continue;
+        }
+        PlannedOperands.emplace(OperandAddress, Operand);
+        if(TargetSection != Operand.SourceSection)
+        {
+            CodeInstructions.insert(Operand.Instruction);
+            CodeSpansByOwner[Operand.Owner].push_back(
+                {Operand.Instruction, Operand.Instruction + Operand.InstructionSize});
+        }
+    }
+    if(PlannedOperands.empty())
+    {
+        if(CandidateCount != 0)
+            std::cerr << "INFO: Native PE x64 loop-fallthrough recovery: "
+                      << "candidates " << AcceptedCandidates.size() << '/' << CandidateCount
+                      << ", no relocatable operands\n";
+        return;
+    }
+
+    auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+    auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+    std::map<uint64_t, uint64_t> CodeAlignments;
+    for(auto &[Owner, Spans] : CodeSpansByOwner)
+    {
+        if(!Owner || !Owner->getAddress() || !Owner->getByteInterval())
+            continue;
+        std::sort(Spans.begin(), Spans.end());
+        Spans.erase(std::unique(Spans.begin(), Spans.end()), Spans.end());
+        const uint64_t Begin = static_cast<uint64_t>(*Owner->getAddress());
+        const uint64_t End = Begin + Owner->getSize();
+        uint64_t Cursor = Begin;
+        std::vector<std::pair<uint64_t, uint64_t>> Fragments;
+        for(const auto &[SpanBegin, SpanEnd] : Spans)
+        {
+            if(SpanBegin < Cursor || SpanEnd <= SpanBegin || SpanEnd > End)
+                continue;
+            if(Cursor < SpanBegin)
+                Fragments.push_back({Cursor, SpanBegin - Cursor});
+            Cursor = SpanEnd;
+        }
+        if(Cursor < End)
+            Fragments.push_back({Cursor, End - Cursor});
+
+        std::optional<std::string> Encoding;
+        std::optional<uint64_t> Alignment;
+        if(Encodings)
+        {
+            if(auto It = Encodings->find(Owner->getUUID()); It != Encodings->end())
+            {
+                Encoding = It->second;
+                Encodings->erase(It);
+            }
+        }
+        if(Alignments)
+        {
+            if(auto It = Alignments->find(Owner->getUUID()); It != Alignments->end())
+            {
+                Alignment = It->second;
+                Alignments->erase(It);
+            }
+        }
+        gtirb::ByteInterval *Interval = Owner->getByteInterval();
+        Interval->removeBlock(Owner);
+        for(const auto &[FragmentBegin, FragmentSize] : Fragments)
+        {
+            gtirb::DataBlock *Block = Interval->addBlock<gtirb::DataBlock>(
+                Context, FragmentBegin - static_cast<uint64_t>(*Interval->getAddress()),
+                FragmentSize);
+            if(Encoding && Encodings)
+                (*Encodings)[Block->getUUID()] = *Encoding;
+            if(Alignment && Alignments && FragmentBegin == Begin)
+                (*Alignments)[Block->getUUID()] = *Alignment;
+        }
+        if(Alignment && (Fragments.empty() || Fragments.front().first != Begin))
+            CodeAlignments.emplace(Spans.front().first, *Alignment);
+    }
+
+    std::map<uint64_t, gtirb::CodeBlock *> NewCodeBlocks;
+    for(uint64_t Address : CodeInstructions)
+    {
+        auto Instruction = AcceptedInstructions.find(Address);
+        if(Instruction == AcceptedInstructions.end() || Instruction->second.Size == 0)
+            continue;
+        if(!Instruction->second.Interval || !Instruction->second.Interval->getAddress())
+            continue;
+        gtirb::CodeBlock *Block = Instruction->second.Interval->addBlock<gtirb::CodeBlock>(
+            Context, Address - static_cast<uint64_t>(*Instruction->second.Interval->getAddress()),
+            Instruction->second.Size, gtirb::DecodeMode::Default);
+        NewCodeBlocks.emplace(Address, Block);
+        if(Alignments)
+        {
+            if(auto It = CodeAlignments.find(Address); It != CodeAlignments.end())
+                (*Alignments)[Block->getUUID()] = It->second;
+        }
+    }
+
+    if(souffle::Relation *InFunction = Program.getRelation("function_inference.in_function"))
+    {
+        for(const auto &[Address, Block] : NewCodeBlocks)
+        {
+            (void)Block;
+            std::optional<uint64_t> Function;
+            for(const auto &[OperandAddress, Operand] : PlannedOperands)
+            {
+                (void)OperandAddress;
+                if(Operand.Instruction == Address && Operand.Function)
+                {
+                    Function = Operand.Function;
+                    break;
+                }
+            }
+            if(!Function)
+                continue;
+            souffle::tuple Row(InFunction);
+            Row << gtirb::Addr(Address) << gtirb::Addr(*Function);
+            InFunction->insert(Row);
+        }
+    }
+
+    struct AnchorPlan
+    {
+        uint64_t SourceBase;
+        uint64_t TargetBase;
+        bool CrossSection;
+    };
+    std::map<uint64_t, AnchorPlan> Anchors;
+    std::set<uint64_t> RequiredSymbolAddresses;
+    auto FindOwnerBase = [&](uint64_t Address) -> std::optional<uint64_t>
+    {
+        std::optional<uint64_t> Best;
+        auto Inspect = [&](const auto &Blocks)
+        {
+            for(const auto &Block : Blocks)
+            {
+                if(!IsAttachedInterval(Block.getByteInterval()) || !Block.getAddress()
+                   || Block.getSize() == 0)
+                    continue;
+                const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+                if(Begin <= Address && Address - Begin < Block.getSize()
+                   && (!Best || Begin > *Best))
+                    Best = Begin;
+            }
+        };
+        Inspect(Module.findCodeBlocksOn(gtirb::Addr(Address)));
+        Inspect(Module.findDataBlocksOn(gtirb::Addr(Address)));
+        return Best;
+    };
+    for(auto It = PlannedOperands.begin(); It != PlannedOperands.end();)
+    {
+        const PcRelativeOperand &Operand = It->second;
+        const bool CrossSection = CodeInstructions.count(Operand.Instruction) != 0;
+        const auto TargetBase = FindOwnerBase(Operand.Target);
+        const auto SourceBase = CrossSection ? std::optional<uint64_t>(Operand.Instruction)
+                                             : FindOwnerBase(Operand.Instruction);
+        if(!TargetBase || !SourceBase)
+        {
+            ++RejectedOperands;
+            It = PlannedOperands.erase(It);
+            continue;
+        }
+        Anchors.emplace(It->first, AnchorPlan{*SourceBase, *TargetBase, CrossSection});
+        RequiredSymbolAddresses.insert(*TargetBase);
+        if(!CrossSection)
+            RequiredSymbolAddresses.insert(*SourceBase);
+        ++It;
+    }
+
+    // Dedicated global base symbols avoid local-label PROC scope and AtEnd
+    // ambiguity. connectSymbolsToBlocks binds them after all blocks exist.
+    std::map<uint64_t, gtirb::Symbol *> SymbolsAtAddress;
+    for(uint64_t Address : RequiredSymbolAddresses)
+    {
+        std::ostringstream BaseName;
+        BaseName << "L_" << std::hex << std::nouppercase << Address << "_native_pcrel";
+        std::string Name = BaseName.str();
+        uint64_t Suffix = 0;
+        while(Module.findSymbols(Name))
+        {
+            std::ostringstream Candidate;
+            Candidate << BaseName.str() << '_' << std::dec << ++Suffix;
+            Name = Candidate.str();
+        }
+        gtirb::Symbol *Symbol = Module.addSymbol(Context, gtirb::Addr(Address), Name);
+        SymbolsAtAddress.emplace(Address, Symbol);
+        if(Symbol)
+            NativeTargetSymbols.insert(Symbol->getUUID());
+    }
+
+    auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
+    if(!Sizes)
+    {
+        Module.addAuxData<gtirb::schema::SymbolicExpressionSizes>(
+            gtirb::schema::SymbolicExpressionSizes::Type{});
+        Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
+    }
+    auto *MasmBranches = Module.getAuxData<gtirb::schema::MasmPCRelativeBranches>();
+    if(!MasmBranches)
+    {
+        Module.addAuxData<gtirb::schema::MasmPCRelativeBranches>(
+            gtirb::schema::MasmPCRelativeBranches::Type{});
+        MasmBranches = Module.getAuxData<gtirb::schema::MasmPCRelativeBranches>();
+    }
+
+    size_t SameSectionExpressions = 0;
+    size_t CrossSectionInstructions = 0;
+    for(const auto &[OperandAddress, Operand] : PlannedOperands)
+    {
+        auto AnchorIt = Anchors.find(OperandAddress);
+        if(AnchorIt == Anchors.end() || !Operand.Interval || !Operand.Interval->getAddress())
+            continue;
+        const AnchorPlan &Plan = AnchorIt->second;
+        gtirb::Symbol *TargetSymbol = SymbolsAtAddress[Plan.TargetBase];
+        if(!TargetSymbol)
+        {
+            ++RejectedOperands;
+            continue;
+        }
+        const uint64_t Offset =
+            OperandAddress - static_cast<uint64_t>(*Operand.Interval->getAddress());
+        if(!Operand.Interval->findSymbolicExpressionsAtOffset(Offset).empty())
+        {
+            ++RejectedOperands;
+            continue;
+        }
+
+        const uint64_t TargetDelta = Operand.Target - Plan.TargetBase;
+        if(TargetDelta > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        {
+            ++RejectedOperands;
+            continue;
+        }
+        if(Plan.CrossSection)
+        {
+            const auto InstructionIt = AcceptedInstructions.find(Operand.Instruction);
+            if(InstructionIt == AcceptedInstructions.end()
+               || InstructionIt->second.Size != Operand.InstructionSize)
+            {
+                ++RejectedOperands;
+                continue;
+            }
+            Operand.Interval->addSymbolicExpression<gtirb::SymAddrConst>(
+                Offset, static_cast<int64_t>(TargetDelta), TargetSymbol,
+                gtirb::SymAttributeSet{gtirb::SymAttribute::PCREL});
+            // Record the exact instruction only after its expression was
+            // materialized successfully.  The earlier CodeInstructions set
+            // also contains plans whose target/source anchor validation can
+            // fail, so using it as the final atomicity list can validate a
+            // different instruction from the expression that survives.
+            LateCodeInstructions.push_back(
+                {Operand.Instruction, Operand.InstructionSize, Operand.Function});
+            ++CrossSectionInstructions;
+            if(MasmBranches && Operand.DirectControl)
+            {
+                const bool SupportedNearBranch =
+                    ((Operand.InstructionId == X86_INS_JNE || Operand.InstructionId == X86_INS_JE)
+                     && Operand.InstructionSize == 6)
+                    || (Operand.InstructionId == X86_INS_JMP && Operand.InstructionSize == 5);
+                if(SupportedNearBranch)
+                {
+                    (*MasmBranches)[gtirb::Offset(
+                        Operand.Interval->getUUID(),
+                        Operand.Instruction
+                            - static_cast<uint64_t>(*Operand.Interval->getAddress()))] = 4;
+                }
+            }
+        }
+        else
+        {
+            gtirb::Symbol *SourceSymbol = SymbolsAtAddress[Plan.SourceBase];
+            const uint64_t Next = Operand.Instruction + Operand.InstructionSize;
+            if(!SourceSymbol || Next < Plan.SourceBase
+               || Next - Plan.SourceBase
+                      > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+            {
+                ++RejectedOperands;
+                continue;
+            }
+            const int64_t RelativeAddend =
+                static_cast<int64_t>(TargetDelta) - static_cast<int64_t>(Next - Plan.SourceBase);
+            Operand.Interval->addSymbolicExpression<gtirb::SymAddrAddr>(
+                Offset, int64_t{1}, RelativeAddend, TargetSymbol, SourceSymbol,
+                gtirb::SymAttributeSet{gtirb::SymAttribute::PCREL});
+            ++SameSectionExpressions;
+        }
+        if(Sizes)
+            (*Sizes)[gtirb::Offset(Operand.Interval->getUUID(), Offset)] = 4;
+    }
+
+    std::cerr << "INFO: Native PE x64 loop-fallthrough recovery: candidates "
+              << AcceptedCandidates.size() << '/' << CandidateCount << ", decoded instructions "
+              << AcceptedInstructions.size() << ", same-section expressions "
+              << SameSectionExpressions << ", cross-section instructions "
+              << CrossSectionInstructions << ", rejected candidates " << RejectedCandidates
+              << ", rejected operands " << RejectedOperands << ", existing operands "
+              << ExistingOperands << '\n';
+}
+
+// The native detector above runs while the instruction and function relations
+// still exist. Revalidate the small set of proven cross-section instructions
+// after every later block-recovery pass, using the live final geometry rather
+// than stored DataBlock pointers. A PCREL SymAddrConst in a surviving DataBlock
+// is printed as an absolute DWORD by MASM, so accepting the expression without
+// accepting its instruction block is not atomic.
+void finalizeNativePeX64LoopFallthroughPcRelativeCode(
+    gtirb::Context &Context, gtirb::Module &Module, souffle::SouffleProgram &Program,
+    std::vector<NativePeX64LoopFallthroughCodeInstruction> Instructions,
+    bool RepairGeometry)
+{
+    if(Instructions.empty())
+        return;
+
+    std::sort(Instructions.begin(), Instructions.end(),
+              [](const auto &Left, const auto &Right)
+              {
+                  return std::tie(Left.Address, Left.Size, Left.Function)
+                         < std::tie(Right.Address, Right.Size, Right.Function);
+              });
+    Instructions.erase(std::unique(Instructions.begin(), Instructions.end(),
+                                   [](const auto &Left, const auto &Right)
+                                   {
+                                       return Left.Address == Right.Address
+                                              && Left.Size == Right.Size
+                                              && Left.Function == Right.Function;
+                                   }),
+                       Instructions.end());
+
+    auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+    auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+    souffle::Relation *InFunction = Program.getRelation("function_inference.in_function");
+    size_t Retained = 0;
+    size_t Recovered = 0;
+    size_t RejectedGeometry = 0;
+
+    for(const auto &Instruction : Instructions)
+    {
+        std::set<uint64_t> FunctionAddresses{Instruction.Address};
+        if(Instruction.Size == 0
+           || Instruction.Address > std::numeric_limits<uint64_t>::max() - Instruction.Size)
+        {
+            ++RejectedGeometry;
+            continue;
+        }
+        const uint64_t End = Instruction.Address + Instruction.Size;
+
+        // Query the ByteInterval child collections directly. Module's address
+        // index can still contain detached blocks after removePreviousModuleContent(),
+        // but detached nodes are not serialized and cannot make pprinter treat
+        // these bytes as code.
+        std::vector<gtirb::CodeBlock *> LiveCode;
+        std::vector<gtirb::DataBlock *> LiveData;
+        auto IntersectsInstruction = [&](uint64_t Begin, uint64_t Size)
+        {
+            return Size != 0 && Begin <= std::numeric_limits<uint64_t>::max() - Size
+                   && Begin < End && Instruction.Address < Begin + Size;
+        };
+        auto ContainsInstruction = [&](uint64_t Begin, uint64_t Size)
+        {
+            return Size != 0 && Begin <= Instruction.Address
+                   && Instruction.Address - Begin <= Size
+                   && Instruction.Size <= Size - (Instruction.Address - Begin);
+        };
+        auto CollectLiveGeometry = [&]
+        {
+            LiveCode.clear();
+            LiveData.clear();
+            for(gtirb::Section &Section : Module.sections())
+            {
+                for(gtirb::ByteInterval &Interval : Section.byte_intervals())
+                {
+                    for(gtirb::CodeBlock &Block : Interval.code_blocks())
+                    {
+                        if(Block.getAddress()
+                           && IntersectsInstruction(
+                               static_cast<uint64_t>(*Block.getAddress()), Block.getSize()))
+                        {
+                            LiveCode.push_back(&Block);
+                        }
+                    }
+                    for(gtirb::DataBlock &Block : Interval.data_blocks())
+                    {
+                        if(Block.getAddress()
+                           && IntersectsInstruction(
+                               static_cast<uint64_t>(*Block.getAddress()), Block.getSize()))
+                        {
+                            LiveData.push_back(&Block);
+                        }
+                    }
+                }
+            }
+        };
+        CollectLiveGeometry();
+
+        gtirb::CodeBlock *CompleteCode = nullptr;
+        bool AmbiguousCode = false;
+        for(gtirb::CodeBlock *Block : LiveCode)
+        {
+            const uint64_t Begin = static_cast<uint64_t>(*Block->getAddress());
+            if(!ContainsInstruction(Begin, Block->getSize()))
+            {
+                AmbiguousCode = true;
+                continue;
+            }
+            if(CompleteCode && CompleteCode != Block)
+                AmbiguousCode = true;
+            else
+                CompleteCode = Block;
+        }
+        const auto IsExactInstructionBlock = [&](const gtirb::CodeBlock *Block)
+        {
+            return Block && Block->getAddress()
+                   && static_cast<uint64_t>(*Block->getAddress()) == Instruction.Address
+                   && Block->getSize() == Instruction.Size;
+        };
+        if(IsExactInstructionBlock(CompleteCode) && !AmbiguousCode && LiveData.empty())
+        {
+            ++Retained;
+        }
+        else
+        {
+            if(AmbiguousCode || (!CompleteCode && !LiveCode.empty()) || !RepairGeometry)
+            {
+                ++RejectedGeometry;
+                continue;
+            }
+
+            gtirb::DataBlock *Owner = nullptr;
+            bool AmbiguousOwner = false;
+            for(gtirb::DataBlock *Block : LiveData)
+            {
+                const uint64_t Begin = static_cast<uint64_t>(*Block->getAddress());
+                if(!ContainsInstruction(Begin, Block->getSize()))
+                {
+                    AmbiguousOwner = true;
+                    continue;
+                }
+                if(Owner && Owner != Block)
+                    AmbiguousOwner = true;
+                else
+                    Owner = Block;
+            }
+            if(AmbiguousOwner || LiveData.size() > 1
+               || (!CompleteCode && LiveData.size() != 1)
+               || (Owner && (!Owner->getAddress() || !Owner->getByteInterval()
+                             || !Owner->getByteInterval()->getAddress())))
+            {
+                ++RejectedGeometry;
+                continue;
+            }
+
+            // A containing CodeBlock is not sufficient for pprinter. If bytes
+            // before the proven instruction cannot be decoded, pprinter emits
+            // the whole block as BYTE/DWORD data and turns the PCREL operand
+            // into an absolute ADDR32 relocation. Partition the block while
+            // functions, symbol referents, and the CFG are still address-based.
+            // The late validation call is deliberately non-mutating.
+            gtirb::ByteInterval *CodeInterval = nullptr;
+            uint64_t CodeBegin = 0;
+            uint64_t CodeEnd = 0;
+            gtirb::DecodeMode DecodeMode = gtirb::DecodeMode::Default;
+            std::optional<uint64_t> CodeAlignment;
+            if(CompleteCode && !IsExactInstructionBlock(CompleteCode))
+            {
+                CodeInterval = CompleteCode->getByteInterval();
+                if(!CompleteCode->getAddress() || !CodeInterval
+                   || !CodeInterval->getAddress())
+                {
+                    ++RejectedGeometry;
+                    continue;
+                }
+                CodeBegin = static_cast<uint64_t>(*CompleteCode->getAddress());
+                CodeEnd = CodeBegin + CompleteCode->getSize();
+                DecodeMode = CompleteCode->getDecodeMode();
+                // Splitting a block which already owns a symbol would require
+                // re-indexing that symbol. This recovery runs before
+                // connectSymbolsToBlocks(), so encountering one is an ordering
+                // violation and must fail without modifying geometry.
+                bool HasAttachedSymbol = false;
+                for(gtirb::Symbol &Symbol : Module.symbols())
+                {
+                    if(Symbol.getReferent<gtirb::CodeBlock>() == CompleteCode)
+                    {
+                        HasAttachedSymbol = true;
+                        break;
+                    }
+                }
+                if(HasAttachedSymbol)
+                {
+                    ++RejectedGeometry;
+                    continue;
+                }
+                if(Alignments)
+                {
+                    if(auto It = Alignments->find(CompleteCode->getUUID());
+                       It != Alignments->end())
+                        CodeAlignment = It->second;
+                }
+            }
+
+            gtirb::ByteInterval *DataInterval = Owner ? Owner->getByteInterval() : nullptr;
+            uint64_t OwnerBegin = 0;
+            uint64_t OwnerEnd = 0;
+            std::optional<std::string> Encoding;
+            std::optional<uint64_t> DataAlignment;
+            if(Owner)
+            {
+                OwnerBegin = static_cast<uint64_t>(*Owner->getAddress());
+                OwnerEnd = OwnerBegin + Owner->getSize();
+                if(Encodings)
+                {
+                    if(auto It = Encodings->find(Owner->getUUID()); It != Encodings->end())
+                        Encoding = It->second;
+                }
+                if(Alignments)
+                {
+                    if(auto It = Alignments->find(Owner->getUUID()); It != Alignments->end())
+                        DataAlignment = It->second;
+                }
+            }
+
+            if(Owner)
+            {
+                const uint64_t IntervalBegin =
+                    static_cast<uint64_t>(*DataInterval->getAddress());
+                if(Encodings)
+                    Encodings->erase(Owner->getUUID());
+                if(Alignments)
+                    Alignments->erase(Owner->getUUID());
+                DataInterval->removeBlock(Owner);
+                auto AddData = [&](uint64_t Begin, uint64_t Limit,
+                                   bool PreserveAlignment)
+                {
+                    if(Begin >= Limit)
+                        return;
+                    gtirb::DataBlock *Block = DataInterval->addBlock<gtirb::DataBlock>(
+                        Context, Begin - IntervalBegin, Limit - Begin);
+                    if(Encoding && Encodings)
+                        (*Encodings)[Block->getUUID()] = *Encoding;
+                    if(PreserveAlignment && DataAlignment && Alignments)
+                        (*Alignments)[Block->getUUID()] = *DataAlignment;
+                };
+                AddData(OwnerBegin, Instruction.Address, true);
+                AddData(End, OwnerEnd, false);
+            }
+
+            if(CompleteCode && !IsExactInstructionBlock(CompleteCode))
+            {
+                const uint64_t IntervalBegin =
+                    static_cast<uint64_t>(*CodeInterval->getAddress());
+                if(Alignments)
+                    Alignments->erase(CompleteCode->getUUID());
+                CodeInterval->removeBlock(CompleteCode);
+                auto AddCode = [&](uint64_t Begin, uint64_t Limit,
+                                   bool PreserveAlignment)
+                {
+                    if(Begin >= Limit)
+                        return;
+                    gtirb::CodeBlock *Block = CodeInterval->addBlock<gtirb::CodeBlock>(
+                        Context, Begin - IntervalBegin, Limit - Begin, DecodeMode);
+                    if(PreserveAlignment && CodeAlignment && Alignments)
+                        (*Alignments)[Block->getUUID()] = *CodeAlignment;
+                    FunctionAddresses.insert(Begin);
+                };
+                AddCode(CodeBegin, Instruction.Address, true);
+                AddCode(Instruction.Address, End, CodeBegin == Instruction.Address);
+                AddCode(End, CodeEnd, false);
+            }
+            else if(!CompleteCode)
+            {
+                gtirb::ByteInterval *Interval = DataInterval;
+                const uint64_t IntervalBegin =
+                    static_cast<uint64_t>(*Interval->getAddress());
+                gtirb::CodeBlock *Code = Interval->addBlock<gtirb::CodeBlock>(
+                    Context, Instruction.Address - IntervalBegin, Instruction.Size,
+                    gtirb::DecodeMode::Default);
+                if(Instruction.Address == OwnerBegin && DataAlignment && Alignments)
+                    (*Alignments)[Code->getUUID()] = *DataAlignment;
+            }
+
+            CollectLiveGeometry();
+            bool FinalCode = LiveCode.size() == 1
+                             && IsExactInstructionBlock(LiveCode.front());
+            if(!FinalCode || !LiveData.empty())
+            {
+                ++RejectedGeometry;
+                continue;
+            }
+            ++Recovered;
+        }
+
+        if(InFunction && Instruction.Function)
+        {
+            for(uint64_t Address : FunctionAddresses)
+            {
+                souffle::tuple Row(InFunction);
+                Row << gtirb::Addr(Address) << gtirb::Addr(*Instruction.Function);
+                InFunction->insert(Row);
+            }
+        }
+    }
+
+    std::cerr << "INFO: Finalized native PE x64 loop-fallthrough code: " << Recovered
+              << " recovered, " << Retained << " retained, " << RejectedGeometry
+              << " rejected geometry\n";
+    if(RejectedGeometry != 0)
+    {
+        throw std::runtime_error(
+            "native PE x64 loop-fallthrough expressions were not atomically represented as code");
+    }
+}
+
 // Materialize exact two-byte UD2 instructions which both analyzers decoded but
 // recursive descent retained as data.  The full-block equality requirement is
 // important: it prevents carving the byte pair out of a larger data object.
@@ -4828,8 +6051,11 @@ void markAnalyzerX64RedundantSegmentPrefixes(
 // require the complete instruction span to survive in one final code or data
 // block, and reuse an existing target/containing-block symbol as anchor.
 void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
-                                          gtirb::Module &Module,
-                                          souffle::SouffleProgram &Program)
+                                           gtirb::Module &Module,
+                                           souffle::SouffleProgram &Program,
+                                           const std::set<gtirb::UUID> &NativeTargetSymbols,
+                                           std::vector<NativePeX64LoopFallthroughCodeInstruction>
+                                               &NativeCodeInstructions)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
        || Module.getISA() != gtirb::ISA::X64)
@@ -5056,6 +6282,91 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
     };
 
     ModuleByteReader Reader(Module);
+    csh NativeInstructionHandle = 0;
+    const bool CanDecodeNativeInstruction =
+        cs_open(CS_ARCH_X86, CS_MODE_64, &NativeInstructionHandle) == CS_ERR_OK;
+    if(CanDecodeNativeInstruction)
+        cs_option(NativeInstructionHandle, CS_OPT_DETAIL, CS_OPT_ON);
+    std::set<uint64_t> NativeDataInstructionAddresses;
+    size_t NativeDataInstructions = 0;
+    const auto RecordNativeTargetDataInstruction =
+        [&](gtirb::ByteInterval &SourceInterval, uint64_t Instruction,
+            uint64_t InstructionSize, uint64_t Operand, int64_t Displacement,
+            uint64_t Target, const std::string &Kind, gtirb::Symbol *TargetSymbol)
+    {
+        if(!CanDecodeNativeInstruction || Kind != "data" || !TargetSymbol
+           || NativeTargetSymbols.count(TargetSymbol->getUUID()) == 0
+           || InstructionSize == 0 || InstructionSize > 15 || Operand < Instruction
+           || Operand - Instruction > InstructionSize
+           || 4 > InstructionSize - (Operand - Instruction)
+           || CompleteCodeSpan(gtirb::Addr(Instruction), InstructionSize))
+            return;
+
+        gtirb::Section *SourceSection = SourceInterval.getSection();
+        gtirb::ByteInterval *TargetInterval = TargetInstructionInterval(Target);
+        gtirb::Section *TargetSection = TargetInterval ? TargetInterval->getSection() : nullptr;
+        if(!SourceSection || !TargetSection || SourceSection == TargetSection
+           || !SourceSection->isFlagSet(gtirb::SectionFlag::Loaded)
+           || !SourceSection->isFlagSet(gtirb::SectionFlag::Initialized)
+           || !SourceSection->isFlagSet(gtirb::SectionFlag::Executable))
+            return;
+
+        gtirb::DataBlock *Owner = nullptr;
+        for(gtirb::DataBlock &Block :
+            Module.findDataBlocksOn(gtirb::Addr(Instruction)))
+        {
+            if(!Block.getAddress() || Block.getSize() == 0
+               || Block.getByteInterval() != &SourceInterval)
+                continue;
+            const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+            if(Begin > Instruction || Instruction - Begin > Block.getSize()
+               || InstructionSize > Block.getSize() - (Instruction - Begin))
+                continue;
+            if(Owner && Owner != &Block)
+                return;
+            Owner = &Block;
+        }
+        if(!Owner)
+            return;
+
+        std::array<uint8_t, 15> Bytes{};
+        for(uint64_t Index = 0; Index < InstructionSize; ++Index)
+        {
+            const auto Byte = Reader.read(Instruction + Index, 1);
+            if(!Byte)
+                return;
+            Bytes[Index] = static_cast<uint8_t>(*Byte);
+        }
+        cs_insn *Decoded = nullptr;
+        const size_t Count = cs_disasm(NativeInstructionHandle, Bytes.data(),
+                                       InstructionSize, Instruction, 1, &Decoded);
+        bool Proven = Count == 1 && Decoded && Decoded->detail
+                   && Decoded->address == Instruction
+                   && Decoded->size == InstructionSize;
+        size_t MatchingOperands = 0;
+        if(Proven)
+        {
+            const cs_x86 &X86 = Decoded->detail->x86;
+            for(uint8_t Index = 0; Index < X86.op_count; ++Index)
+            {
+                const cs_x86_op &Op = X86.operands[Index];
+                if(Op.type == X86_OP_MEM && Op.mem.base == X86_REG_RIP
+                   && X86.encoding.disp_size == 4
+                   && X86.encoding.disp_offset == Operand - Instruction
+                   && Op.mem.disp == Displacement)
+                    ++MatchingOperands;
+            }
+            Proven = MatchingOperands == 1;
+        }
+        if(Decoded)
+            cs_free(Decoded, Count);
+        if(!Proven || !NativeDataInstructionAddresses.insert(Instruction).second)
+            return;
+
+        NativeCodeInstructions.push_back(
+            {Instruction, InstructionSize, std::nullopt});
+        ++NativeDataInstructions;
+    };
     size_t Recovered = 0;
     size_t MarkedBranches = 0;
     auto *MasmBranches =
@@ -5453,6 +6764,9 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
                     MarkExactBranch();
                     ++ExistingExactBranches;
                 }
+                RecordNativeTargetDataInstruction(
+                    ByteInterval, Instruction, InstructionSize, Operand,
+                    Displacement, Target, Kind, ExistingAnchor);
             }
             else if(ExactBranch)
                 ++ConflictingBranches;
@@ -5480,6 +6794,9 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
             (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = OperandSize;
         Existing.insert(Operand);
         ++Recovered;
+        RecordNativeTargetDataInstruction(
+            ByteInterval, Instruction, InstructionSize, Operand,
+            Displacement, Target, Kind, TargetAnchor->Symbol);
         MarkExactBranch();
     }
 
@@ -5691,9 +7008,13 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
         }
     }
 
+    if(NativeInstructionHandle != 0)
+        cs_close(&NativeInstructionHandle);
+
     if(Recovered != 0 || MarkedBranches != 0 || ExistingExactBranches != 0
        || Rel32Candidates != 0 || RewrittenRelativeDataOperands != 0
-       || ReboundExactBranches != 0 || ConflictingBranches != 0)
+       || ReboundExactBranches != 0 || ConflictingBranches != 0
+       || NativeDataInstructions != 0)
         std::cerr << "INFO: Analyzer-confirmed PE32+ PC-relative operands: added "
                   << Recovered << ", existing exact branches "
                   << ExistingExactBranches << ", exact-width branches "
@@ -5708,10 +7029,11 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
                   << ", rel32 rejects conflict/bytes/geometry/expression/anchor "
                   << Rel32RejectedConflicts << '/' << Rel32RejectedBytes
                   << '/' << Rel32RejectedGeometry << '/'
-                  << Rel32RejectedExpression << '/' << Rel32RejectedAnchor
-                  << ", rebound exact branches "
-                  << ReboundExactBranches << ", conflicting branches "
-                  << ConflictingBranches << "\n";
+                   << Rel32RejectedExpression << '/' << Rel32RejectedAnchor
+                   << ", rebound exact branches "
+                   << ReboundExactBranches << ", conflicting branches "
+                   << ConflictingBranches << ", native-target data instructions "
+                   << NativeDataInstructions << "\n";
 }
 
 // MASM rejects an indexed memory expression whose IMAGEREL anchor is typed as
@@ -9416,7 +10738,8 @@ void removePreviousModuleContent(gtirb::Module &Module)
     }
 }
 void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
-                       souffle::SouffleProgram &Program, bool SelfDiagnose)
+                       souffle::SouffleProgram &Program, bool SelfDiagnose,
+                       const std::vector<std::pair<uint64_t, uint64_t>> &PeRuntimeFunctions)
 {
     TransformStageTimer TotalTimer("disassembleModule");
     removeSectionSymbols(Context, Module);
@@ -9461,6 +10784,13 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
          "bss_section"});
     buildAlignments(Module, Program);
     purgeRelations(Program, {"alignment"});
+    std::vector<NativePeX64LoopFallthroughCodeInstruction>
+        NativeLoopFallthroughCodeInstructions;
+    std::set<gtirb::UUID> NativeLoopFallthroughTargetSymbols;
+    recoverNativePeX64LoopFallthroughPcRelativeCode(
+        Context, Module, Program, PeRuntimeFunctions,
+        NativeLoopFallthroughCodeInstructions,
+        NativeLoopFallthroughTargetSymbols);
     buildCodeSymbolicInformation(Module, Program);
     purgeRelations(Program,
                    {"code_in_refined_block", "symbolic_expr",
@@ -9475,6 +10805,8 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     recoverAnalyzerUd2Blocks(Context, Module, Program);
     recoverIdaCallFallthroughResynchronizations(Context, Module, Program);
     recoverIdaRel32TerminatedCodeBlocks(Context, Module, Program);
+    finalizeNativePeX64LoopFallthroughPcRelativeCode(
+        Context, Module, Program, NativeLoopFallthroughCodeInstructions, true);
     buildCfiDirectives(Module, Program);
     // Do not preserve PE SafeSEH as linker-generated symbols.  The MASM
     // printer represents a non-empty table with .SAFESEH directives plus
@@ -9493,7 +10825,11 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     recoverAnalyzerTrailingBssOperands(Module, Program);
     repairMismatchedPeHighlowExpressions(Module);
     removeUnrelocatedWritableDataExpressions(Module);
-    recoverAnalyzerX64PcRelativeOperands(Context, Module, Program);
+    recoverAnalyzerX64PcRelativeOperands(
+        Context, Module, Program, NativeLoopFallthroughTargetSymbols,
+        NativeLoopFallthroughCodeInstructions);
+    finalizeNativePeX64LoopFallthroughPcRelativeCode(
+        Context, Module, Program, NativeLoopFallthroughCodeInstructions, true);
     // Analyzer-confirmed E8/E9 operands are PC-relative and therefore do not
     // carry PE HIGHLOW relocations.  Restore them only after pruning plain
     // absolute expressions from data blocks, otherwise the pruning pass can
@@ -9515,6 +10851,15 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     }
     materializePeRuntimeTargetAnchors(Context, Module, Program);
     materializePeExceptionRvaExpressions(Context, Module, Program);
+    // Several late PE materializers intentionally add transparent aliases and
+    // expressions after functions and the CFG are built.  Revalidate the
+    // detector's tiny exact list against the geometry which will actually be
+    // serialized.  This second call is idempotent when the instruction block
+    // survived and atomically repairs only a surviving DataBlock owner when
+    // it did not.
+    finalizeNativePeX64LoopFallthroughPcRelativeCode(
+        Context, Module, Program,
+        std::move(NativeLoopFallthroughCodeInstructions), false);
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

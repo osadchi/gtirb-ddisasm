@@ -84,6 +84,14 @@
 .decl analyzer_missing_strong_flow_block(Block:address,Size:unsigned)
 .output analyzer_missing_strong_flow_block
 
+// A live instruction can store the entry of a callback/factory whose first
+// basic block lost interval selection to data.  Treat that target as code only
+// when the encoded immediate is the exact analyzer DATA xref and the target
+// block itself contains a byte-validated direct call to an analyzer function
+// entry.  This is independent address and control-flow evidence; either half
+// alone is intentionally insufficient for retyping bytes.
+.decl analyzer_address_taken_call_block(Block:address,Size:unsigned)
+
 .decl analyzer_missing_procedure_instruction(EA:address,Size:unsigned)
 .output analyzer_missing_procedure_instruction
 
@@ -546,6 +554,30 @@ analyzer_strong_flow_block(Block,Size):-
     analyzer_pointer_table_flow_block(Root,Block,Size),
     analyzer_pointer_table_flow_has_call(Root),
     !analyzer_pointer_table_flow_has_pointer_overlap(Root).
+
+analyzer_address_taken_call_block(Block,Size):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    analyzer_code_block(Block,Size),
+    analyzer_data_xref(Source,Block),
+    code_in_refined_block(Source,_),
+    instruction_get_operation(Source,"MOV"),
+    instruction_get_op(Source,DestinationOperand,Destination),
+    op_indirect(Destination,_,_,_,_,_,_),
+    instruction_get_op(Source,ImmediateOperand,Op),
+    op_immediate(Op,Value,_),
+    DestinationOperand != ImmediateOperand,
+    Block = as(Value,address),
+    instruction_immediate_offset(Source,ImmediateOperand,_,4),
+    analyzer_rel32_operand(CallOperand,Target,"call"),
+    Block <= CallOperand,
+    CallOperand + 4 <= Block + Size,
+    analyzer_function_entry(Target),
+    !analyzer_jump_table_entry_start(Block),
+    !refined_block(Block).
+
+analyzer_strong_flow_block(Block,Size):-
+    analyzer_address_taken_call_block(Block,Size).
 
 analyzer_missing_strong_flow_block(Block,Size):-
     analyzer_strong_flow_block(Block,Size),

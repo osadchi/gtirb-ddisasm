@@ -3055,8 +3055,9 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
 // jump/fallthrough edges, never calls.  Process address-contiguous graph runs
 // atomically so an accidental surviving instruction which crosses an analyzer
 // block boundary cannot prevent recovery of the surrounding real code.
-void recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Module,
-                                     souffle::SouffleProgram &Program)
+std::vector<std::pair<uint64_t, uint64_t>>
+recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Module,
+                                souffle::SouffleProgram &Program)
 {
     struct AnalyzerBlock
     {
@@ -3091,6 +3092,7 @@ void recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Mod
     auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
     size_t RecoveredBlocks = 0;
     size_t SkippedRuns = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> RecoveredRanges;
     for(size_t First = 0; First < Blocks.size();)
     {
         size_t Last = First + 1;
@@ -3275,6 +3277,7 @@ void recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Mod
             }
         }
         RecoveredBlocks += Last - First;
+        RecoveredRanges.emplace_back(RunBegin, RunEnd);
         First = Last;
     }
     if(RecoveredBlocks != 0 || SkippedRuns != 0)
@@ -3283,6 +3286,7 @@ void recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Mod
                   << " strong-flow analyzer blocks as code; skipped " << SkippedRuns
                   << " incomplete runs\n";
     }
+    return RecoveredRanges;
 }
 
 // Recover a run that recursive descent left as data even though every
@@ -6479,6 +6483,8 @@ void markAnalyzerX64RedundantSegmentPrefixes(
 void recoverAnalyzerPePcRelativeOperands(gtirb::Context &Context,
                                           gtirb::Module &Module,
                                           souffle::SouffleProgram &Program,
+                                          const std::vector<std::pair<uint64_t, uint64_t>>
+                                              &RecoveredStrongFlowRanges,
                                           const std::set<gtirb::UUID> &NativeTargetSymbols,
                                           std::vector<NativePeX64LoopFallthroughCodeInstruction>
                                               &NativeCodeInstructions)
@@ -6946,6 +6952,19 @@ void recoverAnalyzerPePcRelativeOperands(gtirb::Context &Context,
     size_t Rel32RejectedAnchor = 0;
     size_t ReboundExactBranches = 0;
     size_t ConflictingBranches = 0;
+    size_t RemovedOverlappingExpressions = 0;
+    auto *ExpressionSizes =
+        Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>();
+    const auto IsRecoveredStrongFlowInstruction =
+        [&](uint64_t Instruction, uint64_t InstructionSize) {
+            for(const auto &[Begin, End] : RecoveredStrongFlowRanges)
+            {
+                if(Begin <= Instruction && Instruction <= End
+                   && InstructionSize <= End - Instruction)
+                    return true;
+            }
+            return false;
+        };
     if(MasmOffsets)
     {
         for(const auto &[SymbolUuid, Definition] : *MasmOffsets)
@@ -7365,6 +7384,46 @@ void recoverAnalyzerPePcRelativeOperands(gtirb::Context &Context,
                   > *ByteInterval.getAddress() + ByteInterval.getSize())
             continue;
         const uint64_t Offset = Operand - static_cast<uint64_t>(*ByteInterval.getAddress());
+
+        // A block recovered as code can expose an older scalar expression
+        // which was inferred while these bytes were still data.  An exact
+        // analyzer branch has already passed instruction-boundary, opcode,
+        // displacement, target, and raw-byte validation above, so no other
+        // expression may overlap its encoded operand.  Remove only a
+        // differently-started overlap; an expression at the exact operand is
+        // handled by the normal semantic equality checks below.
+        if(ExactBranch && ExpressionSizes
+           && IsRecoveredStrongFlowInstruction(Instruction, InstructionSize))
+        {
+            const uint64_t ScanBegin = Offset > 8 ? Offset - 8 : 0;
+            std::vector<uint64_t> StaleOffsets;
+            for(auto Expression : ByteInterval.findSymbolicExpressionsAtOffset(
+                    ScanBegin, Offset + OperandSize))
+            {
+                const uint64_t ExpressionOffset = Expression.getOffset();
+                if(ExpressionOffset == Offset)
+                    continue;
+                const auto SizeIt = ExpressionSizes->find(
+                    gtirb::Offset(ByteInterval.getUUID(), ExpressionOffset));
+                if(SizeIt == ExpressionSizes->end() || SizeIt->second == 0
+                   || ExpressionOffset
+                          > std::numeric_limits<uint64_t>::max() - SizeIt->second)
+                    continue;
+                const uint64_t ExpressionEnd = ExpressionOffset + SizeIt->second;
+                if(ExpressionOffset < Offset + OperandSize
+                   && Offset < ExpressionEnd)
+                    StaleOffsets.push_back(ExpressionOffset);
+            }
+            for(uint64_t ExpressionOffset : StaleOffsets)
+            {
+                ByteInterval.removeSymbolicExpression(ExpressionOffset);
+                ExpressionSizes->erase(
+                    gtirb::Offset(ByteInterval.getUUID(), ExpressionOffset));
+                Existing.erase(static_cast<uint64_t>(*ByteInterval.getAddress())
+                               + ExpressionOffset);
+                ++RemovedOverlappingExpressions;
+            }
+        }
         const auto MarkExactBranch = [&]() {
             // The installed MASM pprinter consumes width markers only for
             // JNE, JE, and JMP. Other exact Jcc still receive a symbolic
@@ -7698,7 +7757,7 @@ void recoverAnalyzerPePcRelativeOperands(gtirb::Context &Context,
     if(Recovered != 0 || MarkedBranches != 0 || ExistingExactBranches != 0
        || Rel32Candidates != 0 || RewrittenRelativeDataOperands != 0
        || ReboundExactBranches != 0 || ConflictingBranches != 0
-       || NativeDataInstructions != 0)
+       || NativeDataInstructions != 0 || RemovedOverlappingExpressions != 0)
         std::cerr << "INFO: Analyzer-confirmed PE PC-relative operands: added "
                   << Recovered << ", existing exact branches "
                   << ExistingExactBranches << ", exact-width branches "
@@ -7721,7 +7780,9 @@ void recoverAnalyzerPePcRelativeOperands(gtirb::Context &Context,
                    << Rel32RejectedExpression << '/' << Rel32RejectedAnchor
                    << ", rebound exact branches "
                    << ReboundExactBranches << ", conflicting branches "
-                   << ConflictingBranches << ", native-target data instructions "
+                   << ConflictingBranches << ", removed overlapping expressions "
+                   << RemovedOverlappingExpressions
+                   << ", native-target data instructions "
                    << NativeDataInstructions << "\n";
 }
 
@@ -11647,7 +11708,8 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                     "symbolic_expr_symbol_minus_symbol", "symbolic_expr_attribute", "op_immediate",
                     "op_indirect", "instruction"});
     retypeDelphiMetadataBlocks(Context, Module, Program);
-    recoverAnalyzerStrongFlowBlocks(Context, Module, Program);
+    const auto RecoveredAnalyzerStrongFlowRanges =
+        recoverAnalyzerStrongFlowBlocks(Context, Module, Program);
     recoverAnalyzerMissingFunctions(Context, Module, Program);
     recoverAnalyzerCodeDataIslands(Context, Module, Program);
     recoverAnalyzerConsensusDataRuns(Context, Module, Program);
@@ -11676,7 +11738,8 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     repairMismatchedPeHighlowExpressions(Module);
     removeUnrelocatedWritableDataExpressions(Module);
     recoverAnalyzerPePcRelativeOperands(
-        Context, Module, Program, NativeLoopFallthroughTargetSymbols,
+        Context, Module, Program, RecoveredAnalyzerStrongFlowRanges,
+        NativeLoopFallthroughTargetSymbols,
         NativeLoopFallthroughCodeInstructions);
     finalizeNativePeX64LoopFallthroughPcRelativeCode(
         Context, Module, Program, NativeLoopFallthroughCodeInstructions, true);

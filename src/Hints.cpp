@@ -2551,12 +2551,16 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                            && UpperBytes.rfind("0F85", 0) == 0)
                             Kind = "jne32";
                         else if(ExactInstructionTarget && InstructionSize == 6
-                                && MatchOffset == 2
-                                && UpperBytes.rfind("0F84", 0) == 0)
+                                 && MatchOffset == 2
+                                 && UpperBytes.rfind("0F84", 0) == 0)
                             Kind = "je32";
+                        else if(ExactInstructionTarget && InstructionSize == 6
+                                && MatchOffset == 2
+                                && UpperBytes.rfind("0F8", 0) == 0)
+                            Kind = "jcc32";
                         else if(ExactInstructionTarget && InstructionSize == 5
-                                && MatchOffset == 1
-                                && UpperBytes.rfind("E9", 0) == 0)
+                                 && MatchOffset == 1
+                                 && UpperBytes.rfind("E9", 0) == 0)
                             Kind = "jmp32";
                         else
                             Kind = "jump";
@@ -2589,6 +2593,8 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                 Kind = "jne8";
             else if(UpperBytes.rfind("74", 0) == 0)
                 Kind = "je8";
+            else if(UpperBytes[0] == '7')
+                Kind = "jcc8";
             else if(UpperBytes.rfind("EB", 0) == 0)
                 Kind = "jmp8";
             const int64_t Displacement = static_cast<int64_t>(Target)

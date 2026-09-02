@@ -6044,21 +6044,23 @@ void markAnalyzerX64RedundantSegmentPrefixes(
                   << "\n";
 }
 
-// Restore analyzer-confirmed PE32+ PC-relative operands without changing the
+// Restore analyzer-confirmed PE PC-relative operands without changing the
 // final code/data partition.  The Hints loader publishes a candidate only
 // when one unique DWORD in the exact instruction bytes equals
 // target-next_instruction.  Recheck that arithmetic against the original PE,
 // require the complete instruction span to survive in one final code or data
 // block, and reuse an existing target/containing-block symbol as anchor.
-void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
-                                           gtirb::Module &Module,
-                                           souffle::SouffleProgram &Program,
-                                           const std::set<gtirb::UUID> &NativeTargetSymbols,
-                                           std::vector<NativePeX64LoopFallthroughCodeInstruction>
-                                               &NativeCodeInstructions)
+void recoverAnalyzerPePcRelativeOperands(gtirb::Context &Context,
+                                          gtirb::Module &Module,
+                                          souffle::SouffleProgram &Program,
+                                          const std::set<gtirb::UUID> &NativeTargetSymbols,
+                                          std::vector<NativePeX64LoopFallthroughCodeInstruction>
+                                              &NativeCodeInstructions)
 {
+    const bool IsX64 = Module.getISA() == gtirb::ISA::X64;
+    const bool IsIa32 = Module.getISA() == gtirb::ISA::IA32;
     if(Module.getFileFormat() != gtirb::FileFormat::PE
-       || Module.getISA() != gtirb::ISA::X64)
+       || (!IsX64 && !IsIa32))
         return;
 
     souffle::Relation *Relation = Program.getRelation("analyzer_pcrel_operand_final");
@@ -6076,6 +6078,11 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
     std::map<uint64_t, gtirb::Symbol *> FunctionTargets;
     std::set<gtirb::UUID> MasmCodeAliasSymbols;
     const auto IsExactBranchKind = [](const std::string &Kind) {
+        return Kind == "jne8" || Kind == "jne32" || Kind == "je8"
+            || Kind == "je32" || Kind == "jcc8" || Kind == "jcc32"
+            || Kind == "jmp8" || Kind == "jmp32";
+    };
+    const auto IsMasmWidthBranchKind = [](const std::string &Kind) {
         return Kind == "jne8" || Kind == "jne32" || Kind == "je8"
             || Kind == "je32" || Kind == "jmp8" || Kind == "jmp32";
     };
@@ -6225,6 +6232,36 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
         return Address >= Delta && Address - Delta == Target;
     };
 
+    const auto ComputeAnchorAddend = [](const Anchor &TargetAnchor,
+                                        uint64_t Target)
+        -> std::optional<int64_t> {
+        if(!TargetAnchor.Symbol || !TargetAnchor.Symbol->getAddress())
+            return std::nullopt;
+        const uint64_t Address = static_cast<uint64_t>(
+            *TargetAnchor.Symbol->getAddress());
+        if(Address != TargetAnchor.NamedAddress)
+            return std::nullopt;
+
+        int64_t Addend = 0;
+        if(Address <= Target)
+        {
+            const uint64_t Delta = Target - Address;
+            if(Delta > static_cast<uint64_t>(
+                           std::numeric_limits<int64_t>::max()))
+                return std::nullopt;
+            Addend = static_cast<int64_t>(Delta);
+        }
+        else
+        {
+            const uint64_t Delta = Address - Target;
+            if(Delta > static_cast<uint64_t>(
+                           std::numeric_limits<int64_t>::max()))
+                return std::nullopt;
+            Addend = -static_cast<int64_t>(Delta);
+        }
+        return Addend;
+    };
+
     auto ResolveTarget = [&](uint64_t Target, const std::string &Kind)
         -> std::optional<Anchor> {
         const bool JumpKind = IsJumpKind(Kind);
@@ -6284,9 +6321,89 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
     ModuleByteReader Reader(Module);
     csh NativeInstructionHandle = 0;
     const bool CanDecodeNativeInstruction =
-        cs_open(CS_ARCH_X86, CS_MODE_64, &NativeInstructionHandle) == CS_ERR_OK;
+        cs_open(CS_ARCH_X86, IsX64 ? CS_MODE_64 : CS_MODE_32,
+                &NativeInstructionHandle)
+        == CS_ERR_OK;
     if(CanDecodeNativeInstruction)
         cs_option(NativeInstructionHandle, CS_OPT_DETAIL, CS_OPT_ON);
+    std::map<std::pair<uint64_t, uint64_t>, bool>
+        ExactFinalCodeInstructionCache;
+    const auto IsExactFinalCodeInstruction =
+        [&](uint64_t Instruction, uint64_t InstructionSize) {
+        const std::pair<uint64_t, uint64_t> Key{Instruction,
+                                                InstructionSize};
+        if(auto It = ExactFinalCodeInstructionCache.find(Key);
+           It != ExactFinalCodeInstructionCache.end())
+            return It->second;
+
+        bool Proven = false;
+        if(CanDecodeNativeInstruction && InstructionSize != 0
+           && Instruction
+                  <= std::numeric_limits<uint64_t>::max() - InstructionSize)
+        {
+            const uint64_t End = Instruction + InstructionSize;
+            for(const gtirb::CodeBlock &Block :
+                Module.findCodeBlocksOn(gtirb::Addr(Instruction)))
+            {
+                if(!Block.getAddress() || Block.getSize() == 0
+                   || !Block.getByteInterval())
+                    continue;
+                const uint64_t Begin =
+                    static_cast<uint64_t>(*Block.getAddress());
+                if(Begin > Instruction
+                   || Block.getSize()
+                          > std::numeric_limits<uint64_t>::max() - Begin
+                   || End > Begin + Block.getSize())
+                    continue;
+
+                // Decode the final CodeBlock's selected instruction stream,
+                // not merely the candidate bytes.  An analyzer instruction
+                // may otherwise begin inside a retained instruction (for
+                // example EB DF at the second byte of E8 EB DF F9 FF).
+                const uint64_t Span = End - Begin;
+                std::vector<uint8_t> Bytes(Span);
+                bool ReadComplete = true;
+                for(uint64_t Index = 0; Index < Span; ++Index)
+                {
+                    const std::optional<uint64_t> Byte =
+                        Reader.read(Begin + Index, 1);
+                    if(!Byte)
+                    {
+                        ReadComplete = false;
+                        break;
+                    }
+                    Bytes[Index] = static_cast<uint8_t>(*Byte);
+                }
+                if(!ReadComplete)
+                    continue;
+
+                cs_insn *Decoded = nullptr;
+                const size_t Count =
+                    cs_disasm(NativeInstructionHandle, Bytes.data(),
+                              Bytes.size(), Begin, 0, &Decoded);
+                uint64_t Cursor = Begin;
+                bool Contiguous = Count != 0;
+                for(size_t Index = 0; Contiguous && Index < Count; ++Index)
+                {
+                    Contiguous = Decoded[Index].address == Cursor
+                              && Decoded[Index].size != 0
+                              && Decoded[Index].size <= End - Cursor;
+                    if(Contiguous)
+                        Cursor += Decoded[Index].size;
+                }
+                if(Contiguous && Cursor == End
+                   && Decoded[Count - 1].address == Instruction
+                   && Decoded[Count - 1].size == InstructionSize)
+                    Proven = true;
+                if(Decoded)
+                    cs_free(Decoded, Count);
+                if(Proven)
+                    break;
+            }
+        }
+        ExactFinalCodeInstructionCache.emplace(Key, Proven);
+        return Proven;
+    };
     std::set<uint64_t> NativeDataInstructionAddresses;
     size_t NativeDataInstructions = 0;
     const auto RecordNativeTargetDataInstruction =
@@ -6388,7 +6505,10 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
             Module.getAuxData<gtirb::schema::MasmPCRelativeOffsets>();
     }
     size_t ExistingExactBranches = 0;
+    size_t RejectedOverlappingExactBranches = 0;
     size_t CreatedTargetSymbols = 0;
+    size_t CreatedExactBlockTargetSymbols = 0;
+    size_t CreatedDataEndTargetSymbols = 0;
     size_t CreatedContainingTargetSymbols = 0;
     size_t CreatedRelativeDataBaseSymbols = 0;
     size_t RewrittenRelativeDataOperands = 0;
@@ -6421,6 +6541,48 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
         if(!TargetInterval || !TargetInterval->getAddress()
            || Target < static_cast<uint64_t>(*TargetInterval->getAddress()))
             return std::nullopt;
+
+        // Prefer a normal symbol on an existing CodeBlock whose start is the
+        // exact analyzer-proven target.  This is printable by every pprinter
+        // version and needs neither an integral symbol nor a new block.
+        gtirb::CodeBlock *ExactBlock = nullptr;
+        bool AmbiguousExactBlock = false;
+        for(gtirb::CodeBlock &Block :
+            Module.findCodeBlocksAt(gtirb::Addr(Target)))
+        {
+            if(!Block.getAddress() || Block.getSize() == 0
+               || Block.getByteInterval() != TargetInterval
+               || static_cast<uint64_t>(*Block.getAddress()) != Target)
+                continue;
+            if(ExactBlock && ExactBlock != &Block)
+                AmbiguousExactBlock = true;
+            ExactBlock = &Block;
+        }
+        if(ExactBlock && !AmbiguousExactBlock)
+        {
+            std::ostringstream BaseName;
+            BaseName << "L_" << std::hex << std::nouppercase << Target
+                     << "_pcrel_exact";
+            std::string Name = BaseName.str();
+            uint64_t Suffix = 0;
+            while(Module.findSymbols(Name))
+            {
+                std::ostringstream Candidate;
+                Candidate << BaseName.str() << '_' << std::dec << ++Suffix;
+                Name = Candidate.str();
+            }
+            gtirb::Symbol *Symbol = Module.addSymbol(Context, ExactBlock, Name);
+            if(Symbol && Symbol->getAddress()
+               && static_cast<uint64_t>(*Symbol->getAddress()) == Target)
+            {
+                Anchor Result{Target, Symbol};
+                AnchorsByReferent[ExactBlock->getUUID()].push_back(Result);
+                ExactSymbols[Target].push_back(Symbol);
+                CreatedTargetAnchors.emplace(Target, Result);
+                ++CreatedExactBlockTargetSymbols;
+                return Result;
+            }
+        }
 
         // An analyzer instruction boundary may lie inside a different final
         // CodeBlock when two decodings overlap.  An offset-only label at that
@@ -6493,6 +6655,67 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
                 return Result;
             }
         }
+
+
+        // A PE32 branch target can be the final byte of a DataBlock retained
+        // by final interval selection.  Anchor a normal at-end symbol to that
+        // existing block and use a -1 addend.  This denotes the exact opcode,
+        // remains layout-independent, and avoids both a new block and the
+        // pprinter integral-symbol fixup path.
+        if(IsIa32 && Target != std::numeric_limits<uint64_t>::max())
+        {
+            gtirb::DataBlock *EndingBlock = nullptr;
+            bool AmbiguousEndingBlock = false;
+            for(gtirb::DataBlock &Block :
+                Module.findDataBlocksOn(gtirb::Addr(Target)))
+            {
+                if(!Block.getAddress() || Block.getSize() == 0
+                   || Block.getByteInterval() != TargetInterval)
+                    continue;
+                const uint64_t Begin =
+                    static_cast<uint64_t>(*Block.getAddress());
+                if(Begin > std::numeric_limits<uint64_t>::max()
+                               - Block.getSize()
+                   || Begin + Block.getSize() != Target + 1)
+                    continue;
+                if(EndingBlock && EndingBlock != &Block)
+                    AmbiguousEndingBlock = true;
+                EndingBlock = &Block;
+            }
+            if(EndingBlock && !AmbiguousEndingBlock)
+            {
+                std::ostringstream BaseName;
+                BaseName << "L_" << std::hex << std::nouppercase << Target
+                         << "_pcrel_end";
+                std::string Name = BaseName.str();
+                uint64_t Suffix = 0;
+                while(Module.findSymbols(Name))
+                {
+                    std::ostringstream Candidate;
+                    Candidate << BaseName.str() << '_' << std::dec << ++Suffix;
+                    Name = Candidate.str();
+                }
+                gtirb::Symbol *Symbol =
+                    Module.addSymbol(Context, EndingBlock, Name);
+                if(Symbol)
+                    Symbol->setAtEnd(true);
+                if(Symbol && Symbol->getAddress()
+                   && static_cast<uint64_t>(*Symbol->getAddress())
+                          == Target + 1)
+                {
+                    Anchor Result{Target + 1, Symbol};
+                    AnchorsByReferent[EndingBlock->getUUID()].push_back(Result);
+                    CreatedTargetAnchors.emplace(Target, Result);
+                    ++CreatedDataEndTargetSymbols;
+                    return Result;
+                }
+            }
+        }
+
+        // PE32 must stay compatible with the standard pprinter symbol model.
+        // PE32+ retains the existing exact-offset alias fallback.
+        if(IsIa32)
+            return std::nullopt;
 
         if(!MasmOffsets)
             return std::nullopt;
@@ -6619,8 +6842,14 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
         const uint64_t Target = static_cast<uint64_t>(TargetAddress);
         const uint64_t Instruction = static_cast<uint64_t>(InstructionAddress);
         const bool ExactBranch = IsExactBranchKind(Kind);
+        // The PE32 path is intentionally limited to exact direct branches.
+        // Existing PE32 call recovery remains responsible for E8 operands,
+        // while PE64 retains its broader RIP-relative data handling.
+        if(IsIa32 && !ExactBranch)
+            continue;
         const bool ShortBranch =
-            Kind == "jne8" || Kind == "je8" || Kind == "jmp8";
+            Kind == "jne8" || Kind == "je8" || Kind == "jcc8"
+            || Kind == "jmp8";
         const uint64_t OperandSize = ShortBranch ? 1 : 4;
         if(InstructionSize < OperandSize || Operand < Instruction
            || Operand > std::numeric_limits<uint64_t>::max() - OperandSize
@@ -6631,6 +6860,13 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
            || (ExactBranch
                && !CompleteCodeSpan(InstructionAddress, InstructionSize)))
             continue;
+
+        if(ExactBranch
+           && !IsExactFinalCodeInstruction(Instruction, InstructionSize))
+        {
+            ++RejectedOverlappingExactBranches;
+            continue;
+        }
 
         const int64_t Displacement = static_cast<int64_t>(Target)
                                    - static_cast<int64_t>(Instruction + InstructionSize);
@@ -6655,12 +6891,33 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
                 std::tie(Opcode, OpcodeSize) = std::make_pair(0x75ULL, 1ULL);
             else if(Kind == "je8")
                 std::tie(Opcode, OpcodeSize) = std::make_pair(0x74ULL, 1ULL);
+            else if(Kind == "jcc8")
+            {
+                OpcodeSize = 1;
+                const std::optional<uint64_t> EncodedOpcode =
+                    Reader.read(Instruction, OpcodeSize);
+                if(!EncodedOpcode || *EncodedOpcode < 0x70
+                   || *EncodedOpcode > 0x7f)
+                    continue;
+                Opcode = *EncodedOpcode;
+            }
             else if(Kind == "jmp8")
                 std::tie(Opcode, OpcodeSize) = std::make_pair(0xebULL, 1ULL);
             else if(Kind == "jne32")
                 std::tie(Opcode, OpcodeSize) = std::make_pair(0x850fULL, 2ULL);
             else if(Kind == "je32")
                 std::tie(Opcode, OpcodeSize) = std::make_pair(0x840fULL, 2ULL);
+            else if(Kind == "jcc32")
+            {
+                OpcodeSize = 2;
+                const std::optional<uint64_t> EncodedOpcode =
+                    Reader.read(Instruction, OpcodeSize);
+                if(!EncodedOpcode || (*EncodedOpcode & 0xff) != 0x0f
+                   || ((*EncodedOpcode >> 8) & 0xff) < 0x80
+                   || ((*EncodedOpcode >> 8) & 0xff) > 0x8f)
+                    continue;
+                Opcode = *EncodedOpcode;
+            }
             else if(Kind == "jmp32")
                 std::tie(Opcode, OpcodeSize) = std::make_pair(0xe9ULL, 1ULL);
             const std::optional<uint64_t> EncodedOpcode =
@@ -6683,7 +6940,10 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
             continue;
         const uint64_t Offset = Operand - static_cast<uint64_t>(*ByteInterval.getAddress());
         const auto MarkExactBranch = [&]() {
-            if(!ExactBranch || !MasmBranches)
+            // The installed MASM pprinter consumes width markers only for
+            // JNE, JE, and JMP. Other exact Jcc still receive a symbolic
+            // target, but must not be entered in this compatibility table.
+            if(!ExactBranch || !IsMasmWidthBranchKind(Kind) || !MasmBranches)
                 return;
             const uint64_t InstructionOffset =
                 Instruction
@@ -6729,29 +6989,28 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
                     if(!TargetAnchor)
                         TargetAnchor = CreatePrintableTargetAnchor(Target);
                     if(!TargetAnchor || !TargetAnchor->Symbol
-                       || !TargetAnchor->Symbol->getAddress()
-                       || TargetAnchor->NamedAddress > Target)
+                       || !TargetAnchor->Symbol->getAddress())
                     {
                         ++ConflictingBranches;
                         continue;
                     }
-                    const uint64_t Addend =
-                        Target - TargetAnchor->NamedAddress;
-                    const uint64_t AnchorAddress = static_cast<uint64_t>(
-                        *TargetAnchor->Symbol->getAddress());
-                    if(Addend > static_cast<uint64_t>(
-                                      std::numeric_limits<int64_t>::max())
-                       || AnchorAddress
-                              > std::numeric_limits<uint64_t>::max() - Addend
-                       || AnchorAddress + Addend != Target)
+                    const std::optional<int64_t> Addend =
+                        ComputeAnchorAddend(*TargetAnchor, Target);
+                    if(!Addend)
                     {
                         ++ConflictingBranches;
                         continue;
                     }
-                    ExistingAttributes.insert(gtirb::SymAttribute::PCREL);
+                    // PE32 direct branches are already PC-relative by their
+                    // encoding, and MasmPCRelativeBranches records the exact
+                    // operand width.  Keep their SymAddrConst attributes
+                    // empty, matching the established PE32 rel32 path; the
+                    // PCREL attribute is required only by the PE32+ path.
+                    if(IsX64)
+                        ExistingAttributes.insert(gtirb::SymAttribute::PCREL);
                     ByteInterval.removeSymbolicExpression(Offset);
                     ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
-                        Offset, static_cast<int64_t>(Addend),
+                        Offset, *Addend,
                         TargetAnchor->Symbol, ExistingAttributes);
                     ++ReboundExactBranches;
                 }
@@ -6777,19 +7036,18 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
         if(!TargetAnchor && ExactBranch)
             TargetAnchor = CreatePrintableTargetAnchor(Target);
         if(!TargetAnchor || !TargetAnchor->Symbol
-           || !TargetAnchor->Symbol->getAddress()
-           || TargetAnchor->NamedAddress > Target)
+           || !TargetAnchor->Symbol->getAddress())
             continue;
-        const uint64_t Addend = Target - TargetAnchor->NamedAddress;
-        if(Addend > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
-           || static_cast<uint64_t>(*TargetAnchor->Symbol->getAddress())
-                  + Addend
-                  != Target)
+        const std::optional<int64_t> Addend =
+            ComputeAnchorAddend(*TargetAnchor, Target);
+        if(!Addend)
             continue;
+        gtirb::SymAttributeSet Attributes;
+        if(IsX64)
+            Attributes.insert(gtirb::SymAttribute::PCREL);
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
-            Offset, static_cast<int64_t>(Addend),
-            TargetAnchor->Symbol,
-            gtirb::SymAttributeSet{gtirb::SymAttribute::PCREL});
+            Offset, *Addend,
+            TargetAnchor->Symbol, Attributes);
         if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
             (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = OperandSize;
         Existing.insert(Operand);
@@ -7015,11 +7273,16 @@ void recoverAnalyzerX64PcRelativeOperands(gtirb::Context &Context,
        || Rel32Candidates != 0 || RewrittenRelativeDataOperands != 0
        || ReboundExactBranches != 0 || ConflictingBranches != 0
        || NativeDataInstructions != 0)
-        std::cerr << "INFO: Analyzer-confirmed PE32+ PC-relative operands: added "
+        std::cerr << "INFO: Analyzer-confirmed PE PC-relative operands: added "
                   << Recovered << ", existing exact branches "
                   << ExistingExactBranches << ", exact-width branches "
-                  << MarkedBranches << ", exact instruction symbols "
-                  << CreatedTargetSymbols << ", containing-block symbols "
+                  << MarkedBranches << ", rejected overlapping exact branches "
+                  << RejectedOverlappingExactBranches
+                  << ", exact instruction symbols "
+                  << CreatedTargetSymbols << ", exact-block symbols "
+                  << CreatedExactBlockTargetSymbols
+                  << ", data-end symbols " << CreatedDataEndTargetSymbols
+                  << ", containing-block symbols "
                   << CreatedContainingTargetSymbols
                   << ", relative-data base symbols "
                   << CreatedRelativeDataBaseSymbols
@@ -10986,7 +11249,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     recoverAnalyzerTrailingBssOperands(Module, Program);
     repairMismatchedPeHighlowExpressions(Module);
     removeUnrelocatedWritableDataExpressions(Module);
-    recoverAnalyzerX64PcRelativeOperands(
+    recoverAnalyzerPePcRelativeOperands(
         Context, Module, Program, NativeLoopFallthroughTargetSymbols,
         NativeLoopFallthroughCodeInstructions);
     finalizeNativePeX64LoopFallthroughPcRelativeCode(

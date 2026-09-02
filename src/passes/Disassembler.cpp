@@ -1786,8 +1786,107 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
     }
+    std::set<gtirb::Addr> MasmIncompatibleInstructionBlocks;
+    if(IsPeIa32)
+    {
+        csh Handle = 0;
+        if(cs_open(CS_ARCH_X86, CS_MODE_32, &Handle) == CS_ERR_OK)
+        {
+            cs_option(Handle, CS_OPT_DETAIL, CS_OPT_ON);
+            const auto IsAddress16Register = [](x86_reg Register) {
+                return Register == X86_REG_BX || Register == X86_REG_BP
+                       || Register == X86_REG_SI || Register == X86_REG_DI;
+            };
+            for(const gtirb::CodeBlock &Block : Module.code_blocks())
+            {
+                if(!Block.getAddress() || Block.getSize() == 0)
+                {
+                    continue;
+                }
+                const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
+                if(!ByteInterval || Block.getOffset() > ByteInterval->getSize()
+                   || Block.getSize() > ByteInterval->getSize() - Block.getOffset())
+                {
+                    continue;
+                }
+
+                cs_insn *Instructions = nullptr;
+                const size_t Count = cs_disasm(
+                    Handle,
+                    ByteInterval->rawBytes<const uint8_t>() + Block.getOffset(),
+                    Block.getSize(), static_cast<uint64_t>(*Block.getAddress()), 0,
+                    &Instructions);
+                bool Incompatible = false;
+                for(size_t Index = 0; Index < Count && !Incompatible; ++Index)
+                {
+                    const cs_insn &Instruction = Instructions[Index];
+                    if(!Instruction.detail)
+                    {
+                        continue;
+                    }
+                    const cs_x86 &X86 = Instruction.detail->x86;
+                    Incompatible = Instruction.id == X86_INS_LCALL
+                                   || Instruction.id == X86_INS_SALC;
+
+                    if(Instruction.id == X86_INS_AAD
+                       || Instruction.id == X86_INS_AAM)
+                    {
+                        for(uint8_t OperandIndex = 0;
+                            OperandIndex < X86.op_count; ++OperandIndex)
+                        {
+                            const cs_x86_op &Operand = X86.operands[OperandIndex];
+                            if(Operand.type == X86_OP_IMM && Operand.imm != 10)
+                            {
+                                Incompatible = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    for(uint8_t OperandIndex = 0;
+                        OperandIndex < X86.op_count && !Incompatible; ++OperandIndex)
+                    {
+                        const cs_x86_op &Operand = X86.operands[OperandIndex];
+                        if(Operand.type != X86_OP_MEM)
+                        {
+                            continue;
+                        }
+                        if(Instruction.id == X86_INS_JMP && Operand.size == 6)
+                        {
+                            Incompatible = true;
+                        }
+                        if(IsAddress16Register(Operand.mem.base)
+                           || IsAddress16Register(Operand.mem.index))
+                        {
+                            Incompatible = true;
+                        }
+                    }
+
+                    const bool HasLockPrefix =
+                        std::find(std::begin(X86.prefix), std::end(X86.prefix), 0xf0)
+                        != std::end(X86.prefix);
+                    const bool HasMemoryDestination =
+                        X86.op_count != 0 && X86.operands[0].type == X86_OP_MEM;
+                    if(HasLockPrefix && !HasMemoryDestination)
+                    {
+                        Incompatible = true;
+                    }
+                }
+                if(Instructions)
+                {
+                    cs_free(Instructions, Count);
+                }
+                if(Incompatible)
+                {
+                    MasmIncompatibleInstructionBlocks.insert(*Block.getAddress());
+                }
+            }
+            cs_close(&Handle);
+        }
+    }
     size_t FalsePointerRecordPrefixSplitCount = 0;
     size_t IdaDataPrefixedProcedureSplitCount = 0;
+    size_t MasmIncompatibleInstructionBlockCount = 0;
     for(const gtirb::CodeBlock &Block : Module.code_blocks())
     {
         if(!Block.getAddress() || Block.getSize() == 0)
@@ -1796,6 +1895,11 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
         }
         const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
         const uint64_t End = Begin + Block.getSize();
+        if(MasmIncompatibleInstructionBlocks.count(*Block.getAddress()) != 0
+           && RetypedBlocks.insert(*Block.getAddress()).second)
+        {
+            ++MasmIncompatibleInstructionBlockCount;
+        }
         if(IsPeIa32 && PrintableWideScalarBlocks.count(*Block.getAddress()) != 0
            && RetypedBlocks.insert(*Block.getAddress()).second)
         {
@@ -2204,10 +2308,6 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
             }
         }
     }
-    if(RetypedBlocks.empty())
-    {
-        return;
-    }
 
     size_t RetypedCount = 0;
     size_t RemovedExpressionCount = 0;
@@ -2409,11 +2509,251 @@ void retypeDelphiMetadataBlocks(gtirb::Context &Context, gtirb::Module &Module,
               << " complete partial-metadata blocks, "
               << AnalyzerFalseOperandDataBlockCount
               << " exact dual-analyzer false-operand data blocks, "
+              << MasmIncompatibleInstructionBlockCount
+              << " MASM-incompatible raw instruction blocks, "
               << SplitShortStringBlockCount
               << " split string/metadata overlaps, " << FalsePointerRecordPrefixSplitCount
               << " analyzer-confirmed false-pointer record prefixes, "
               << IdaDataPrefixedProcedureSplitCount << " IDA data-prefixed procedures); removed "
               << RemovedExpressionCount << " non-relocation expressions\n";
+}
+
+// Retype the residual short conditional branches that only become provably
+// data after all analyzer code-recovery passes have completed.  At this point
+// both sides use the block topology that will reach function and CFG building,
+// avoiding decisions based on the transient partition inside the Delphi pass.
+void retypeMasmDataTargetShortBranches(gtirb::Context &Context,
+                                       gtirb::Module &Module)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+    {
+        return;
+    }
+
+    csh Handle = 0;
+    if(cs_open(CS_ARCH_X86, CS_MODE_32, &Handle) != CS_ERR_OK)
+    {
+        return;
+    }
+    cs_option(Handle, CS_OPT_DETAIL, CS_OPT_ON);
+
+    std::set<gtirb::Addr> RetypeBlocks;
+    for(const gtirb::CodeBlock &Block : Module.code_blocks())
+    {
+        if(!Block.getAddress() || Block.getSize() == 0)
+        {
+            continue;
+        }
+        const gtirb::ByteInterval *ByteInterval = Block.getByteInterval();
+        if(!ByteInterval || Block.getOffset() > ByteInterval->getSize()
+           || Block.getSize() > ByteInterval->getSize() - Block.getOffset())
+        {
+            continue;
+        }
+
+        cs_insn *Instructions = nullptr;
+        const size_t Count = cs_disasm(
+            Handle, ByteInterval->rawBytes<const uint8_t>() + Block.getOffset(),
+            Block.getSize(), static_cast<uint64_t>(*Block.getAddress()), 0,
+            &Instructions);
+        bool TargetsData = false;
+        for(size_t Index = 0; Index < Count && !TargetsData; ++Index)
+        {
+            const cs_insn &Instruction = Instructions[Index];
+            if(!Instruction.detail || Instruction.size < 2)
+            {
+                continue;
+            }
+
+            // A legacy segment prefix can precede a short Jcc.  The opcode and
+            // signed displacement are still the final two instruction bytes.
+            const uint8_t Opcode = Instruction.bytes[Instruction.size - 2];
+            const cs_x86 &X86 = Instruction.detail->x86;
+            const bool IsConditionalBranch =
+                cs_insn_group(Handle, &Instruction, CS_GRP_JUMP)
+                && Instruction.id != X86_INS_JMP;
+            if(!IsConditionalBranch || Opcode < 0x70 || Opcode > 0x7f
+               || X86.op_count == 0
+               || X86.operands[0].type != X86_OP_IMM
+               || X86.operands[0].imm < 0)
+            {
+                continue;
+            }
+
+            const gtirb::Addr Target(static_cast<uint64_t>(X86.operands[0].imm));
+            bool HasExactData = false;
+            for(const gtirb::DataBlock &TargetBlock :
+                Module.findDataBlocksOn(Target))
+            {
+                if(TargetBlock.getAddress() && *TargetBlock.getAddress() == Target
+                   && TargetBlock.getSize() != 0)
+                {
+                    HasExactData = true;
+                    break;
+                }
+            }
+            TargetsData = HasExactData && Module.findCodeBlocksOn(Target).empty();
+        }
+        if(Instructions)
+        {
+            cs_free(Instructions, Count);
+        }
+        if(TargetsData)
+        {
+            RetypeBlocks.insert(*Block.getAddress());
+        }
+    }
+    cs_close(&Handle);
+
+    std::set<gtirb::Addr> HighlowRelocations;
+    if(const auto *Relocations = Module.getAuxData<gtirb::schema::Relocations>())
+    {
+        for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
+            *Relocations)
+        {
+            if(Type == "HIGHLOW")
+            {
+                HighlowRelocations.insert(gtirb::Addr(RawAddress));
+            }
+        }
+    }
+
+    size_t RetypedCount = 0;
+    size_t RemovedExpressionCount = 0;
+    for(gtirb::Addr Address : RetypeBlocks)
+    {
+        auto CodeBlocks = Module.findCodeBlocksAt(Address);
+        if(CodeBlocks.empty())
+        {
+            continue;
+        }
+        gtirb::CodeBlock *CodeBlock = &*CodeBlocks.begin();
+        gtirb::ByteInterval *ByteInterval = CodeBlock->getByteInterval();
+        if(!ByteInterval || !ByteInterval->getAddress())
+        {
+            continue;
+        }
+
+        const uint64_t Size = CodeBlock->getSize();
+        const uint64_t BlockOffset = CodeBlock->getOffset();
+        const gtirb::UUID BlockUuid = CodeBlock->getUUID();
+        std::vector<uint64_t> RemoveExpressions;
+        for(auto Expression : ByteInterval->findSymbolicExpressionsAtOffset(
+                BlockOffset, BlockOffset + Size))
+        {
+            const uint64_t Offset = Expression.getOffset();
+            const gtirb::Addr ExpressionAddress = *ByteInterval->getAddress() + Offset;
+            if(!HighlowRelocations.count(ExpressionAddress))
+            {
+                RemoveExpressions.push_back(Offset);
+            }
+        }
+        for(uint64_t Offset : RemoveExpressions)
+        {
+            if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
+            {
+                Sizes->erase(gtirb::Offset(ByteInterval->getUUID(), Offset));
+            }
+            ByteInterval->removeSymbolicExpression(Offset);
+            ++RemovedExpressionCount;
+        }
+
+        std::vector<gtirb::Symbol *> SymbolsToRebind;
+        for(gtirb::Symbol &Symbol : Module.symbols())
+        {
+            if(Symbol.getReferent<gtirb::CodeBlock>() == CodeBlock)
+            {
+                SymbolsToRebind.push_back(&Symbol);
+            }
+        }
+
+        std::optional<uint64_t> Alignment;
+        auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+        if(Alignments)
+        {
+            if(auto It = Alignments->find(BlockUuid); It != Alignments->end())
+            {
+                Alignment = It->second;
+                Alignments->erase(It);
+            }
+        }
+        std::optional<std::string> Encoding;
+        auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
+        if(Encodings)
+        {
+            if(auto It = Encodings->find(BlockUuid); It != Encodings->end())
+            {
+                Encoding = It->second;
+                Encodings->erase(It);
+            }
+        }
+
+        std::set<gtirb::UUID> EmptyFunctions;
+        auto *FunctionEntries =
+            Module.getAuxData<gtirb::schema::FunctionEntries>();
+        auto *FunctionBlocks =
+            Module.getAuxData<gtirb::schema::FunctionBlocks>();
+        auto *FunctionNames =
+            Module.getAuxData<gtirb::schema::FunctionNames>();
+        if(FunctionEntries)
+        {
+            for(auto &[FunctionUuid, Entries] : *FunctionEntries)
+            {
+                Entries.erase(BlockUuid);
+                if(Entries.empty())
+                {
+                    EmptyFunctions.insert(FunctionUuid);
+                }
+            }
+        }
+        if(FunctionBlocks)
+        {
+            for(auto &[FunctionUuid, Blocks] : *FunctionBlocks)
+            {
+                Blocks.erase(BlockUuid);
+            }
+        }
+        for(const gtirb::UUID &FunctionUuid : EmptyFunctions)
+        {
+            FunctionEntries->erase(FunctionUuid);
+            if(FunctionBlocks)
+            {
+                FunctionBlocks->erase(FunctionUuid);
+            }
+            if(FunctionNames)
+            {
+                FunctionNames->erase(FunctionUuid);
+            }
+        }
+
+        if(gtirb::IR *Ir = Module.getIR())
+        {
+            gtirb::removeVertex(CodeBlock, Ir->getCFG());
+        }
+        ByteInterval->removeBlock(CodeBlock);
+        gtirb::DataBlock *DataBlock =
+            ByteInterval->addBlock<gtirb::DataBlock>(Context, BlockOffset, Size);
+        for(gtirb::Symbol *Symbol : SymbolsToRebind)
+        {
+            Symbol->setReferent(DataBlock);
+        }
+        if(Alignment && Alignments)
+        {
+            (*Alignments)[DataBlock->getUUID()] = *Alignment;
+        }
+        if(Encoding && Encodings)
+        {
+            (*Encodings)[DataBlock->getUUID()] = *Encoding;
+        }
+        ++RetypedCount;
+    }
+    if(RetypedCount != 0)
+    {
+        std::cerr << "INFO: Retyped " << RetypedCount
+                  << " residual short branches to exact data targets; removed "
+                  << RemovedExpressionCount << " non-relocation expressions\n";
+    }
 }
 
 // Materialize procedure entries independently confirmed by Ghidra, IDA, and
@@ -11349,6 +11689,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // These functions should not create additional symbols.
     buildCFG(Context, Module, Program);
     recoverValidatedIdaCollapsedFunctions(Context, Module, Program);
+    retypeMasmDataTargetShortBranches(Context, Module);
     buildPadding(Module, Program);
     buildComments(Module, Program, SelfDiagnose);
     buildDynamicAuxdata(Module);

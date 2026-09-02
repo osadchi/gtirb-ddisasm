@@ -4785,9 +4785,11 @@ void repairMismatchedPeHighlowExpressions(gtirb::Module &Module)
 // multiple DataBlocks is not useful to the printer and can preserve a stale
 // one-byte opcode boundary inside the relocation field.  Repartition only
 // fields which already have a four-byte symbolic expression, contain no final
-// code, and are covered by multiple otherwise-unreferenced DataBlocks.  The
-// relocation itself supplies both exact boundaries; no analyzer address or
-// byte signature is involved.
+// code, and are covered by multiple contiguous DataBlocks.  When the split
+// blocks exactly cover the DWORD, preserve symbols at their original addresses:
+// the field-start symbols remain attached to the enlarged owner and interior
+// symbols become integral aliases.  The relocation itself supplies both exact
+// boundaries; no analyzer address or byte signature is involved.
 void normalizeSplitPeHighlowDataBlocks(gtirb::Context &Context, gtirb::Module &Module)
 {
     if(Module.getFileFormat() != gtirb::FileFormat::PE
@@ -4802,15 +4804,16 @@ void normalizeSplitPeHighlowDataBlocks(gtirb::Context &Context, gtirb::Module &M
         return;
     }
 
-    std::set<gtirb::UUID> ReferredDataBlocks;
-    for(const gtirb::Symbol &Symbol : Module.symbols())
+    std::map<gtirb::UUID, std::vector<gtirb::Symbol *>> SymbolsByDataBlock;
+    for(gtirb::Symbol &Symbol : Module.symbols())
     {
-        if(const auto *Block = Symbol.getReferent<gtirb::DataBlock>())
+        if(auto *Block = Symbol.getReferent<gtirb::DataBlock>())
         {
-            ReferredDataBlocks.insert(Block->getUUID());
+            SymbolsByDataBlock[Block->getUUID()].push_back(&Symbol);
         }
     }
     const auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
+    const auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
 
     std::vector<uint64_t> HighlowRelocations;
     for(const auto &[RawAddress, Type, Name, Addend, SymbolIndex, Section, RelType] :
@@ -4907,19 +4910,102 @@ void normalizeSplitPeHighlowDataBlocks(gtirb::Context &Context, gtirb::Module &M
         uint64_t WindowBegin = static_cast<uint64_t>(*Blocks.front()->getAddress());
         uint64_t Cursor = WindowBegin;
         bool HasMetadata = false;
+        bool HasReferents = false;
+        bool HasAtEndReferent = false;
         for(const gtirb::DataBlock *Block : Blocks)
         {
             if(!Block->getAddress()
                || static_cast<uint64_t>(*Block->getAddress()) != Cursor
-               || ReferredDataBlocks.count(Block->getUUID()) != 0
-               || (Alignments && Alignments->count(Block->getUUID()) != 0))
+               || (Alignments && Alignments->count(Block->getUUID()) != 0)
+               || (Encodings && Encodings->count(Block->getUUID()) != 0))
             {
                 HasMetadata = true;
                 break;
             }
+            if(auto Symbols = SymbolsByDataBlock.find(Block->getUUID());
+               Symbols != SymbolsByDataBlock.end())
+            {
+                HasReferents = true;
+                for(const gtirb::Symbol *Symbol : Symbols->second)
+                {
+                    if(Symbol->getAtEnd() || !Symbol->getAddress())
+                    {
+                        HasAtEndReferent = true;
+                        break;
+                    }
+                }
+            }
             Cursor += Block->getSize();
         }
-        if(HasMetadata || WindowBegin > Address || Cursor < Address + 4)
+        if(HasMetadata || HasAtEndReferent || WindowBegin > Address
+           || Cursor < Address + 4)
+        {
+            continue;
+        }
+
+        // A common late-recovery case is a DWORD divided into 1+3 bytes by an
+        // inferred label.  Keep every symbol and UUID, but make the relocation
+        // field one positive DataBlock.  Interior labels remain at the same VA
+        // as integral aliases; pprinter can materialize their zero-sized
+        // referents without splitting the DWORD again.
+        if(WindowBegin == Address && Cursor == Address + 4)
+        {
+            struct PreservedSymbol
+            {
+                gtirb::Symbol *Symbol;
+                gtirb::Addr Address;
+            };
+            std::vector<PreservedSymbol> PreservedSymbols;
+            for(gtirb::DataBlock *Block : Blocks)
+            {
+                if(auto Symbols = SymbolsByDataBlock.find(Block->getUUID());
+                   Symbols != SymbolsByDataBlock.end())
+                {
+                    for(gtirb::Symbol *Symbol : Symbols->second)
+                    {
+                        PreservedSymbols.push_back(
+                            PreservedSymbol{Symbol, *Symbol->getAddress()});
+                    }
+                }
+            }
+            for(const PreservedSymbol &Item : PreservedSymbols)
+            {
+                if(!Module.removeSymbol(Item.Symbol))
+                {
+                    throw std::runtime_error(
+                        "normalizeSplitPeHighlowDataBlocks: failed to detach symbol");
+                }
+                Item.Symbol->setAddress(Item.Address);
+                Module.addSymbol(Item.Symbol);
+            }
+            for(gtirb::DataBlock *Block : Blocks)
+            {
+                ByteInterval.removeBlock(Block);
+            }
+            gtirb::DataBlock *Owner = Blocks.front();
+            Owner->setSize(4);
+            ByteInterval.addBlock(ExpressionOffset, Owner);
+            for(const PreservedSymbol &Item : PreservedSymbols)
+            {
+                if(Item.Address != gtirb::Addr(Address))
+                {
+                    continue;
+                }
+                if(!Module.removeSymbol(Item.Symbol))
+                {
+                    throw std::runtime_error(
+                        "normalizeSplitPeHighlowDataBlocks: failed to rebind symbol");
+                }
+                Item.Symbol->setReferent(Owner);
+                Module.addSymbol(Item.Symbol);
+            }
+            ++Normalized;
+            continue;
+        }
+
+        // Repartitioning a wider window would move the boundaries of referenced
+        // blocks.  Keep the conservative historical behaviour for that case.
+        if(HasReferents)
         {
             continue;
         }

@@ -39,6 +39,26 @@ void FunctionInferencePass::transformImpl(AnalysisPassResult& Result, gtirb::Con
 
     auto* SymbolInfo = Module.getAuxData<gtirb::schema::ElfSymbolInfo>();
 
+    // PE metadata may intentionally use a zero-sized CodeBlock as a transparent
+    // symbol anchor alongside data bytes.  Such an anchor is not executable and
+    // must never be selected as a function entry/body merely because it is the
+    // first overlapping CodeBlock returned by GTIRB.
+    const auto SelectFunctionBlock = [&](auto&& Blocks) -> gtirb::CodeBlock* {
+        if(Blocks.empty())
+            return nullptr;
+        if(Module.getFileFormat() != gtirb::FileFormat::PE)
+            return &*Blocks.begin();
+        for(gtirb::CodeBlock& Block : Blocks)
+        {
+            gtirb::ByteInterval* Interval = Block.getByteInterval();
+            gtirb::Section* Section = Interval ? Interval->getSection() : nullptr;
+            if(Block.getSize() != 0 && Section
+               && Section->isFlagSet(gtirb::SectionFlag::Executable))
+                return &Block;
+        }
+        return nullptr;
+    };
+
     std::map<gtirb::UUID, std::set<gtirb::UUID>> FunctionEntries;
     std::map<gtirb::Addr, gtirb::UUID> FunctionEntry2function;
     std::map<gtirb::UUID, gtirb::UUID> FunctionNames;
@@ -47,9 +67,9 @@ void FunctionInferencePass::transformImpl(AnalysisPassResult& Result, gtirb::Con
     {
         gtirb::Addr FunctionEntry(Output[0]);
         auto BlockRange = Module.findCodeBlocksAt(FunctionEntry);
-        if(!BlockRange.empty())
+        if(gtirb::CodeBlock* EntryBlock = SelectFunctionBlock(BlockRange))
         {
-            const gtirb::UUID& EntryBlockUUID = BlockRange.begin()->getUUID();
+            const gtirb::UUID& EntryBlockUUID = EntryBlock->getUUID();
             gtirb::UUID FunctionUUID = Generator();
             FunctionEntry2function[FunctionEntry] = FunctionUUID;
             FunctionEntries[FunctionUUID].insert(EntryBlockUUID);
@@ -71,11 +91,7 @@ void FunctionInferencePass::transformImpl(AnalysisPassResult& Result, gtirb::Con
                 }
 
                 // Connect new symbol to the code-block.
-                if(auto Found = Module.findCodeBlocksAt(FunctionEntry); !Found.empty())
-                {
-                    gtirb::CodeBlock& CodeBlock = Found.front();
-                    Symbol->setReferent(&CodeBlock);
-                }
+                Symbol->setReferent(EntryBlock);
             }
             else if(SymbolInfo)
             {
@@ -127,11 +143,11 @@ void FunctionInferencePass::transformImpl(AnalysisPassResult& Result, gtirb::Con
     {
         gtirb::Addr BlockAddr(Output[0]), FunctionEntryAddr(Output[1]);
         auto BlockRange = Module.findCodeBlocksOn(BlockAddr);
-        if(!BlockRange.empty())
+        auto FunctionIt = FunctionEntry2function.find(FunctionEntryAddr);
+        if(FunctionIt != FunctionEntry2function.end())
         {
-            gtirb::CodeBlock* Block = &*BlockRange.begin();
-            gtirb::UUID FunctionEntryUUID = FunctionEntry2function[FunctionEntryAddr];
-            FunctionBlocks[FunctionEntryUUID].insert(Block->getUUID());
+            if(gtirb::CodeBlock* Block = SelectFunctionBlock(BlockRange))
+                FunctionBlocks[FunctionIt->second].insert(Block->getUUID());
         }
     }
     Module.removeAuxData<gtirb::schema::FunctionEntries>();

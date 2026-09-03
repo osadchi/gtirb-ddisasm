@@ -2214,7 +2214,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     // any of its driving IDA facts exists.
     const bool NeedsGhidraInstructions =
         IdaDbCount != 0 || ScalarCount != 0 || IdaNumericTableScalarCount != 0
-        || IdaOffsetDwordCount != 0;
+        || IdaOffsetDwordCount != 0 || ExactCodeLabelReferenceCount != 0;
     uint64_t GhidraInstructionCount = 0;
     if(NeedsGhidraInstructions)
     {

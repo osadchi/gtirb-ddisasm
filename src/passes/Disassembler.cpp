@@ -3532,9 +3532,11 @@ recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Module,
 // mnemonic, the raw instruction computes the exact target address, and Ghidra
 // also decodes the target address as an instruction.  This only partitions an
 // existing positive CodeBlock; it does not change code/data ownership, bytes,
-// expressions, or CFG edges.
+// or expressions.  The ordered children are retained so CFG construction can
+// keep the original block's outgoing edges on the final part and connect all
+// parts with fallthrough edges.
 using SplitCodeBlockChildren =
-    std::map<gtirb::UUID, std::set<gtirb::UUID>>;
+    std::map<gtirb::UUID, std::vector<gtirb::UUID>>;
 
 SplitCodeBlockChildren
 splitAnalyzerConfirmedCodeLabels(gtirb::Context &Context,
@@ -3716,7 +3718,7 @@ splitAnalyzerConfirmedCodeLabels(gtirb::Context &Context,
                 Context,
                 Cursor - static_cast<uint64_t>(*ByteInterval.getAddress()),
                 *Boundary - Cursor, DecodeMode);
-            Children[Block.getUUID()].insert(Child->getUUID());
+            Children[Block.getUUID()].push_back(Child->getUUID());
             Cursor = *Boundary;
             ++CreatedParts;
         }
@@ -12020,17 +12022,43 @@ std::map<gtirb::Addr, std::string> getPltBlocks(gtirb::Module &Module,
     return Res;
 }
 
-void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SouffleProgram &Program)
+void buildCFG(gtirb::Context &Context, gtirb::Module &Module,
+              souffle::SouffleProgram &Program,
+              const SplitCodeBlockChildren &SplitChildren)
 {
     auto &Cfg = Module.getIR()->getCFG();
+    std::map<gtirb::Addr, const gtirb::CodeBlock *> SplitSourceOverrides;
+    for(const auto &[ParentUuid, ChildUuids] : SplitChildren)
+    {
+        if(ChildUuids.empty())
+        {
+            continue;
+        }
+        auto *Parent = gtirb::dyn_cast_or_null<gtirb::CodeBlock>(
+            gtirb::Node::getByUUID(Context, ParentUuid));
+        auto *Tail = gtirb::dyn_cast_or_null<gtirb::CodeBlock>(
+            gtirb::Node::getByUUID(Context, ChildUuids.back()));
+        if(Parent && Parent->getAddress() && Tail)
+        {
+            SplitSourceOverrides[*Parent->getAddress()] = Tail;
+        }
+    }
     std::optional<gtirb::Addr> LastSourceAddress;
     const gtirb::CodeBlock *LastSourceBlock = nullptr;
     auto FindSourceBlock = [&](gtirb::Addr Address) -> const gtirb::CodeBlock * {
         if(!LastSourceAddress || *LastSourceAddress != Address)
         {
             LastSourceAddress = Address;
-            auto Blocks = Module.findCodeBlocksOn(Address);
-            LastSourceBlock = Blocks.empty() ? nullptr : &*Blocks.begin();
+            if(auto Override = SplitSourceOverrides.find(Address);
+               Override != SplitSourceOverrides.end())
+            {
+                LastSourceBlock = Override->second;
+            }
+            else
+            {
+                auto Blocks = Module.findCodeBlocksOn(Address);
+                LastSourceBlock = Blocks.empty() ? nullptr : &*Blocks.begin();
+            }
         }
         return LastSourceBlock;
     };
@@ -12143,6 +12171,30 @@ void buildCFG(gtirb::Context &Context, gtirb::Module &Module, souffle::SoufflePr
         gtirb::EdgeType EdgeType = getEdgeType(Type);
         auto E = addEdge(CodeBlock, ExternalBlock, Cfg);
         Cfg[*E] = {IsConditional, IsIndirect, EdgeType};
+    }
+
+    // A split only introduces labels inside one original basic block.  Preserve
+    // its sequential execution explicitly: incoming edges still reach the
+    // UUID-retaining first part, while the original outgoing edges originate
+    // at the final child selected above.
+    for(const auto &[ParentUuid, ChildUuids] : SplitChildren)
+    {
+        const auto *Previous = gtirb::dyn_cast_or_null<gtirb::CodeBlock>(
+            gtirb::Node::getByUUID(Context, ParentUuid));
+        for(const gtirb::UUID &ChildUuid : ChildUuids)
+        {
+            const auto *Child = gtirb::dyn_cast_or_null<gtirb::CodeBlock>(
+                gtirb::Node::getByUUID(Context, ChildUuid));
+            if(!Previous || !Child)
+            {
+                break;
+            }
+            auto E = addEdge(Previous, Child, Cfg);
+            Cfg[*E] = std::make_tuple(gtirb::ConditionalEdge::OnFalse,
+                                      gtirb::DirectEdge::IsDirect,
+                                      gtirb::EdgeType::Fallthrough);
+            Previous = Child;
+        }
     }
 }
 
@@ -12728,7 +12780,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // distinguish from an absolute pointer.
     recoverAnalyzerRel32Operands(Context, Module, Program);
     // These functions should not create additional symbols.
-    buildCFG(Context, Module, Program);
+    buildCFG(Context, Module, Program, AnalyzerCodeLabelChildren);
     recoverValidatedIdaCollapsedFunctions(Context, Module, Program);
     retypeMasmDataTargetShortBranches(Context, Module, Program);
     buildPadding(Module, Program);

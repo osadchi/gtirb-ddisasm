@@ -434,6 +434,53 @@ std::string upperCopy(std::string Text)
     return Text;
 }
 
+std::vector<std::string> extractIdaExactSymbolNames(const std::string &Text)
+{
+    auto IsNameStart = [](unsigned char C) {
+        return std::isalpha(C) || C == '_' || C == '?' || C == '@' || C == '$';
+    };
+    auto IsNameBody = [&](unsigned char C) {
+        return IsNameStart(C) || std::isdigit(C);
+    };
+
+    std::vector<std::string> Names;
+    for(size_t I = 0; I < Text.size();)
+    {
+        if(!IsNameStart(static_cast<unsigned char>(Text[I])))
+        {
+            ++I;
+            continue;
+        }
+        const size_t Begin = I++;
+        while(I < Text.size() && IsNameBody(static_cast<unsigned char>(Text[I])))
+        {
+            ++I;
+        }
+
+        size_t Previous = Begin;
+        while(Previous != 0
+              && std::isspace(static_cast<unsigned char>(Text[Previous - 1])))
+        {
+            --Previous;
+        }
+        size_t Next = I;
+        while(Next < Text.size()
+              && std::isspace(static_cast<unsigned char>(Text[Next])))
+        {
+            ++Next;
+        }
+        // A named address plus or minus an addend does not prove that the
+        // named byte itself is a control-flow boundary.
+        if((Previous != 0 && (Text[Previous - 1] == '+' || Text[Previous - 1] == '-'))
+           || (Next < Text.size() && (Text[Next] == '+' || Text[Next] == '-')))
+        {
+            continue;
+        }
+        Names.push_back(upperCopy(Text.substr(Begin, I - Begin)));
+    }
+    return Names;
+}
+
 bool isPointerLikeType(const std::string &Type)
 {
     return Type.find('*') != std::string::npos || containsCaseInsensitive(Type, "pointer");
@@ -930,6 +977,8 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::vector<IdaListingItem> IdaListingItems;
     std::vector<IdaProcedureInstruction> IdaProcedureInstructions;
     std::vector<IdaProcedureInstruction> IdaAllProcedureInstructions;
+    std::unordered_map<std::string, uint64_t> IdaProcedureLabels;
+    std::set<std::string> AmbiguousIdaProcedureLabels;
     std::vector<std::pair<uint64_t, uint64_t>> IdaCollapsedFunctionRanges;
     std::set<uint64_t> IdaDirectTransferStarts;
     std::set<uint64_t> IdaDirectCallStarts;
@@ -1125,6 +1174,25 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                             }
                         }
                         IdaListingItems.push_back(Item);
+
+                        if(InIdaProcedure && !ListingTokens.empty()
+                           && !ListingTokens.front().empty()
+                           && ListingTokens.front().back() == ':')
+                        {
+                            std::string Name = ListingTokens.front();
+                            Name.pop_back();
+                            Name = upperCopy(std::move(Name));
+                            if(AmbiguousIdaProcedureLabels.count(Name) == 0)
+                            {
+                                auto [It, Inserted] =
+                                    IdaProcedureLabels.emplace(Name, DataVa);
+                                if(!Inserted && It->second != DataVa)
+                                {
+                                    IdaProcedureLabels.erase(It);
+                                    AmbiguousIdaProcedureLabels.insert(std::move(Name));
+                                }
+                            }
+                        }
 
                         if(InIdaProcedure
                            && (Item.Kind == IdaListingKind::Data
@@ -1492,6 +1560,127 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
         Emitted.insert(Va);
     }
+
+    // Resolve code-label references only after every in-procedure label name
+    // has been seen.  A second streaming pass avoids retaining millions of
+    // listing strings.  The source instruction must independently exist in
+    // Ghidra with the same mnemonic, and an operand may name exactly one label
+    // without a textual addend.  The raw immediate is checked again later.
+    std::ifstream ReferenceStream(FileName);
+    bool InReferenceProcedure = false;
+    uint32_t ReferenceLineNumber = 0;
+    size_t ExactCodeLabelReferenceCount = 0;
+    std::set<std::pair<uint64_t, uint64_t>> EmittedCodeLabelReferences;
+    while(std::getline(ReferenceStream, Line))
+    {
+        ++ReferenceLineNumber;
+        const bool IsProcedureStart = containsCaseInsensitive(Line, " proc near")
+                                      || containsCaseInsensitive(Line, " proc far");
+        const bool IsProcedureEnd = containsCaseInsensitive(Line, " endp");
+        if(IsProcedureStart)
+        {
+            InReferenceProcedure = true;
+        }
+        else if(IsProcedureEnd)
+        {
+            InReferenceProcedure = false;
+        }
+        if(!InReferenceProcedure)
+        {
+            continue;
+        }
+
+        const auto Colon = Line.find(':');
+        if(Colon == std::string::npos || Line.size() < Colon + 9)
+        {
+            continue;
+        }
+        const std::string ListingSection = Line.substr(0, Colon);
+        if(AnalyzerCodeSections.count(ListingSection) == 0)
+        {
+            continue;
+        }
+
+        uint64_t SourceVa = 0;
+        try
+        {
+            size_t AddressLength = 0;
+            SourceVa = std::stoull(Line.substr(Colon + 1, 8), &AddressLength, 16);
+            if(AddressLength != 8)
+            {
+                continue;
+            }
+        }
+        catch(const std::exception &)
+        {
+            continue;
+        }
+
+        std::string Rest = Line.substr(Colon + 9);
+        if(const auto Comment = Rest.find(';'); Comment != std::string::npos)
+        {
+            Rest.erase(Comment);
+        }
+        std::vector<std::string> Tokens;
+        std::stringstream TokenStream(Rest);
+        for(std::string Token; TokenStream >> Token;)
+        {
+            Tokens.push_back(std::move(Token));
+        }
+
+        size_t MnemonicIndex = Tokens.size();
+        uint32_t MnemonicId = 0;
+        for(size_t I = 0; I < std::min<size_t>(4, Tokens.size()); ++I)
+        {
+            const auto Mnemonic = AnalyzerMnemonicIds.find(upperCopy(Tokens[I]));
+            if(Mnemonic != AnalyzerMnemonicIds.end())
+            {
+                MnemonicIndex = I;
+                MnemonicId = Mnemonic->second;
+                break;
+            }
+        }
+        const AnalyzerInstruction *AnalyzerInstructionAtSource =
+            findAnalyzerInstruction(SourceVa);
+        if(MnemonicIndex == Tokens.size() || AnalyzerInstructionAtSource == nullptr
+           || AnalyzerInstructionAtSource->MnemonicId != MnemonicId)
+        {
+            continue;
+        }
+
+        std::string Operands;
+        for(size_t I = MnemonicIndex + 1; I < Tokens.size(); ++I)
+        {
+            if(!Operands.empty())
+            {
+                Operands.push_back(' ');
+            }
+            Operands += Tokens[I];
+        }
+        std::vector<uint64_t> ReferencedLabels;
+        for(const std::string &Name : extractIdaExactSymbolNames(Operands))
+        {
+            auto Label = IdaProcedureLabels.find(Name);
+            if(Label != IdaProcedureLabels.end()
+               && AmbiguousIdaProcedureLabels.count(Name) == 0)
+            {
+                ReferencedLabels.push_back(Label->second);
+            }
+        }
+        if(ReferencedLabels.size() != 1
+           || !EmittedCodeLabelReferences.emplace(SourceVa, ReferencedLabels.front()).second)
+        {
+            continue;
+        }
+        addTuple(AnalyzerNamespace, "analyzer_ida_exact_code_label_reference",
+                 ReferenceLineNumber,
+                 std::to_string(SourceVa) + "\t"
+                     + std::to_string(ReferencedLabels.front()) + "\t"
+                     + std::to_string(AnalyzerInstructionAtSource->Size));
+        ++ExactCodeLabelReferenceCount;
+    }
+    std::cerr << "Loaded exact IDA/Ghidra code-label references: "
+              << ExactCodeLabelReferenceCount << "\n";
 
     // Turn each individual IDA data directive into an exact half-open range.
     // An explicit ALIGN already carries its computed size; every other item

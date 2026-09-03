@@ -246,6 +246,15 @@ binary_isa(ArchName):-
 .decl analyzer_ida_procedure_start(EA:address)
 .input analyzer_ida_procedure_start
 
+.decl analyzer_ida_exact_code_label_reference(Source:address,Target:address,Size:unsigned)
+.input analyzer_ida_exact_code_label_reference
+
+.decl analyzer_ida_exact_code_label_reference_final(Source:address,Target:address,Size:unsigned)
+.output analyzer_ida_exact_code_label_reference_final
+
+analyzer_ida_exact_code_label_reference_final(Source,Target,Size):-
+    analyzer_ida_exact_code_label_reference(Source,Target,Size).
+
 .decl analyzer_ida_noreturn_procedure(EA:address)
 .input analyzer_ida_noreturn_procedure
 

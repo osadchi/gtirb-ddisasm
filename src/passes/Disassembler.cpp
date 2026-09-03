@@ -3527,6 +3527,238 @@ recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Module,
     return RecoveredRanges;
 }
 
+// Preserve an explicit code-label boundary only when IDA references that label
+// exactly from an instruction which Ghidra independently decoded with the same
+// mnemonic, the raw instruction computes the exact target address, and Ghidra
+// also decodes the target address as an instruction.  This only partitions an
+// existing positive CodeBlock; it does not change code/data ownership, bytes,
+// expressions, or CFG edges.
+using SplitCodeBlockChildren =
+    std::map<gtirb::UUID, std::set<gtirb::UUID>>;
+
+SplitCodeBlockChildren
+splitAnalyzerConfirmedCodeLabels(gtirb::Context &Context,
+                                 gtirb::Module &Module,
+                                 souffle::SouffleProgram &Program)
+{
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::IA32)
+    {
+        return {};
+    }
+
+    std::map<uint64_t, uint64_t> AnalyzerInstructions;
+    for(auto &Tuple : *Program.getRelation("analyzer_ghidra_instruction_final"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            AnalyzerInstructions.emplace(static_cast<uint64_t>(Address), Size);
+        }
+    }
+
+    csh Decoder = 0;
+    if(cs_open(CS_ARCH_X86, CS_MODE_32, &Decoder) != CS_ERR_OK)
+    {
+        return {};
+    }
+    cs_option(Decoder, CS_OPT_DETAIL, CS_OPT_ON);
+    const ModuleByteReader Reader(Module);
+    std::set<uint64_t> Labels;
+    size_t CandidateReferences = 0;
+    size_t ValidatedReferences = 0;
+    for(auto &Tuple :
+        *Program.getRelation("analyzer_ida_exact_code_label_reference_final"))
+    {
+        gtirb::Addr SourceAddress, TargetAddress;
+        uint64_t Size;
+        Tuple >> SourceAddress >> TargetAddress >> Size;
+        ++CandidateReferences;
+        const uint64_t Source = static_cast<uint64_t>(SourceAddress);
+        const uint64_t Target = static_cast<uint64_t>(TargetAddress);
+        if(Size == 0 || Size > 15 || Target > std::numeric_limits<uint32_t>::max())
+        {
+            continue;
+        }
+
+        bool SourceCovered = false;
+        for(const gtirb::CodeBlock &Block : Module.findCodeBlocksOn(SourceAddress))
+        {
+            if(Block.getAddress() && Block.getSize() != 0)
+            {
+                const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+                if(Begin <= Source && Source - Begin <= Block.getSize()
+                   && Size <= Block.getSize() - (Source - Begin))
+                {
+                    SourceCovered = true;
+                    break;
+                }
+            }
+        }
+        if(!SourceCovered)
+        {
+            continue;
+        }
+
+        std::array<uint8_t, 15> Bytes{};
+        bool Complete = true;
+        for(uint64_t I = 0; I < Size; ++I)
+        {
+            auto Byte = Reader.read(Source + I, 1);
+            if(!Byte)
+            {
+                Complete = false;
+                break;
+            }
+            Bytes[I] = static_cast<uint8_t>(*Byte);
+        }
+        if(!Complete)
+        {
+            continue;
+        }
+
+        cs_insn *Decoded = nullptr;
+        const size_t Count =
+            cs_disasm(Decoder, Bytes.data(), Size, Source, 1, &Decoded);
+        bool ExactTarget = false;
+        if(Count == 1 && Decoded && Decoded->detail && Decoded->address == Source
+           && Decoded->size == Size && Decoded->detail->x86.encoding.imm_size != 0)
+        {
+            size_t ImmediateOperands = 0;
+            uint32_t ImmediateValue = 0;
+            const cs_x86 &X86 = Decoded->detail->x86;
+            for(size_t I = 0; I < X86.op_count; ++I)
+            {
+                if(X86.operands[I].type == X86_OP_IMM)
+                {
+                    ++ImmediateOperands;
+                    ImmediateValue = static_cast<uint32_t>(X86.operands[I].imm);
+                }
+            }
+            ExactTarget = ImmediateOperands == 1
+                          && ImmediateValue == static_cast<uint32_t>(Target);
+        }
+        if(Decoded)
+        {
+            cs_free(Decoded, Count);
+        }
+        if(ExactTarget)
+        {
+            Labels.insert(Target);
+            ++ValidatedReferences;
+        }
+    }
+    cs_close(&Decoder);
+
+    struct Split
+    {
+        gtirb::ByteInterval *Interval;
+        gtirb::CodeBlock *Block;
+        std::vector<uint64_t> Boundaries;
+    };
+    std::vector<Split> Splits;
+    size_t InteriorLabels = 0;
+    size_t InstructionLabels = 0;
+    size_t ConfirmedInteriorLabels = 0;
+    for(gtirb::CodeBlock &Block : Module.code_blocks())
+    {
+        if(!Block.getAddress() || Block.getSize() == 0 || !Block.getByteInterval())
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+        const uint64_t End = Begin + Block.getSize();
+        std::vector<uint64_t> Boundaries;
+        for(auto Label = Labels.upper_bound(Begin);
+            Label != Labels.end() && *Label < End; ++Label)
+        {
+            ++InteriorLabels;
+            auto Instruction = AnalyzerInstructions.find(*Label);
+            if(Instruction != AnalyzerInstructions.end()
+               && Instruction->second <= End - *Label)
+            {
+                ++InstructionLabels;
+                Boundaries.push_back(*Label);
+                ++ConfirmedInteriorLabels;
+            }
+        }
+        if(!Boundaries.empty())
+        {
+            Splits.push_back({Block.getByteInterval(), &Block, std::move(Boundaries)});
+        }
+    }
+
+    size_t SplitBlocks = 0;
+    size_t CreatedParts = 0;
+    SplitCodeBlockChildren Children;
+    for(Split &Item : Splits)
+    {
+        gtirb::ByteInterval &ByteInterval = *Item.Interval;
+        gtirb::CodeBlock &Block = *Item.Block;
+        if(!Block.getAddress() || !ByteInterval.getAddress())
+        {
+            continue;
+        }
+        const uint64_t Begin = static_cast<uint64_t>(*Block.getAddress());
+        const uint64_t End = Begin + Block.getSize();
+        const gtirb::DecodeMode DecodeMode = Block.getDecodeMode();
+        Item.Boundaries.push_back(End);
+        const uint64_t FirstBoundary = Item.Boundaries.front();
+        Block.setSize(FirstBoundary - Begin);
+        uint64_t Cursor = FirstBoundary;
+        ++CreatedParts;
+        for(auto Boundary = std::next(Item.Boundaries.begin());
+            Boundary != Item.Boundaries.end(); ++Boundary)
+        {
+            gtirb::CodeBlock *Child = ByteInterval.addBlock<gtirb::CodeBlock>(
+                Context,
+                Cursor - static_cast<uint64_t>(*ByteInterval.getAddress()),
+                *Boundary - Cursor, DecodeMode);
+            Children[Block.getUUID()].insert(Child->getUUID());
+            Cursor = *Boundary;
+            ++CreatedParts;
+        }
+        ++SplitBlocks;
+    }
+    if(SplitBlocks != 0)
+    {
+        std::cerr << "INFO: Split " << SplitBlocks << " IA32 code blocks into "
+                  << CreatedParts
+                  << " parts at analyzer-confirmed in-procedure labels\n";
+    }
+    std::cerr << "INFO: IA32 code-label evidence: " << Labels.size()
+              << " labels from " << ValidatedReferences << "/"
+              << CandidateReferences << " exact raw references, "
+              << AnalyzerInstructions.size() << " instructions, "
+              << InteriorLabels << " interior labels, " << InstructionLabels
+              << " exact instruction matches, " << ConfirmedInteriorLabels
+              << " consensus boundaries\n";
+    return Children;
+}
+
+void propagateSplitCodeBlockFunctionOwnership(
+    gtirb::Module &Module, const SplitCodeBlockChildren &Children)
+{
+    auto *FunctionBlocks =
+        Module.getAuxData<gtirb::schema::FunctionBlocks>();
+    if(!FunctionBlocks)
+    {
+        return;
+    }
+    for(auto &[Function, Blocks] : *FunctionBlocks)
+    {
+        for(const auto &[Parent, ChildBlocks] : Children)
+        {
+            if(Blocks.count(Parent) != 0)
+            {
+                Blocks.insert(ChildBlocks.begin(), ChildBlocks.end());
+            }
+        }
+    }
+}
+
 // Recover a run that recursive descent left as data even though every
 // instruction in the run was independently decoded by Ghidra and IDA inside
 // an IDA procedure.  The data must form a complete island between two existing
@@ -12444,6 +12676,8 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     recoverAnalyzerUd2Blocks(Context, Module, Program);
     recoverIdaCallFallthroughResynchronizations(Context, Module, Program);
     recoverIdaRel32TerminatedCodeBlocks(Context, Module, Program);
+    const SplitCodeBlockChildren AnalyzerCodeLabelChildren =
+        splitAnalyzerConfirmedCodeLabels(Context, Module, Program);
     finalizeNativePeX64LoopFallthroughPcRelativeCode(
         Context, Module, Program, NativeLoopFallthroughCodeInstructions, true);
     buildCfiDirectives(Module, Program);
@@ -12457,6 +12691,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     expandSymbolForwarding(Module, Program);
     purgeRelations(Program, {"got_reference"});
     buildFunctions(Module, Program);
+    propagateSplitCodeBlockFunctionOwnership(Module, AnalyzerCodeLabelChildren);
     // This should be done after creating all the symbols.
     connectSymbolsToBlocks(Context, Module, Program);
     std::map<gtirb::UUID, uint64_t> RecoveredAnalyzerFallthroughBlockOwners;

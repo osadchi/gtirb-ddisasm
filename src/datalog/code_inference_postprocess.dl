@@ -91,6 +91,7 @@
 // entry.  This is independent address and control-flow evidence; either half
 // alone is intentionally insufficient for retyping bytes.
 .decl analyzer_address_taken_call_block(Block:address,Size:unsigned)
+.output analyzer_address_taken_call_block
 
 .decl analyzer_missing_procedure_instruction(EA:address,Size:unsigned)
 .output analyzer_missing_procedure_instruction

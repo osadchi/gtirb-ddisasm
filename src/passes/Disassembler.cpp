@@ -3247,6 +3247,28 @@ recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Module,
         uint64_t Begin;
         uint64_t Size;
     };
+    std::set<std::pair<uint64_t, uint64_t>> AddressTakenCallBlocks;
+    for(auto &Tuple : *Program.getRelation("analyzer_address_taken_call_block"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            AddressTakenCallBlocks.emplace(static_cast<uint64_t>(Address), Size);
+        }
+    }
+    std::map<uint64_t, uint64_t> AnalyzerInstructions;
+    for(auto &Tuple : *Program.getRelation("analyzer_ghidra_instruction_final"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        if(Size != 0)
+        {
+            AnalyzerInstructions.emplace(static_cast<uint64_t>(Address), Size);
+        }
+    }
     std::vector<AnalyzerBlock> Blocks;
     for(auto &Tuple : *Program.getRelation("analyzer_missing_strong_flow_block"))
     {
@@ -3448,18 +3470,51 @@ recoverAnalyzerStrongFlowBlocks(gtirb::Context &Context, gtirb::Module &Module,
                 (*Alignments)[Data->getUUID()] = *Fragment.Alignment;
             }
         }
+        size_t CreatedBlocks = 0;
         for(size_t Index = First; Index < Last; ++Index)
         {
-            gtirb::CodeBlock *Code = ByteInterval.addBlock<gtirb::CodeBlock>(
-                Context,
-                Blocks[Index].Begin - static_cast<uint64_t>(*ByteInterval.getAddress()),
-                Blocks[Index].Size, gtirb::DecodeMode::Default);
-            if(Index == First && RecoveredAlignment && Alignments)
+            const uint64_t BlockBegin = Blocks[Index].Begin;
+            const uint64_t BlockEnd = BlockBegin + Blocks[Index].Size;
+            std::vector<std::pair<uint64_t, uint64_t>> Partitions;
+            if(AddressTakenCallBlocks.count({BlockBegin, Blocks[Index].Size}) != 0)
             {
-                (*Alignments)[Code->getUUID()] = *RecoveredAlignment;
+                uint64_t Cursor = BlockBegin;
+                while(Cursor < BlockEnd)
+                {
+                    auto Instruction = AnalyzerInstructions.find(Cursor);
+                    if(Instruction == AnalyzerInstructions.end()
+                       || Instruction->second > BlockEnd - Cursor)
+                    {
+                        Partitions.clear();
+                        break;
+                    }
+                    Partitions.emplace_back(Cursor, Instruction->second);
+                    Cursor += Instruction->second;
+                }
+                if(Cursor != BlockEnd)
+                {
+                    Partitions.clear();
+                }
+            }
+            if(Partitions.empty())
+            {
+                Partitions.emplace_back(BlockBegin, Blocks[Index].Size);
+            }
+            for(const auto &[Begin, Size] : Partitions)
+            {
+                gtirb::CodeBlock *Code = ByteInterval.addBlock<gtirb::CodeBlock>(
+                    Context,
+                    Begin - static_cast<uint64_t>(*ByteInterval.getAddress()),
+                    Size, gtirb::DecodeMode::Default);
+                if(Index == First && Begin == BlockBegin
+                   && RecoveredAlignment && Alignments)
+                {
+                    (*Alignments)[Code->getUUID()] = *RecoveredAlignment;
+                }
+                ++CreatedBlocks;
             }
         }
-        RecoveredBlocks += Last - First;
+        RecoveredBlocks += CreatedBlocks;
         RecoveredRanges.emplace_back(RunBegin, RunEnd);
         First = Last;
     }

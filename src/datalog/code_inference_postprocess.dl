@@ -178,6 +178,20 @@ analyzer_ida_pointer_record_overlap_final(EA,Size):-
 analyzer_ida_multi_scalar_data_run_final(EA,Size):-
     analyzer_ida_multi_scalar_data_run(EA,Size).
 
+.decl analyzer_ida_explicit_data_run_final(EA:address,Size:unsigned)
+.output analyzer_ida_explicit_data_run_final
+
+analyzer_ida_explicit_data_run_final(EA,Size):-
+    binary_isa("X86"),
+    analyzer_ida_explicit_data_run(EA,Size).
+
+.decl analyzer_ghidra_instruction_final(EA:address,Size:unsigned)
+.output analyzer_ghidra_instruction_final
+
+analyzer_ghidra_instruction_final(EA,Size):-
+    binary_isa("X86"),
+    analyzer_ghidra_instruction(EA,Size).
+
 .decl analyzer_ida_exact_data_item_final(EA:address,Size:unsigned)
 .output analyzer_ida_exact_data_item_final
 
@@ -583,11 +597,12 @@ analyzer_missing_strong_flow_block(Block,Size):-
     analyzer_strong_flow_block(Block,Size),
     !analyzer_jump_table_entry_start(Block).
 
-.decl analyzer_missing_function_fallthrough_block(Block:address,Size:unsigned)
+.decl analyzer_missing_function_fallthrough_block(Block:address,Size:unsigned,Function:address)
 .output analyzer_missing_function_fallthrough_block
 
-analyzer_missing_function_fallthrough_block(Block,Size):-
+analyzer_missing_function_fallthrough_block(Block,Size,Function):-
     analyzer_function_fallthrough_block(Block,Size),
+    analyzer_code_block_function(Block,Size,Function),
     !analyzer_jump_table_entry_start(Block),
     !refined_block(Block).
 

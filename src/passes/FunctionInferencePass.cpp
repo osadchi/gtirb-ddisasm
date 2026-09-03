@@ -23,6 +23,7 @@
 #include "FunctionInferencePass.h"
 
 #include <boost/uuid/uuid_generators.hpp>
+#include <optional>
 
 #include "../AuxDataSchema.h"
 #include "../gtirb-decoder/CompositeLoader.h"
@@ -150,6 +151,66 @@ void FunctionInferencePass::transformImpl(AnalysisPassResult& Result, gtirb::Con
                 FunctionBlocks[FunctionIt->second].insert(Block->getUUID());
         }
     }
+
+    // A bounded fallthrough recovery can prove that selected code belongs to
+    // an existing analyzer function before this pass runs. Function inference
+    // may nevertheless make a local label inside that range a separate
+    // function. Merge only a partition whose every entry block carries the
+    // same transient owner proof; an independently inferred entry therefore
+    // remains untouched.
+    size_t MergedAnalyzerPartitions = 0;
+    if(const auto* BlockOwners =
+           Module.getAuxData<gtirb::schema::AnalyzerFallthroughBlockOwners>())
+    {
+        std::vector<gtirb::UUID> FunctionsToMerge;
+        std::map<gtirb::UUID, gtirb::UUID> MergeTargets;
+        for(const auto& [FunctionUuid, Entries] : FunctionEntries)
+        {
+            if(Entries.empty())
+                continue;
+            std::optional<uint64_t> OwnerAddress;
+            bool SameOwner = true;
+            for(const gtirb::UUID& EntryBlock : Entries)
+            {
+                auto OwnerIt = BlockOwners->find(EntryBlock);
+                if(OwnerIt == BlockOwners->end()
+                   || (OwnerAddress && *OwnerAddress != OwnerIt->second))
+                {
+                    SameOwner = false;
+                    break;
+                }
+                OwnerAddress = OwnerIt->second;
+            }
+            if(!SameOwner || !OwnerAddress)
+                continue;
+            auto OwnerFunction =
+                FunctionEntry2function.find(gtirb::Addr(*OwnerAddress));
+            if(OwnerFunction == FunctionEntry2function.end()
+               || OwnerFunction->second == FunctionUuid)
+                continue;
+            FunctionsToMerge.push_back(FunctionUuid);
+            MergeTargets.emplace(FunctionUuid, OwnerFunction->second);
+        }
+        for(const gtirb::UUID& FunctionUuid : FunctionsToMerge)
+        {
+            const gtirb::UUID& OwnerFunction = MergeTargets.at(FunctionUuid);
+            if(auto It = FunctionBlocks.find(FunctionUuid);
+               It != FunctionBlocks.end())
+            {
+                FunctionBlocks[OwnerFunction].insert(It->second.begin(),
+                                                     It->second.end());
+            }
+            FunctionEntries.erase(FunctionUuid);
+            FunctionBlocks.erase(FunctionUuid);
+            FunctionNames.erase(FunctionUuid);
+            ++MergedAnalyzerPartitions;
+        }
+    }
+    Module.removeAuxData<gtirb::schema::AnalyzerFallthroughBlockOwners>();
+    if(MergedAnalyzerPartitions != 0)
+        std::cerr << "INFO: Merged " << MergedAnalyzerPartitions
+                  << " analyzer-owned function partitions after inference\n";
+
     Module.removeAuxData<gtirb::schema::FunctionEntries>();
     Module.removeAuxData<gtirb::schema::FunctionBlocks>();
     Module.removeAuxData<gtirb::schema::FunctionNames>();

@@ -55,6 +55,7 @@ void registerAuxDataTypes()
     gtirb::AuxDataContainer::registerAuxDataType<BinaryType>();
     gtirb::AuxDataContainer::registerAuxDataType<ArchInfo>();
     gtirb::AuxDataContainer::registerAuxDataType<Sccs>();
+    gtirb::AuxDataContainer::registerAuxDataType<AnalyzerFallthroughBlockOwners>();
     gtirb::AuxDataContainer::registerAuxDataType<Relocations>();
     gtirb::AuxDataContainer::registerAuxDataType<Encodings>();
     gtirb::AuxDataContainer::registerAuxDataType<SectionProperties>();

@@ -587,6 +587,14 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         }
         addTuple(AnalyzerNamespace, "analyzer_code_block", LineNumber,
                  std::to_string(Start) + "\t" + std::to_string(Size));
+        getField(Header, Row, "function_entry", FunctionEntry);
+        uint64_t FunctionEntryAddress = 0;
+        if(parseUnsigned(FunctionEntry, FunctionEntryAddress))
+        {
+            addTuple(AnalyzerNamespace, "analyzer_code_block_function", LineNumber,
+                     std::to_string(Start) + "\t" + std::to_string(Size) + "\t"
+                         + std::to_string(FunctionEntryAddress));
+        }
         ++Count;
 
         if(getField(Header, Row, "flow_dests", FlowDestinations))
@@ -621,7 +629,6 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
             CodeSectionBytes[Section] += Size;
         }
 
-        getField(Header, Row, "function_entry", FunctionEntry);
         getField(Header, Row, "fallthrough", FallthroughText);
         if(HavePreviousFallthrough && PreviousFallthrough == Start
            && !FunctionEntry.empty() && FunctionEntry == PreviousFunctionEntry)

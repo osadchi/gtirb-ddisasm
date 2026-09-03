@@ -82,6 +82,15 @@ namespace gtirb
             typedef std::map<gtirb::UUID, int64_t> Type;
         };
 
+        /// \brief Transient ownership evidence for code blocks recovered from
+        /// analyzer-confirmed intra-function fallthrough ranges. The function
+        /// inference pass consumes and removes this table before serialization.
+        struct AnalyzerFallthroughBlockOwners
+        {
+            static constexpr const char* Name = "analyzerFallthroughBlockOwners";
+            typedef std::map<gtirb::UUID, uint64_t> Type;
+        };
+
         /// \brief Auxiliary data describing a binary's relocation records.
         struct Relocations
         {

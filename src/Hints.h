@@ -69,6 +69,7 @@ private:
         uint64_t Size;
         uint32_t MnemonicId;
         bool InFunction;
+        uint64_t FunctionOwner;
     };
 
     void addTuple(const std::string& Namespace, const std::string& RelationName,
@@ -88,6 +89,10 @@ private:
     // unordered_map node (and a duplicate function-membership node) per row.
     std::vector<AnalyzerInstruction> AnalyzerInstructions;
     std::unordered_map<std::string, uint32_t> AnalyzerMnemonicIds;
+    // Exact starts exported by the analyzer.  Function ownership only needs
+    // to be materialized for these starts; emitting it for every instruction
+    // needlessly duplicates millions of rows on large binaries.
+    std::set<uint64_t> AnalyzerCodeBlockStarts;
     // Section names which the analyzer actually populated with code blocks.
     std::set<std::string> AnalyzerCodeSections;
     // Largest analyzer-populated code section.  IDA-only recovery is reserved

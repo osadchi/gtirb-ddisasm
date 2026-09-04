@@ -193,6 +193,54 @@ analyzer_ghidra_instruction_final(EA,Size):-
     binary_isa("X86"),
     analyzer_ghidra_instruction(EA,Size).
 
+// Keep compact analyzer topology facts alive for the native post-pass.  The
+// raw input relations may be purged after their last Datalog consumer even
+// though the native recovery still needs them.
+.decl analyzer_code_block_final(EA:address,Size:unsigned)
+.output analyzer_code_block_final
+
+analyzer_code_block_final(EA,Size):-
+    analyzer_code_block(EA,Size).
+
+.decl analyzer_code_block_function_final(EA:address,Size:unsigned,Owner:address)
+.output analyzer_code_block_function_final
+
+analyzer_code_block_function_final(EA,Size,Owner):-
+    analyzer_code_block_function(EA,Size,Owner).
+
+.decl analyzer_code_block_fallthrough_final(From:address,To:address)
+.output analyzer_code_block_fallthrough_final
+
+analyzer_code_block_fallthrough_final(From,To):-
+    analyzer_code_block_fallthrough(From,To).
+
+.decl analyzer_ghidra_instruction_function_final(EA:address,Size:unsigned,Owner:address)
+.output analyzer_ghidra_instruction_function_final
+
+analyzer_ghidra_instruction_function_final(EA,Size,Owner):-
+    analyzer_ghidra_instruction_function(EA,Size,Owner).
+
+.decl analyzer_ida_procedure_start_final(EA:address)
+.output analyzer_ida_procedure_start_final
+
+analyzer_ida_procedure_start_final(EA):-
+    analyzer_ida_procedure_start(EA).
+
+// Preserve address-taken ownership through the Datalog purge.  Native code
+// recovery uses these projections to distinguish a real embedded thunk from
+// arbitrary bytes in an IDA data record which merely decode as a jump.
+.decl analyzer_data_xref_final(From:address,To:address)
+.output analyzer_data_xref_final
+
+analyzer_data_xref_final(From,To):-
+    analyzer_data_xref(From,To).
+
+.decl analyzer_data_object_address_final(EA:address)
+.output analyzer_data_object_address_final
+
+analyzer_data_object_address_final(EA):-
+    analyzer_data_object_address(EA).
+
 .decl analyzer_ida_exact_data_item_final(EA:address,Size:unsigned)
 .output analyzer_ida_exact_data_item_final
 
@@ -448,6 +496,7 @@ analyzer_retyped_delphi_property_block(Block):-
 // destination together are stronger structural evidence that the bytes are
 // data.
 .decl analyzer_jump_table_entry_start(EA:address)
+.output analyzer_jump_table_entry_start
 
 analyzer_jump_table_entry_start(EA):-
     analyzer_jump_table_entry(_,EA,_).

@@ -606,6 +606,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     uint32_t LineNumber = 1;
     uint64_t Count = 0;
     uint64_t FunctionFallthroughCount = 0;
+    uint64_t CodeBlockFallthroughCount = 0;
     uint64_t IntraCodeEdgeCount = 0;
     std::unordered_map<std::string, uint64_t> CodeSectionBytes;
     uint64_t PreviousFallthrough = 0;
@@ -634,6 +635,7 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         }
         addTuple(AnalyzerNamespace, "analyzer_code_block", LineNumber,
                  std::to_string(Start) + "\t" + std::to_string(Size));
+        AnalyzerCodeBlockStarts.insert(Start);
         getField(Header, Row, "function_entry", FunctionEntry);
         uint64_t FunctionEntryAddress = 0;
         if(parseUnsigned(FunctionEntry, FunctionEntryAddress))
@@ -677,6 +679,17 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
         }
 
         getField(Header, Row, "fallthrough", FallthroughText);
+        uint64_t Fallthrough = 0;
+        const bool HasFallthrough =
+            parseUnsigned(FallthroughText, Fallthrough);
+        if(HasFallthrough)
+        {
+            addTuple(AnalyzerNamespace, "analyzer_code_block_fallthrough",
+                     LineNumber,
+                     std::to_string(Start) + "\t"
+                         + std::to_string(Fallthrough));
+            ++CodeBlockFallthroughCount;
+        }
         if(HavePreviousFallthrough && PreviousFallthrough == Start
            && !FunctionEntry.empty() && FunctionEntry == PreviousFunctionEntry)
         {
@@ -685,7 +698,8 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
                      std::to_string(Start) + "\t" + std::to_string(Size));
             ++FunctionFallthroughCount;
         }
-        HavePreviousFallthrough = parseUnsigned(FallthroughText, PreviousFallthrough);
+        HavePreviousFallthrough = HasFallthrough;
+        PreviousFallthrough = Fallthrough;
         PreviousFunctionEntry = FunctionEntry;
     }
     std::cerr << "Loaded analyzer code blocks: " << Count << "\n";
@@ -700,6 +714,8 @@ void HintsLoader::readAnalyzerCodeBlocks(const std::string &FileName)
     }
     std::cerr << "Loaded analyzer intra-function fallthrough blocks: "
               << FunctionFallthroughCount << "\n";
+    std::cerr << "Loaded analyzer code-block fallthrough edges: "
+              << CodeBlockFallthroughCount << "\n";
     std::cerr << "Loaded analyzer intra-code edges: " << IntraCodeEdgeCount << "\n";
 }
 
@@ -773,8 +789,11 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
                 static_cast<uint32_t>(AnalyzerMnemonicIds.size());
             const auto [MnemonicIt, Inserted] =
                 AnalyzerMnemonicIds.emplace(UpperMnemonic, NextMnemonicId);
+            uint64_t AnalyzerFunctionOwner = 0;
+            parseUnsigned(FunctionEntry, AnalyzerFunctionOwner);
             AnalyzerInstructions.push_back(
-                {Va, Size, MnemonicIt->second, !FunctionEntry.empty()});
+                {Va, Size, MnemonicIt->second, !FunctionEntry.empty(),
+                 AnalyzerFunctionOwner});
 
             // In 64-bit mode DS/SS/CS bases are fixed, so analyzer-confirmed
             // legacy overrides on an actual memory operand are redundant.
@@ -956,6 +975,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     uint64_t IdaSymbolicInstructionCount = 0;
     uint64_t IdaDwordRangeCount = 0;
     uint64_t IdaExactDataItemCount = 0;
+    uint64_t IdaByteSwitchTableCount = 0;
+    uint64_t IdaNumericByteRowCount = 0;
+    uint64_t IdaNumericWordCount = 0;
     bool HavePreviousOffsetDword = false;
     uint64_t PreviousOffsetDwordVa = 0;
     uint32_t PreviousOffsetDwordLine = 0;
@@ -1083,6 +1105,14 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                     }
                     CurrentDataVa = DataVa;
                     CurrentDataLine = LineNumber;
+                    if(containsCaseInsensitive(
+                           Line, "indirect table for switch statement"))
+                    {
+                        addTuple(AnalyzerNamespace,
+                                 "analyzer_ida_byte_switch_table", LineNumber,
+                                 std::to_string(DataVa));
+                        ++IdaByteSwitchTableCount;
+                    }
                     if(IsIdaProcedureStart)
                     {
                         IdaProcedureStarts.insert(DataVa);
@@ -1311,19 +1341,84 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                              + std::to_string(DataVa + AsciiSize));
                                 ++IdaAsciiStringCount;
                             }
-                            uint64_t Value = 0;
-                            // Only a single numeric byte is evidence here.
-                            // Strings, DUP expressions and symbolic operands
-                            // deliberately do not qualify.
-                            if(Operand.find(',') == std::string::npos
-                               && parseIdaUnsigned(Operand, Value) && Value <= 0xff)
+                            // Preserve multi-byte selector rows in a dedicated
+                            // relation.  Do not alter the generic listing-item
+                            // extent: doing so changes code/data scoring for
+                            // millions of unrelated DB directives.
+                            // IDA appends the ownership marker as a `;`
+                            // comment on the first selector row.  It is not
+                            // part of the DB operand list; remove it before
+                            // parsing so the marked row and its continuation
+                            // rows have identical numeric evidence.
+                            std::string NumericOperands = Operands;
+                            if(const size_t Semicolon = NumericOperands.find(';');
+                               Semicolon != std::string::npos)
                             {
-                                AnalyzerIdaByteData.insert(DataVa);
-                                addTuple(AnalyzerNamespace, "analyzer_ida_numeric_byte",
-                                         LineNumber, std::to_string(DataVa));
-                                IdaDataDirectives.push_back(
-                                    {DataVa, 1, LineNumber, false, false, ""});
-                                ++IdaByteCount;
+                                NumericOperands.resize(Semicolon);
+                            }
+                            std::stringstream OperandStream(NumericOperands);
+                            std::string ByteOperand;
+                            std::vector<uint64_t> ByteValues;
+                            while(std::getline(OperandStream, ByteOperand, ','))
+                            {
+                                uint64_t ByteValue = 0;
+                                if(!parseIdaUnsigned(ByteOperand, ByteValue)
+                                   || ByteValue > 0xff)
+                                {
+                                    ByteValues.clear();
+                                    break;
+                                }
+                                ByteValues.push_back(ByteValue);
+                            }
+                            if(!ByteValues.empty())
+                            {
+                                addTuple(
+                                    AnalyzerNamespace,
+                                    "analyzer_ida_numeric_byte_row", LineNumber,
+                                    std::to_string(DataVa) + "\t"
+                                        + std::to_string(ByteValues.size()));
+                                ++IdaNumericByteRowCount;
+                                if(ByteValues.size() == 1)
+                                {
+                                    IdaDataDirectives.push_back(
+                                        {DataVa, 1, LineNumber, false, false,
+                                         ""});
+                                    AnalyzerIdaByteData.insert(DataVa);
+                                    addTuple(
+                                        AnalyzerNamespace,
+                                        "analyzer_ida_numeric_byte", LineNumber,
+                                        std::to_string(DataVa));
+                                    ++IdaByteCount;
+                                }
+                            }
+                            break;
+                        }
+
+                        // Export explicit word values only to the dedicated
+                        // Delphi-record recognizer.  They are not generic data
+                        // or scalar evidence and must not affect selection.
+                        if(UpperToken == "DW")
+                        {
+                            std::string Operands;
+                            std::getline(Tokens, Operands);
+                            std::stringstream OperandStream(Operands);
+                            std::string Operand;
+                            uint64_t Index = 0;
+                            while(std::getline(OperandStream, Operand, ','))
+                            {
+                                uint64_t Value = 0;
+                                if(!parseIdaUnsigned(Operand, Value)
+                                   || Value > 0xffff)
+                                {
+                                    break;
+                                }
+                                addTuple(
+                                    AnalyzerNamespace,
+                                    "analyzer_ida_numeric_word", LineNumber,
+                                    std::to_string(DataVa + Index * 2) + "\t"
+                                        + std::to_string(Value));
+                                ++IdaNumericWordCount;
+                                ++Index;
                             }
                             break;
                         }
@@ -1550,6 +1645,14 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         {
             addTuple(AnalyzerNamespace, "analyzer_ida_function_instruction", LineNumber,
                      std::to_string(Va) + "\t" + std::to_string(Instruction->Size));
+            if(ActiveIdaProcedure != 0)
+            {
+                addTuple(AnalyzerNamespace,
+                         "analyzer_ida_function_instruction_owner", LineNumber,
+                         std::to_string(Va) + "\t"
+                             + std::to_string(Instruction->Size) + "\t"
+                             + std::to_string(ActiveIdaProcedure));
+            }
             ++IdaFunctionExactCount;
         }
         if(Instruction->InFunction)
@@ -2216,6 +2319,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         IdaDbCount != 0 || ScalarCount != 0 || IdaNumericTableScalarCount != 0
         || IdaOffsetDwordCount != 0 || ExactCodeLabelReferenceCount != 0;
     uint64_t GhidraInstructionCount = 0;
+    uint64_t GhidraInstructionFunctionCount = 0;
     if(NeedsGhidraInstructions)
     {
         for(const AnalyzerInstruction &Instruction : AnalyzerInstructions)
@@ -2224,10 +2328,22 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                      std::to_string(Instruction.Va) + "\t"
                          + std::to_string(Instruction.Size));
             ++GhidraInstructionCount;
+            if(Instruction.FunctionOwner != 0
+               && AnalyzerCodeBlockStarts.count(Instruction.Va) != 0)
+            {
+                addTuple(AnalyzerNamespace,
+                         "analyzer_ghidra_instruction_function", LineNumber,
+                         std::to_string(Instruction.Va) + "\t"
+                             + std::to_string(Instruction.Size) + "\t"
+                             + std::to_string(Instruction.FunctionOwner));
+                ++GhidraInstructionFunctionCount;
+            }
         }
     }
     std::cerr << "Loaded analyzer Ghidra instructions into Datalog: "
               << GhidraInstructionCount << "\n";
+    std::cerr << "Loaded analyzer instruction-owned code-block starts: "
+              << GhidraInstructionFunctionCount << "\n";
     std::cerr << "Loaded Ghidra/IDA consensus function instructions: " << Count << "\n";
     std::cerr << "Loaded Ghidra/IDA exact instructions: " << ExactCount << "\n";
     std::cerr << "Loaded exact instructions inside IDA procedures: "
@@ -2239,11 +2355,19 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded IDA direct-call fallthrough candidates: "
               << IdaCallFallthroughCount << "\n";
     std::cerr << "Loaded IDA direct rel32 code runs: " << IdaRel32CodeRunCount << "\n";
+    std::cerr << "Loaded IDA byte switch tables: "
+              << IdaByteSwitchTableCount << "\n";
+    std::cerr << "Loaded dedicated numeric DB rows: "
+              << IdaNumericByteRowCount << "\n";
+    std::cerr << "Loaded dedicated numeric DW operands: "
+              << IdaNumericWordCount << "\n";
     std::cerr << "Loaded IDA symbolic instruction candidates: "
               << IdaSymbolicInstructionCount << "\n";
     std::cerr << "Loaded IDA DWORD ranges: " << IdaDwordRangeCount << "\n";
     std::cerr << "Loaded exact IDA data items: " << IdaExactDataItemCount << "\n";
     std::cerr << "Loaded IDA collapsed functions: " << IdaCollapsedFunctionCount << "\n";
+    std::cerr << "Loaded explicit IDA procedure starts: "
+              << IdaProcedureStarts.size() << "\n";
     std::cerr << "Loaded IDA numeric data-run tails: " << IdaNumericRunTailCount << "\n";
     std::cerr << "Loaded IDA structure padding ranges: " << IdaStructurePaddingCount << "\n";
     std::cerr << "Loaded IDA numeric dwords: " << ScalarCount << "\n";
@@ -3035,6 +3159,7 @@ void HintsLoader::releaseAnalyzerScratch()
 {
     decltype(AnalyzerInstructions)().swap(AnalyzerInstructions);
     decltype(AnalyzerMnemonicIds)().swap(AnalyzerMnemonicIds);
+    decltype(AnalyzerCodeBlockStarts)().swap(AnalyzerCodeBlockStarts);
     decltype(AnalyzerCodeSections)().swap(AnalyzerCodeSections);
     decltype(AnalyzerPrimaryCodeSection)().swap(AnalyzerPrimaryCodeSection);
     decltype(AnalyzerIdaByteData)().swap(AnalyzerIdaByteData);

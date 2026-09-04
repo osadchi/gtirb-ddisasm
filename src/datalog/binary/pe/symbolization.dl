@@ -320,6 +320,26 @@ symbolic_operand_point(EA,Index,200,"analyzer-confirmed PE32 absolute operand"):
 // exceptions (resources, confirmed address operands, and imports).  This is
 // derived solely from PE metadata and contains no image-specific values or
 // addresses.
+//
+// A logical immediate which happens to equal the preferred image base is an
+// especially important instance of that rule.  Analyzer xrefs commonly label
+// constants such as TEST/OR ..., 0x400000 as __ImageBase even though the value
+// is a bit mask.  Unlike an address, the PE loader deliberately does not
+// relocate that immediate.  Make the loader contract a hard veto here: the
+// generic analyzer-code-address exception below must not turn the mask back
+// into a layout-dependent symbolic expression.
+suppressed_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    relocation(_,"HIGHLOW",_,_,_,_,_),
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    base_address(ImageBase),
+    Dest = ImageBase,
+    instruction_get_operation(EA,Operation),
+    arch.logic_operation(Operation),
+    instruction_immediate_offset(EA,Index,Offset,4),
+    !relocation(EA+Offset,"HIGHLOW",_,_,_,_,_).
+
 suppressed_symbolic_operand(EA,Index):-
     binary_format("PE"),
     binary_isa("X86"),

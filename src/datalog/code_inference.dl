@@ -333,11 +333,19 @@ basic_target(Val):-
         ;
         analyzer_flow_target(Val)
         ;
-        // A Ghidra code-block boundary that IDA independently decodes inside
-        // a declared procedure is a valid exploration root even when ordinary
-        // recursive descent cannot reach it (for example, code after a return).
+        // Seed a declared entry or an otherwise disconnected analyzer span.
+        // An ordinary intra-procedure fallthrough boundary is not a new
+        // exploration root: making it basic_target also makes it block_limit,
+        // cutting native value propagation (including PE ImageBase tracking)
+        // at every arbitrary analyzer partition. Real branch/call targets are
+        // still supplied independently by analyzer_flow_target above.
         analyzer_code_block(Val,_),
-        analyzer_ida_function_instruction(Val,_)
+        analyzer_ida_function_instruction(Val,_),
+        (
+            analyzer_ida_procedure_start(Val);
+            analyzer_function_entry(Val);
+            !analyzer_code_block_fallthrough(_,Val)
+        )
         ;
         relative_address(_,_,_,_,Val,_)
         ;

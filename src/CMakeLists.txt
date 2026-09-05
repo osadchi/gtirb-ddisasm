@@ -502,6 +502,8 @@ add_executable(ddisasm Registration.cpp Main.cpp Functors.cpp)
 
 if(${CMAKE_CXX_COMPILER_ID} STREQUAL MSVC)
   find_package(mimalloc CONFIG REQUIRED)
+  target_compile_definitions(ddisasm_pipeline PRIVATE DDISASM_USE_MIMALLOC)
+  target_link_libraries(ddisasm_pipeline PRIVATE mimalloc psapi)
   target_compile_definitions(ddisasm PRIVATE SOUFFLE_USE_MIMALLOC_BTREE)
   target_link_libraries(ddisasm PRIVATE mimalloc)
   foreach(DATALOG_TARGET ddisasm_datalog_x86_32 ddisasm_datalog_x86_64)

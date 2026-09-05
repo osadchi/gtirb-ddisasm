@@ -253,7 +253,8 @@ binary_isa(ArchName):-
 // needs the latter without falling back to an IDA-derived project shape.
 .decl analyzer_ghidra_instruction_function(EA:address,Size:unsigned,Owner:address)
 .input analyzer_ghidra_instruction_function
-.output analyzer_ghidra_instruction_function
+// Native consumers use only the _final projection.  Do not retain a second
+// complete instruction-owner table after that projection has been computed.
 
 .decl analyzer_ida_function_instruction(EA:address,Size:unsigned)
 .input analyzer_ida_function_instruction
@@ -265,6 +266,20 @@ binary_isa(ArchName):-
 .decl analyzer_ida_procedure_start(EA:address)
 .input analyzer_ida_procedure_start
 .output analyzer_ida_procedure_start
+
+// Complete instruction-start lattice and exclusive extent from an explicit
+// IDA PROC/ENDP pair.  Native recovery re-decodes the raw bytes and requires
+// independent PE relocation provenance before using these shape facts.
+// Only the IA32 atomic procedure-repair pass consumes this full lattice.
+// Keeping these input tables in other programs retains millions of unused
+// rows even though their ISA-filtered final projections are empty.
+#ifdef ARCH_IA32
+.decl analyzer_ida_procedure_instruction_start(EA:address,Owner:address)
+.input analyzer_ida_procedure_instruction_start
+
+.decl analyzer_ida_procedure_extent(Begin:address,End:address)
+.input analyzer_ida_procedure_extent
+#endif
 
 .decl analyzer_ida_exact_code_label_reference(Source:address,Target:address,Size:unsigned)
 .input analyzer_ida_exact_code_label_reference

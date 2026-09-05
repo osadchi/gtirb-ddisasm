@@ -21,12 +21,16 @@
 //
 //===----------------------------------------------------------------------===//
 #include "Hints.h"
+#include "IdaListingAddress.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -80,6 +84,13 @@ struct IdaProcedureInstruction
     uint64_t Procedure = 0;
     uint32_t Line = 0;
     uint64_t RunBegin = 0;
+};
+
+struct IdaProcedureEndMarker
+{
+    uint64_t Procedure = 0;
+    uint64_t TerminalInstruction = 0;
+    uint32_t Line = 0;
 };
 
 std::vector<std::string> splitTab(const std::string &Line)
@@ -999,6 +1010,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::vector<IdaListingItem> IdaListingItems;
     std::vector<IdaProcedureInstruction> IdaProcedureInstructions;
     std::vector<IdaProcedureInstruction> IdaAllProcedureInstructions;
+    std::vector<IdaProcedureEndMarker> IdaProcedureEndMarkers;
     std::unordered_map<std::string, uint64_t> IdaProcedureLabels;
     std::set<std::string> AmbiguousIdaProcedureLabels;
     std::vector<std::pair<uint64_t, uint64_t>> IdaCollapsedFunctionRanges;
@@ -1009,26 +1021,24 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     while(std::getline(Stream, Line))
     {
         ++LineNumber;
+        const auto ListingAddress = parseIdaListingAddress(Line);
         constexpr std::string_view CollapsedMarker = " BYTES: COLLAPSED FUNCTION";
         const size_t CollapsedPos = Line.find(CollapsedMarker);
-        const size_t CollapsedColon = Line.find(':');
-        if(CollapsedPos != std::string::npos && CollapsedColon != std::string::npos
-           && Line.size() >= CollapsedColon + 9)
+        if(CollapsedPos != std::string::npos && ListingAddress)
         {
             const size_t OpenBracket = Line.rfind('[', CollapsedPos);
             try
             {
-                size_t AddressLength = 0;
                 size_t SizeLength = 0;
-                const uint64_t Address = std::stoull(
-                    Line.substr(CollapsedColon + 1, 8), &AddressLength, 16);
+                const uint64_t Address = ListingAddress->Va;
                 const uint64_t Size =
                     OpenBracket == std::string::npos
                         ? 0
                         : std::stoull(Line.substr(OpenBracket + 1,
                                                   CollapsedPos - OpenBracket - 1),
                                      &SizeLength, 16);
-                if(AddressLength == 8 && SizeLength != 0 && Size != 0)
+                if(SizeLength != 0 && Size != 0
+                   && Size <= std::numeric_limits<uint64_t>::max() - Address)
                 {
                     IdaCollapsedFunctionRanges.emplace_back(Address, Address + Size);
                     IdaProcedureStarts.insert(Address);
@@ -1066,10 +1076,9 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             uint64_t DataVa = 0;
             try
             {
-                size_t Pos = 0;
-                DataVa = std::stoull(Line.substr(Colon + 1, 8), &Pos, 16);
-                if(Pos == 8)
+                if(ListingAddress)
                 {
+                    DataVa = ListingAddress->Va;
                     if(containsCaseInsensitive(Line, "Attributes: noreturn"))
                     {
                         IdaNoReturnProcedureStarts.insert(DataVa);
@@ -1128,7 +1137,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                      std::to_string(DataVa));
                         }
                     }
-                    std::string Rest = Line.substr(Colon + 1 + 8);
+                    std::string Rest = Line.substr(ListingAddress->ContentBegin);
                     auto Comment = Rest.find(';');
                     if(Comment != std::string::npos)
                     {
@@ -1205,6 +1214,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                         }
                         IdaListingItems.push_back(Item);
 
+                        if(IsIdaProcedureEnd && ActiveIdaProcedure != 0)
+                        {
+                            IdaProcedureEndMarkers.push_back(
+                                {ActiveIdaProcedure, DataVa, LineNumber});
+                        }
+
                         if(InIdaProcedure && !ListingTokens.empty()
                            && !ListingTokens.front().empty()
                            && ListingTokens.front().back() == ':')
@@ -1248,8 +1263,12 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
                                     const std::string Mnemonic = upperCopy(ListingTokens[I]);
                                     const bool IsDirectTransfer =
                                         Mnemonic == "CALL" || Mnemonic == "JMP";
+                                    const bool IsIdaReturn =
+                                        Mnemonic == "RETN" || Mnemonic == "RETF"
+                                        || Mnemonic == "IRET"
+                                        || Mnemonic == "IRETD";
                                     if(AnalyzerMnemonicIds.count(Mnemonic) != 0
-                                       || IsDirectTransfer)
+                                       || IsDirectTransfer || IsIdaReturn)
                                     {
                                         if(ActiveIdaCodeRun == 0
                                            || PreviousIdaInstruction == 0
@@ -1595,27 +1614,13 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         }
 
         constexpr size_t PrefixSize = 6;
-        constexpr size_t AddressSize = 8;
-        if(Line.size() <= PrefixSize + AddressSize
+        if(!ListingAddress || ListingAddress->SectionEnd != PrefixSize - 1
            || !containsCaseInsensitive(Line.substr(0, PrefixSize), ".text:"))
         {
             continue;
         }
 
-        uint64_t Va = 0;
-        try
-        {
-            size_t Pos = 0;
-            Va = std::stoull(Line.substr(PrefixSize, AddressSize), &Pos, 16);
-            if(Pos != AddressSize)
-            {
-                continue;
-            }
-        }
-        catch(const std::exception &)
-        {
-            continue;
-        }
+        const uint64_t Va = ListingAddress->Va;
 
         const AnalyzerInstruction *Instruction = findAnalyzerInstruction(Va);
         if(Instruction == nullptr || Emitted.count(Va) != 0)
@@ -1623,7 +1628,7 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             continue;
         }
 
-        std::string Rest = Line.substr(PrefixSize + AddressSize);
+        std::string Rest = Line.substr(ListingAddress->ContentBegin);
         auto Begin = Rest.find_first_not_of(" \t");
         if(Begin == std::string::npos)
         {
@@ -1693,33 +1698,20 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
             continue;
         }
 
-        const auto Colon = Line.find(':');
-        if(Colon == std::string::npos || Line.size() < Colon + 9)
+        const auto ListingAddress = parseIdaListingAddress(Line);
+        if(!ListingAddress)
         {
             continue;
         }
-        const std::string ListingSection = Line.substr(0, Colon);
+        const std::string ListingSection = Line.substr(0, ListingAddress->SectionEnd);
         if(AnalyzerCodeSections.count(ListingSection) == 0)
         {
             continue;
         }
 
-        uint64_t SourceVa = 0;
-        try
-        {
-            size_t AddressLength = 0;
-            SourceVa = std::stoull(Line.substr(Colon + 1, 8), &AddressLength, 16);
-            if(AddressLength != 8)
-            {
-                continue;
-            }
-        }
-        catch(const std::exception &)
-        {
-            continue;
-        }
+        const uint64_t SourceVa = ListingAddress->Va;
 
-        std::string Rest = Line.substr(Colon + 9);
+        std::string Rest = Line.substr(ListingAddress->ContentBegin);
         if(const auto Comment = Rest.find(';'); Comment != std::string::npos)
         {
             Rest.erase(Comment);
@@ -1785,12 +1777,75 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     std::cerr << "Loaded exact IDA/Ghidra code-label references: "
               << ExactCodeLabelReferenceCount << "\n";
 
+    // Preserve the complete, explicit IDA procedure lattice independently of
+    // Ghidra.  The endp line repeats the address of the terminal instruction;
+    // the next distinct listing address is therefore the exclusive procedure
+    // end.  Native recovery still re-decodes every byte with Capstone and
+    // requires an independent relocated pointer to the entry, so these facts
+    // cannot turn an arbitrary textual PROC marker into code by themselves.
+    std::set<std::pair<uint64_t, uint64_t>> IdaProcedureInstructionStarts;
+    for(const IdaProcedureInstruction &Instruction :
+        IdaAllProcedureInstructions)
+    {
+        if(!IdaProcedureInstructionStarts.emplace(
+                Instruction.Procedure, Instruction.Va).second)
+            continue;
+        addTuple(AnalyzerNamespace,
+                 "analyzer_ida_procedure_instruction_start",
+                 Instruction.Line,
+                 std::to_string(Instruction.Va) + "\t"
+                     + std::to_string(Instruction.Procedure));
+    }
+    uint64_t IdaProcedureExtentCount = 0;
+    std::set<std::pair<uint64_t, uint64_t>> EmittedProcedureExtents;
+    // Both sequences retain listing-line order. Reuse the forward cursor:
+    // repeated addresses (including repeated ENDP addresses) must not rescan
+    // the same suffix once for every procedure. This preserves the first
+    // distinct-address rule without an index proportional to listing size.
+    auto NextProcedureItem = IdaListingItems.begin();
+    for(const IdaProcedureEndMarker &Marker : IdaProcedureEndMarkers)
+    {
+        uint64_t End = 0;
+        while(NextProcedureItem != IdaListingItems.end()
+              && (NextProcedureItem->Line <= Marker.Line
+                  || NextProcedureItem->Va == Marker.TerminalInstruction))
+        {
+            ++NextProcedureItem;
+        }
+        if(NextProcedureItem != IdaListingItems.end()
+           && NextProcedureItem->Va > Marker.TerminalInstruction
+           && NextProcedureItem->Va - Marker.TerminalInstruction <= 15)
+            End = NextProcedureItem->Va;
+        const auto FirstInstruction = IdaProcedureInstructionStarts.lower_bound(
+            {Marker.Procedure, 0});
+        const auto PastInstructions = IdaProcedureInstructionStarts.upper_bound(
+            {Marker.Procedure, std::numeric_limits<uint64_t>::max()});
+        if(End <= Marker.Procedure
+           || FirstInstruction == PastInstructions
+           || FirstInstruction->second != Marker.Procedure
+           || std::prev(PastInstructions)->second >= End
+           || IdaProcedureInstructionStarts.count(
+                  {Marker.Procedure, Marker.TerminalInstruction}) == 0
+           || !EmittedProcedureExtents.emplace(Marker.Procedure, End).second)
+            continue;
+        addTuple(AnalyzerNamespace, "analyzer_ida_procedure_extent",
+                 Marker.Line,
+                 std::to_string(Marker.Procedure) + "\t"
+                     + std::to_string(End));
+        ++IdaProcedureExtentCount;
+    }
+    std::cerr << "Loaded exact IDA procedure lattices: "
+              << IdaProcedureExtentCount << " extents, "
+              << IdaProcedureInstructionStarts.size()
+              << " instruction starts\n";
+
     // Turn each individual IDA data directive into an exact half-open range.
     // An explicit ALIGN already carries its computed size; every other item
     // ends at the next distinct listing address.  Never bridge a section/order
     // reset or an unusually large listing gap.
     std::sort(IdaCollapsedFunctionRanges.begin(), IdaCollapsedFunctionRanges.end());
     std::set<std::pair<uint64_t, uint64_t>> ExactDataItems;
+    size_t NextDistinctDataItem = 0;
     for(size_t I = 0; I < IdaListingItems.size(); ++I)
     {
         const auto &Item = IdaListingItems[I];
@@ -1801,7 +1856,10 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
         uint64_t Size = Item.Size;
         if(Size == 0)
         {
-            size_t J = I + 1;
+            // Every skipped item has the same address. Later items in that
+            // run can reuse its end, including a run extending to EOF.
+            size_t &J = NextDistinctDataItem;
+            J = std::max(J, I + 1);
             while(J < IdaListingItems.size()
                   && IdaListingItems[J].Va == Item.Va)
             {

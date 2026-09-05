@@ -24,6 +24,44 @@
 
 #include "passes/DatalogAnalysisPass.h"
 
+#ifdef DDISASM_USE_MIMALLOC
+#include <windows.h>
+#include <psapi.h>
+#include <mimalloc.h>
+#include <chrono>
+#include <iostream>
+
+namespace
+{
+void collectReleasedAnalyzerMemory(const AnalysisPass &Pass)
+{
+    PROCESS_MEMORY_COUNTERS_EX Before{};
+    PROCESS_MEMORY_COUNTERS_EX After{};
+    const bool HaveBefore = GetProcessMemoryInfo(
+        GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&Before), sizeof(Before));
+    const auto Start = std::chrono::steady_clock::now();
+
+    // The hint strings and previous pass have already been destroyed.  Return
+    // their unused allocator pages before Souffle starts its parallel fixed
+    // point. This does not trim the working set or discard any live table.
+    mi_collect(true);
+
+    const bool HaveAfter = GetProcessMemoryInfo(
+        GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&After), sizeof(After));
+    const auto Milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - Start).count();
+    std::cerr << "ALLOCATOR_RELEASE pass=" << Pass.getNameSlug()
+              << " milliseconds=" << Milliseconds;
+    if(HaveBefore && HaveAfter)
+        std::cerr << " private_before=" << Before.PrivateUsage
+                  << " private_after=" << After.PrivateUsage
+                  << " working_before=" << Before.WorkingSetSize
+                  << " working_after=" << After.WorkingSetSize;
+    std::cerr << '\n';
+}
+} // namespace
+#endif
+
 void AnalysisPipeline::configureDebugDir(const std::string &DebugDirRoot, bool MultiModule)
 {
     for(auto &Pass : Passes)
@@ -194,6 +232,10 @@ void AnalysisPipeline::run(gtirb::Context &Context, gtirb::Module &Module)
         {
             DatalogHints.insert(DatalogPass->getProgram(), DatalogPass->getNameSlug(),
                                 ConsumeDatalogHintsAfterInsert);
+#ifdef DDISASM_USE_MIMALLOC
+            if(ConsumeDatalogHintsAfterInsert)
+                collectReleasedAnalyzerMemory(*Pass);
+#endif
         }
 
         notifyPassPhase(AnalysisPassPhase::ANALYZE);

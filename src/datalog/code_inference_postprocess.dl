@@ -226,6 +226,27 @@ analyzer_ghidra_instruction_function_final(EA,Size,Owner):-
 analyzer_ida_procedure_start_final(EA):-
     analyzer_ida_procedure_start(EA).
 
+// Preserve the complete IDA procedure lattice for native atomic repair.
+// These input-only relations otherwise have no Datalog consumer and may not
+// remain materialized when the native post-pass runs.
+.decl analyzer_ida_procedure_instruction_start_final(EA:address,Owner:address)
+.output analyzer_ida_procedure_instruction_start_final
+
+#ifdef ARCH_IA32
+analyzer_ida_procedure_instruction_start_final(EA,Owner):-
+    binary_isa("X86"),
+    analyzer_ida_procedure_instruction_start(EA,Owner).
+#endif
+
+.decl analyzer_ida_procedure_extent_final(Begin:address,End:address)
+.output analyzer_ida_procedure_extent_final
+
+#ifdef ARCH_IA32
+analyzer_ida_procedure_extent_final(Begin,End):-
+    binary_isa("X86"),
+    analyzer_ida_procedure_extent(Begin,End).
+#endif
+
 // Preserve address-taken ownership through the Datalog purge.  Native code
 // recovery uses these projections to distinguish a real embedded thunk from
 // arbitrary bytes in an IDA data record which merely decode as a jump.

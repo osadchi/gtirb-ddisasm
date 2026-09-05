@@ -20,6 +20,9 @@ add_executable(
   CompositeLoader.Test.cpp
   ArchiveReader.Test.cpp
   InstructionRelations.Test.cpp
+  IdaListingAddress.Test.cpp
+  BlockIntervalQuery.Test.cpp
+  PeCodeOperands.Test.cpp
   DatalogIO.Test.cpp
   Functors.Test.cpp)
 

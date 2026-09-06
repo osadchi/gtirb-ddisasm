@@ -640,6 +640,105 @@ bool mergeGraph(Graph &Destination, const Graph &Source)
 
 } // namespace
 
+PeRuntimeScopes recoverPeRuntimeScopes(const gtirb::Module &Module)
+{
+    PeRuntimeScopes Result;
+    if(Module.getFileFormat() != gtirb::FileFormat::PE || Module.getISA() != gtirb::ISA::X64)
+        return Result;
+    const auto *Directories = Module.getAuxData<gtirb::schema::PeDataDirectories>();
+    if(!Directories) return Result;
+    const uint64_t Image = static_cast<uint64_t>(Module.getPreferredAddr());
+    if(Image > UINT64_MAX - UINT32_MAX) return Result;
+    ByteReader Reader(Module);
+    using Key = std::tuple<uint32_t,uint32_t,uint32_t>;
+    struct Record { Key Row; size_t Parent; bool Valid{false}; };
+    std::map<Key,size_t> Ids;
+    std::vector<Record> Records;
+    auto intern = [&](Key Row) {
+        auto [I,New] = Ids.emplace(Row,Records.size());
+        if(New) Records.push_back({Row,I->second,false});
+        return I->second;
+    };
+    auto readRow = [&](uint64_t At) -> std::optional<Key> {
+        if(!Reader.mapped(At,12)) return {};
+        auto B = Reader.read(At,4), E = Reader.read(At+4,4), U = Reader.read(At+8,4);
+        if(!B || !E || !U || !*B || *B >= *E || !*U || (*U & 3)
+           || !Reader.mapped(Image+*B,*E-*B) || Reader.executable(Image+*B) != true)
+            return {};
+        return Key{static_cast<uint32_t>(*B),static_cast<uint32_t>(*E),static_cast<uint32_t>(*U)};
+    };
+    for(const auto &[Type,Address,Size] : *Directories) if(Type == "EXCEPTION_TABLE")
+    {
+        if(!Size || Size%12 || !Reader.mapped(Address,Size)) return {};
+        for(uint64_t O=0; O<Size; O+=12)
+        {
+            ++Result.RuntimeFunctions;
+            if(auto R=readRow(Address+O)) intern(*R);
+            else ++Result.RejectedFunctions;
+        }
+    }
+    const size_t Original = Records.size();
+    // Each embedded parent is interned once. A cycle is finite here and is
+    // rejected below; no depth-limited optimistic fallback or quadratic walk.
+    for(size_t I=0; I<Records.size(); ++I)
+    {
+        const auto [B,E,U] = Records[I].Row;
+        const uint64_t At=Image+U;
+        auto VF=Reader.read(At,1), Count=Reader.read(At+2,1);
+        if(!VF || !Count) continue;
+        const auto Version=*VF&7, Flags=*VF>>3;
+        const uint64_t Bytes=4+2*((*Count+1)&~uint64_t{1});
+        if((Version!=1 && Version!=2) || Flags>7 || ((Flags&4) && (Flags&3))
+           || !Reader.mapped(At,Bytes+((Flags&4)?12:((Flags&3)?4:0)))) continue;
+        if(Flags&4)
+        {
+            const auto Parent=readRow(At+Bytes);
+            if(!Parent) continue;
+            const auto P=intern(*Parent); // vector may reallocate
+            Records[I].Parent=P;
+            ++Result.ChainedFunctions;
+            if(P==I) continue;
+        }
+        Records[I].Valid=true;
+    }
+    const size_t Invalid=Records.size();
+    std::vector<size_t> Root(Records.size(),Invalid);
+    std::vector<uint8_t> State(Records.size(),0);
+    for(size_t I=0; I<Records.size(); ++I) if(!State[I])
+    {
+        std::vector<size_t> Path;
+        size_t At=I, Resolved=Invalid;
+        while(!State[At])
+        {
+            State[At]=1; Path.push_back(At);
+            if(!Records[At].Valid) break;
+            if(Records[At].Parent==At) { Resolved=At; break; }
+            At=Records[At].Parent;
+        }
+        if(State[At]==2) Resolved=Root[At];
+        for(auto N:Path) { Root[N]=Resolved; State[N]=2; }
+    }
+    std::map<size_t,PeRuntimeScope> Families;
+    for(size_t I=0; I<Records.size(); ++I)
+    {
+        if(Root[I]==Invalid) { if(I<Original) ++Result.RejectedFunctions; continue; }
+        const auto [B,E,U]=Records[I].Row;
+        auto &Family=Families[Root[I]];
+        Family.Entry=Image+std::get<0>(Records[Root[I]].Row);
+        Family.Fragments.emplace_back(Image+B,Image+E);
+    }
+    for(auto &[RootId,Family]:Families)
+    {
+        auto &F=Family.Fragments;
+        std::sort(F.begin(),F.end()); F.erase(std::unique(F.begin(),F.end()),F.end());
+        bool Overlap=false;
+        for(size_t I=1; I<F.size(); ++I) Overlap|=F[I].first<F[I-1].second;
+        if(Overlap) { Result.RejectedFunctions+=F.size(); continue; }
+        Result.Scopes.push_back(std::move(Family));
+    }
+    return Result;
+}
+
 PeEhMetadata recoverPeEhMetadata(const gtirb::Module &Module)
 {
     PeEhMetadata Result;

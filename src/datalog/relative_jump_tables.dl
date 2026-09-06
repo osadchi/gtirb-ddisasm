@@ -258,20 +258,6 @@ A jump table begins at TableStart.
 */
 .decl jump_table_start(EA_jump:address,Size:unsigned,TableStart:address,TableRef:address,Scale:number)
 
-jump_table_start(EA_jump,Size,TableStart,as(Base,address),Scale):-
-    // Looks like a jump table access occurs at EA...
-    jump_table_element_access(EA,Size,TableStart,_),
-    // ...and the register defined at EA (Reg) is used as RegJump = Base + Reg * Scale
-    value_reg(EA_add,RegJump,EA,Reg,Scale,Base,_),
-    Reg != "NONE",
-    // ...and something jumps to that register.
-    reg_def_use.def_used(EA_add,RegJump,EA_jump,_),
-    (
-        reg_call(EA_jump,_);
-        reg_jump(EA_jump,_)
-    ),
-    code(EA_jump).
-
 //  mov REG, TableReference
 //  add REG, SIZE PTR [_*Size+TableStart] OR sub REG, SIZE PTR [_*Size+TableStart]
 //  jmp REG
@@ -439,12 +425,4 @@ can negate more advanced analyses.
 Since these were not propagated earlier, these edges were not used during value
 analysis.
 */
-relative_jump_table_entry(EA,TableStart,Size,Reference,Dest,Scale,Offset):-
-    !binary_isa("ARM"),
-    relative_jump_table_entry(LastEA,TableStart,Size,Reference,_,Scale,Offset),
-    !jump_table_max(TableStart,_),
-    EA = LastEA + Size,
-    !symbol(EA,_,_,_,_,_,_,_,_),
-    data_segment(BegData,EndData), BegData <= TableStart, EA+Size <= EndData,
-    next_data_limit(Prev, Next), Prev < EA, Next >= EA+Size,
-    relative_jump_table_entry_target(EA,TableStart,Size,Reference,Dest,Scale).
+#include "relative_jump_tables_control.dl"

@@ -389,7 +389,13 @@ int main(int argc, char **argv)
     }
     if(vm.count("analyzer-ida-listing"))
     {
-        Pipeline.loadAnalyzerIdaListing(vm["analyzer-ida-listing"].as<std::string>());
+        // The instruction lattice / extents are IA32-only Datalog inputs.
+        // Choose from the parsed module ISA, never the filename or project.
+        bool NeedsProcedureLattice = false;
+        for(const auto &Module : Modules)
+            NeedsProcedureLattice |= Module.getISA() == gtirb::ISA::IA32;
+        Pipeline.loadAnalyzerIdaListing(vm["analyzer-ida-listing"].as<std::string>(),
+                                       NeedsProcedureLattice);
     }
     if(vm.count("analyzer-data-units"))
     {

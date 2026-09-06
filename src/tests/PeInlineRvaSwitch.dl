@@ -1,0 +1,111 @@
+// Exercise the production rule with raw register names as well as normalized
+// families. Cases 1..4 mirror independently decoded LEA/MOV/ADD/JMP probes.
+.type address <: unsigned
+.type register <: symbol
+.decl binary_format(F:symbol)
+.decl binary_isa(I:symbol)
+.decl base_address(B:address)
+.decl data_uword(EA:address,N:unsigned,V:unsigned)
+.decl loaded_section(B:address,E:address,S:symbol)
+.decl section_property(S:symbol,P:symbol)
+.decl instruction(EA:address,N:unsigned,P:symbol,Op:symbol,O1:unsigned,O2:unsigned,O3:unsigned,O4:unsigned,I:unsigned,D:unsigned)
+.decl instruction_get_operation(EA:address,Op:symbol)
+.decl instruction_get_dest_op(EA:address,N:unsigned,O:unsigned)
+.decl instruction_get_src_op(EA:address,N:unsigned,O:unsigned)
+.decl instruction_memory_access_size(EA:address,O:unsigned,N:unsigned)
+.decl pc_relative_operand(EA:address,O:unsigned,T:address)
+.decl op_regdirect(O:unsigned,R:symbol)
+.decl op_indirect(O:unsigned,S:symbol,B:symbol,I:symbol,M:number,D:number,N:unsigned)
+.decl op_regdirect_contains_reg(O:unsigned,R:register)
+.decl reg_nonnull(A:register,B:register)
+.decl next(A:address,B:address)
+.decl reg_jump(EA:address,R:register)
+.decl analyzer_code_block(B:address,N:unsigned)
+.decl analyzer_data_xref(EA:address,T:address)
+.decl analyzer_indexed_dword_read_xref(EA:address,T:address)
+.comp Arch {
+    .decl load(EA:address,O:unsigned,D:unsigned,R:register,B:register,I:register,S:number,V:number)
+    .decl register_size_bytes(R:symbol,N:unsigned)
+    .decl reg_reg_arithmetic_operation(EA:address,D:register,A:register,B:register,S:number,V:number)
+    reg_reg_arithmetic_operation(EA,D,D,S,1,0):-
+        instruction(EA,_,_,"ADD",O1,O2,0,0,_,_),
+        op_regdirect_contains_reg(O1,S), op_regdirect_contains_reg(O2,D).
+    reg_reg_arithmetic_operation(EA,D,B,A,1,0):-reg_reg_arithmetic_operation(EA,D,A,B,1,0).
+}
+.init arch = Arch
+instruction_get_operation(EA,Op):-instruction(EA,_,_,Op,_,_,_,_,_,_).
+instruction_get_dest_op(EA,2,O):-instruction(EA,_,_,_,_,O,0,0,_,_), O != 0.
+instruction_get_src_op(EA,1,O):-instruction(EA,_,_,_,O,_,0,0,_,_), O != 0.
+reg_nonnull(R,R):-op_regdirect_contains_reg(_,R).
+binary_format("PE").
+binary_isa("X64").
+base_address(0x140000000).
+arch.register_size_bytes("RAX",8).
+arch.register_size_bytes("RBX",8).
+arch.register_size_bytes("RCX",8).
+arch.register_size_bytes("EAX",4).
+arch.register_size_bytes("EBX",4).
+arch.register_size_bytes("ECX",4).
+
+#include "binary/pe/inline_rva_switch.dl"
+
+.decl case(C:unsigned,SectionBytes:unsigned,InitBytes:unsigned,LeaRaw:symbol,Base:register,AddSrcRaw:symbol,AddDestRaw:symbol,Index:register)
+case(1,8,12,"RBX","RBX","RBX","RAX","RCX"). // valid; adjacent section is not this table
+case(2,8,12,"RAX","RAX","RAX","RAX","RCX"). // MOV EAX destroyed ImageBase
+case(3,8,12,"RBX","RBX","EBX","EAX","RCX"). // ADD truncated the sum
+case(4,8,12,"EBX","RBX","RBX","RAX","RCX"). // LEA lost the high bits
+case(5,8,12,"RBX","RBX","RBX","RAX","RAX"). // LoadedReg == IndexReg is valid
+case(6,4,12,"RBX","RBX","RBX","RAX","RCX"). // second DWORD belongs to next section
+case(7,6,12,"RBX","RBX","RBX","RAX","RCX"). // second DWORD straddles boundary
+case(8,12,4,"RBX","RBX","RBX","RAX","RCX"). // second DWORD uninitialized
+case(9,12,12,"RBX","RBX","RBX","RAX","RCX"). // all three DWORDs belong here
+case(10,8,12,"RBX","RBX","RBX","RAX","RBX"). // index was just set to ImageBase too
+case(11,8,12,"RBX","RBX","RBX","RAX","RCX"). // 67h address-size override
+case(12,8,12,"RBX","RBX","RBX","RAX","RCX"). // FS changes the effective base
+
+.decl location(C:unsigned,EA:address,T:address)
+location(C,0x140001000+C*0x100,0x140020000+C*0x20):-case(C,_,_,_,_,_,_,_).
+instruction(EA,7,"","LEA",C*10+1,C*10+2,0,0,0,0):-location(C,EA,_).
+op_regdirect(C*10+2,Raw):-case(C,_,_,Raw,_,_,_,_).
+op_regdirect_contains_reg(C*10+2,R):-case(C,_,_,_,R,_,_,_).
+pc_relative_operand(EA,1,0x140000000):-location(_,EA,_).
+instruction(EA+7,7,"","MOV",C*10+3,C*10+4,0,0,0,0):-location(C,EA,_).
+op_regdirect(C*10+4,"EAX"):-case(C,_,_,_,_,_,_,_).
+op_regdirect_contains_reg(C*10+4,"RAX"):-case(C,_,_,_,_,_,_,_).
+arch.load(EA+7,1,2,"RAX",R,I,4,as(T-0x140000000,number)):-location(C,EA,T),case(C,_,_,_,R,_,_,I).
+op_indirect(C*10+3,"NONE",R,I,4,as(T-0x140000000,number),4):-
+    location(C,_,T),case(C,_,_,_,R,_,_,I),C!=11,C!=12.
+op_indirect(C*10+3,"NONE","EBX","ECX",4,as(T-0x140000000,number),4):-location(C,_,T),C=11.
+op_indirect(C*10+3,"FS","RBX","RCX",4,as(T-0x140000000,number),4):-location(C,_,T),C=12.
+instruction_memory_access_size(EA+7,1,4):-location(_,EA,_).
+instruction(EA+14,3,"","ADD",C*10+5,C*10+6,0,0,0,0):-location(C,EA,_).
+op_regdirect(C*10+5,Raw):-case(C,_,_,_,_,Raw,_,_).
+op_regdirect(C*10+6,Raw):-case(C,_,_,_,_,_,Raw,_).
+op_regdirect_contains_reg(C*10+5,R):-case(C,_,_,_,R,_,_,_).
+op_regdirect_contains_reg(C*10+6,"RAX"):-case(C,_,_,_,_,_,_,_).
+op_regdirect_contains_reg(C*10+7,I):-case(C,_,_,_,_,_,_,I).
+instruction(EA+17,2,"","JMP",C*10+4,0,0,0,0,0):-location(C,EA,_).
+reg_jump(EA+17,"RAX"):-location(_,EA,_).
+next(EA,EA+7):-location(_,EA,_).
+next(EA+7,EA+14):-location(_,EA,_).
+next(EA+14,EA+17):-location(_,EA,_).
+analyzer_code_block(EA,24):-location(_,EA,_).
+analyzer_indexed_dword_read_xref(EA+7,T):-location(_,EA,T).
+analyzer_data_xref(0,0):-false.
+loaded_section(EA,EA+24,cat("code",to_string(C))):-location(C,EA,_).
+section_property(cat("code",to_string(C)),"Executable"):-case(C,_,_,_,_,_,_,_).
+loaded_section(T,T+N,cat("table",to_string(C))):-location(C,_,T),case(C,N,_,_,_,_,_,_).
+loaded_section(T+N,T+32,cat("next",to_string(C))):-location(C,_,T),case(C,N,_,_,_,_,_,_).
+loaded_section(0x140009000,0x140009040,"targets").
+section_property("targets","Executable").
+instruction(0x140009000,1,"","RET",0,0,0,0,0,0).
+data_uword(T,4,0x9000):-location(_,_,T).
+data_uword(T+4,4,0x9000):-location(C,_,T),case(C,_,N,_,_,_,_,_),N>=8.
+data_uword(T+8,4,0x9000):-location(C,_,T),case(C,_,N,_,_,_,_,_),N>=12.
+
+.decl expected(C:unsigned,Bytes:unsigned)
+expected(1,8). expected(5,8). expected(9,12).
+.decl passed(C:unsigned)
+.output passed
+passed(C):-expected(C,N),location(C,EA,T),pe_x64_inline_rva_switch_table(EA+17,T,N).
+passed(C):-case(C,_,_,_,_,_,_,_),!expected(C,_),location(C,EA,_),!pe_x64_inline_rva_switch_table(EA+17,_,_).

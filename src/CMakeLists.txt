@@ -134,6 +134,7 @@ else()
 endif()
 
 set(DATALOG_BASE_SOURCES
+    datalog/arch/intel/pe_call_clobbered.inc
     datalog/arch/arch.dl
     datalog/binary/elf/elf_binaries.dl
     datalog/binary/elf/exceptions.dl
@@ -142,6 +143,8 @@ set(DATALOG_BASE_SOURCES
     datalog/binary/pe/pe_binaries.dl
     datalog/binary/pe/exceptions.dl
     datalog/binary/pe/jump_tables.dl
+    datalog/binary/pe/inline_rva_xref.dl
+    datalog/binary/pe/inline_rva_switch.dl
     datalog/binary/pe/relocations.dl
     datalog/binary/pe/symbolization.dl
     datalog/basic_def_used.dl
@@ -161,6 +164,7 @@ set(DATALOG_BASE_SOURCES
     datalog/pointer_reattribution.dl
     datalog/register_type_analysis.dl
     datalog/relative_jump_tables.dl
+    datalog/relative_jump_tables_control.dl
     datalog/symbols.dl
     datalog/symbolization.dl
     datalog/use_def_analysis.dl

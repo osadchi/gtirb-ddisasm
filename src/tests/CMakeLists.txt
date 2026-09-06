@@ -21,8 +21,13 @@ add_executable(
   ArchiveReader.Test.cpp
   InstructionRelations.Test.cpp
   IdaListingAddress.Test.cpp
+  AnalyzerIndexedRead.Test.cpp
+  Hints.Test.cpp
   BlockIntervalQuery.Test.cpp
   PeCodeOperands.Test.cpp
+  PeControlEntryRecovery.Test.cpp
+  PeImageBaseFlow.Test.cpp
+  PeInlineRvaTables.Test.cpp
   DatalogIO.Test.cpp
   Functors.Test.cpp)
 
@@ -90,3 +95,32 @@ add_test(
   NAME TestDdisasm
   COMMAND $<TARGET_FILE:${PROJECT_NAME}>
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/")
+
+add_test(
+  NAME RelativeJumpTablesControl
+  COMMAND ${CMAKE_COMMAND}
+          -DSOUFFLE=${SOUFFLE}
+          -DDATALOG_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/../datalog
+          -DTEST_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}
+          -DTEST_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/relative-jump-tables-control
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/RelativeJumpTablesControl.cmake)
+
+add_test(
+  NAME InlineRvaXrefs
+  COMMAND ${CMAKE_COMMAND}
+          -DSOUFFLE=${SOUFFLE}
+          -DDATALOG_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/../datalog
+          -DTEST_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}
+          -DTEST_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/inline-rva-xrefs
+          -DRULE_TEST=InlineRvaXrefs -DEXPECTED_CASES=14
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/RelativeJumpTablesControl.cmake)
+
+add_test(
+  NAME PeInlineRvaSwitch
+  COMMAND ${CMAKE_COMMAND}
+          -DSOUFFLE=${SOUFFLE}
+          -DDATALOG_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/../datalog
+          -DTEST_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}
+          -DTEST_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/pe-inline-rva-switch
+          -DRULE_TEST=PeInlineRvaSwitch -DEXPECTED_CASES=12
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/RelativeJumpTablesControl.cmake)

@@ -1,0 +1,78 @@
+// Use the actual production xref rule. Inputs stand for a natively verified
+// ImageBase LEA / indexed DWORD MOV and independently decoded code targets.
+.type address <: unsigned
+.type register <: symbol
+.decl loaded_section(Begin:address,End:address,Section:symbol)
+.decl analyzer_data_xref(Mov:address,Target:address)
+.decl analyzer_indexed_dword_read_xref(Mov:address,Target:address)
+.decl pe_x64_inline_rva_switch_load(Def:address,Mov:address,Table:address,Value:register,Base:register)
+.decl pe_x64_inline_rva_switch_target(EA:address,Target:address)
+.decl pe_x64_inline_rva_switch_xref(Def:address,Mov:address,Table:address,Value:register,Base:register)
+
+#include "binary/pe/inline_rva_xref.dl"
+
+loaded_section(0x2000,0x2100,"text-a").
+loaded_section(0x2100,0x2200,"text-b").
+
+pe_x64_inline_rva_switch_load(1,10,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(2,20,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(3,30,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(4,40,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(5,50,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(6,60,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(7,70,0x20fc,"RAX","RBX").
+pe_x64_inline_rva_switch_load(8,80,0x2020,"RAX","RBX").
+pe_x64_inline_rva_switch_load(10,100,0x2028,"RAX","RBX").
+pe_x64_inline_rva_switch_load(11,110,0x2040,"RAX","RBX").
+pe_x64_inline_rva_switch_load(12,120,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(13,130,0x2004,"RAX","RBX").
+pe_x64_inline_rva_switch_load(14,140,0x2004,"RAX","RBX").
+
+// A preceding valid-looking DWORD must not change the raw start.
+pe_x64_inline_rva_switch_target(0x2000,0x1000).
+pe_x64_inline_rva_switch_target(0x2004,0x1010).
+pe_x64_inline_rva_switch_target(0x2008,0x1020).
+pe_x64_inline_rva_switch_target(0x200c,0x1020).
+// A gap at 0x2010 must stop the run, even if a later DWORD is valid.
+pe_x64_inline_rva_switch_target(0x2014,0x1030).
+pe_x64_inline_rva_switch_target(0x2024,0x1040).
+pe_x64_inline_rva_switch_target(0x20fc,0x1050).
+pe_x64_inline_rva_switch_target(0x2100,0x1060).
+// Misaligned plausible targets are not members of the DWORD run.
+pe_x64_inline_rva_switch_target(0x2006,0x1070).
+pe_x64_inline_rva_switch_target(0x2040,0x1080).
+pe_x64_inline_rva_switch_target(0x2044,0x1090).
+
+analyzer_data_xref(10,0x2004).
+analyzer_data_xref(20,0x200c).
+analyzer_data_xref(30,0x2000).
+analyzer_data_xref(40,0x2006).
+analyzer_data_xref(50,0x2014).
+analyzer_data_xref(60,0x2010).
+analyzer_data_xref(70,0x2100).
+analyzer_data_xref(80,0x2024).
+analyzer_data_xref(90,0x2004).
+analyzer_data_xref(100,0x2028).
+analyzer_data_xref(110,0x2040).
+analyzer_indexed_dword_read_xref(120,0x200c).
+analyzer_indexed_dword_read_xref(130,0x2000).
+analyzer_indexed_dword_read_xref(140,0x2014).
+
+.decl passed(Case:unsigned)
+.output passed
+passed(1):- pe_x64_inline_rva_switch_xref(1,10,0x2004,"RAX","RBX").
+passed(2):- pe_x64_inline_rva_switch_xref(2,20,0x2004,"RAX","RBX").
+passed(3):- !pe_x64_inline_rva_switch_xref(_,30,_,_,_).
+passed(4):- !pe_x64_inline_rva_switch_xref(_,40,_,_,_).
+passed(5):- !pe_x64_inline_rva_switch_xref(_,50,_,_,_).
+passed(6):- !pe_x64_inline_rva_switch_xref(_,60,_,_,_).
+passed(7):- !pe_x64_inline_rva_switch_xref(_,70,_,_,_).
+passed(8):- !pe_x64_inline_rva_switch_xref(_,80,_,_,_).
+passed(9):- !pe_x64_inline_rva_switch_xref(_,90,_,_,_).
+passed(10):- !pe_x64_inline_rva_switch_xref(_,100,_,_,_).
+passed(11):- pe_x64_inline_rva_switch_xref(11,110,0x2040,"RAX","RBX"),
+             !pe_x64_inline_rva_switch_xref_member(0x2040,0x2044,_).
+passed(12):- pe_x64_inline_rva_switch_xref(12,120,0x2004,"RAX","RBX"),
+             !analyzer_data_xref(120,_).
+passed(13):- !pe_x64_inline_rva_switch_xref(_,130,_,_,_).
+passed(14):- !pe_x64_inline_rva_switch_xref(_,140,_,_,_).

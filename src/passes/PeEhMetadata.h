@@ -11,6 +11,7 @@
 #define DDISASM_PASSES_PEEHMETADATA_H
 
 #include <gtirb/gtirb.hpp>
+#include "PeRuntimeScope.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,16 @@
 
 namespace ddisasm
 {
+
+struct PeRuntimeScopes
+{
+    std::vector<PeRuntimeScope> Scopes;
+    size_t RuntimeFunctions{0}, ChainedFunctions{0}, RejectedFunctions{0};
+};
+
+// Decode exception-directory rows and exact CHAININFO links independently of
+// FH4 handler selection. Invalid chains cannot join otherwise unrelated code.
+PeRuntimeScopes recoverPeRuntimeScopes(const gtirb::Module &Module);
 
 /// The semantic role of an image-relative DWORD in MSVC's compressed x64
 /// exception-handling metadata.

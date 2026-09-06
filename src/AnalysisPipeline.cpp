@@ -144,9 +144,10 @@ void AnalysisPipeline::loadAnalyzerInstructions(const std::string &Path)
     DatalogHints.readAnalyzerInstructions(Path);
 }
 
-void AnalysisPipeline::loadAnalyzerIdaListing(const std::string &Path)
+void AnalysisPipeline::loadAnalyzerIdaListing(const std::string &Path,
+                                             bool EmitProcedureLattice)
 {
-    DatalogHints.readAnalyzerIdaListing(Path);
+    DatalogHints.readAnalyzerIdaListing(Path, EmitProcedureLattice);
 }
 
 void AnalysisPipeline::loadAnalyzerDataUnits(const std::string &Path)

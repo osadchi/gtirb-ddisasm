@@ -366,6 +366,11 @@ analyzer_ida_procedure_candidate(EA):-
 .input analyzer_data_xref
 .output analyzer_data_xref
 
+// Only PE inline-RVA dispatch recognition consumes these indexed READ xrefs.
+// Do not merge them into analyzer_data_xref used by other analyses.
+.decl analyzer_indexed_dword_read_xref(From:address,To:address)
+.input analyzer_indexed_dword_read_xref
+
 .decl analyzer_absolute_operand(EA:address,Target:address)
 .input analyzer_absolute_operand
 
@@ -475,6 +480,28 @@ analyzer_ida_aligned_double_candidate(EA):-
 .decl analyzer_ida_offset_dword(EA:address)
 .input analyzer_ida_offset_dword
 .output analyzer_ida_offset_dword
+
+// Small transform inputs must survive the analyzer-input purge. These are
+// declarations only: native consumers and raw bytes still prove every RVA.
+// Retain numeric prefix rows adjacent to a declared DWORD, not the millions of
+// unrelated numeric DB rows in a large listing.
+.decl pe_native_declared_offset_dword(EA:address)
+.output pe_native_declared_offset_dword
+pe_native_declared_offset_dword(EA):-
+    binary_format("PE"), binary_isa("X64"), analyzer_ida_offset_dword(EA).
+
+.decl pe_native_declared_data_prefix(EA:address,Size:unsigned)
+.output pe_native_declared_data_prefix
+pe_native_declared_data_prefix(EA,Size):-
+    analyzer_ida_numeric_byte_row(EA,Size), Size > 0,
+    End = EA + as(Size,address), End > EA,
+    pe_native_declared_offset_dword(End).
+
+// Numeric DWORD prefixes supply data ownership, never another RVA entry.
+// Their values are deliberately not exported to the symbolization pass.
+pe_native_declared_data_prefix(EA,4):-
+    analyzer_ida_numeric(EA,_,4), !analyzer_ida_offset_dword(EA),
+    End = EA + 4, End > EA, pe_native_declared_offset_dword(End).
 
 .decl analyzer_ida_dword_range(EA:address,Size:unsigned)
 .input analyzer_ida_dword_range

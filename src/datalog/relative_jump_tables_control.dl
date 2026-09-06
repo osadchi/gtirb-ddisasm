@@ -1,0 +1,30 @@
+// Control-flow evidence shared by the production analysis and rule tests.
+
+jump_table_start(EA_jump,Size,TableStart,as(Base,address),Scale):-
+    jump_table_element_access(EA,Size,TableStart,_),
+    value_reg(EA_add,RegJump,EA,Reg,Scale,Base,_),
+    Reg != "NONE",
+    reg_def_use.def_used(EA_add,RegJump,EA_jump,_),
+    // A call also uses argument registers. Only its actual target register
+    // proves a jump table; a table-derived argument is not a control target.
+    (
+        reg_call(EA_jump,RegJump);
+        reg_jump(EA_jump,RegJump)
+    ),
+    code(EA_jump).
+
+relative_jump_table_entry(EA,TableStart,Size,Reference,Dest,Scale,Offset):-
+    !binary_isa("ARM"),
+    relative_jump_table_entry(LastEA,TableStart,Size,Reference,_,Scale,Offset),
+    // PE byte selectors also seed relative_jump_table_entry, but refer to
+    // data slots in another table, not to code. Never extend such a selector
+    // with the code-target predicate merely because a padding byte happens
+    // to give Reference + byte * Scale == a valid instruction address.
+    // Selector propagation remains in the PE recognizer with its own bounds.
+    jump_table_start(_,Size,TableStart,Reference,Scale),
+    !jump_table_max(TableStart,_),
+    EA = LastEA + Size,
+    !symbol(EA,_,_,_,_,_,_,_,_),
+    data_segment(BegData,EndData), BegData <= TableStart, EA+Size <= EndData,
+    next_data_limit(Prev, Next), Prev < EA, Next >= EA+Size,
+    relative_jump_table_entry_target(EA,TableStart,Size,Reference,Dest,Scale).

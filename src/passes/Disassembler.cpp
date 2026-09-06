@@ -24,6 +24,9 @@
 #include "Disassembler.h"
 #include "BlockIntervalQuery.h"
 #include "PeCodeOperands.h"
+#include "PeControlEntryRecovery.h"
+#include "PeInlineRvaTables.h"
+#include "SymbolicExpressionIntervals.h"
 #include "PeEhMetadata.h"
 #include "PeRttiMetadata.h"
 #include "PeThrowMetadata.h"
@@ -17247,6 +17250,7 @@ PeRvaExpressionStats materializePeRvaExpressions(
     bool AllowLocalExactAnchor = false)
 {
     PeRvaExpressionStats Stats;
+    ddisasm::SymbolicExpressionIntervals ExpressionIntervals(Module);
     Stats.Fields = Fields.size();
     if(Module.getFileFormat() != gtirb::FileFormat::PE
        || Module.getISA() != gtirb::ISA::X64)
@@ -17584,6 +17588,12 @@ PeRvaExpressionStats materializePeRvaExpressions(
             continue;
         }
 
+        if(ExpressionIntervals.overlaps(*Source->Interval, Source->Offset, 4))
+        {
+            ++Stats.ConflictingSlot;
+            continue;
+        }
+
         const PeRvaAnchorResult Anchor =
             ResolveAnchor(Field.Target, Field.CodeTarget);
         if(Anchor.Status == PeRvaAnchorStatus::Ambiguous)
@@ -17636,6 +17646,7 @@ PeRvaExpressionStats materializePeRvaExpressions(
         Source->Interval->addSymbolicExpression<gtirb::SymAddrAddr>(
             Source->Offset, int64_t{1}, Anchor.Anchor.Addend,
             Anchor.Anchor.Symbol, ImageBaseSymbol, gtirb::SymAttributeSet{});
+        ExpressionIntervals.inserted(*Source->Interval, Source->Offset, 4);
         (*ExpressionSizes)[ExpressionKey] = 4;
         if(Anchor.Anchor.Addend != 0
            && ImageRelativeAddends->insert(ExpressionKey).second)
@@ -19257,16 +19268,79 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     removeUnrelocatedPeImageBaseLogicalImmediateExpressions(Module);
     removeOverlappingShortBranchExpressions(Module, Program);
     {
-        TransformStageTimer Timer("repairPeX64CodeOperands");
-        const auto Stats = ddisasm::repairPeX64CodeOperands(Context, Module);
-        std::cerr << "PE x64 final code operands: converted differences="
+        TransformStageTimer Timer("repairPeNativeCode");
+        const auto Recovery=ddisasm::repairPeNativeCode(Context,Module);
+        const auto &S=Recovery.Entries;
+        std::cerr << "PE native control entries: candidates=" << S.Candidates
+                  << ", groups=" << S.Groups << ", calls=" << S.Calls << ", traps=" << S.Traps
+                  << ", rebound symbols=" << S.ReboundSymbols
+                  << ", reanchored expressions=" << S.ReanchoredExpressions
+                  << ", recovered function entries=" << S.RecoveredFunctionEntries
+                  << ", rejected geometry=" << S.RejectedGeometry
+                  << ", rejected entries=" << S.RejectedEntries
+                  << ", rejected symbols=" << S.RejectedSymbols
+                  << ", rejected fields=" << S.RejectedFields << '\n';
+        const auto PrintOperands=[&](const char *Stage,const auto &Stats) {
+        std::cerr << "PE x64 " << Stage << " code operands: converted differences="
                   << Stats.ConvertedDifferences << ", retyped branch targets="
                   << Stats.RetypedBranchTargets << ", filled branches="
                   << Stats.FilledBranches << ", filled RIP=" << Stats.FilledRipOperands
+                  << ", reanchored operands=" << Stats.ReanchoredOperands
                   << ", exact-offset aliases=" << Stats.OffsetAliases
+                  << ", branch widths=" << Stats.BranchWidths
                   << ", CFG edges=" << Stats.CfgEdges << ", conflicts=" << Stats.Conflicts
+                  << ", CFG conflicts=" << Stats.CfgConflicts
                   << ", unresolved=" << Stats.Unresolved
                   << ", incomplete blocks=" << Stats.IncompleteBlocks << '\n';
+        };
+        PrintOperands("initial",Recovery.Operands);
+        if(S.Groups) PrintOperands("final",Recovery.FinalOperands);
+    }
+    if(Module.getFileFormat() == gtirb::FileFormat::PE && Module.getISA() == gtirb::ISA::X64)
+    {
+        TransformStageTimer Timer("recoverPeInlineRvaTables");
+        const auto RuntimeScopes=ddisasm::recoverPeRuntimeScopes(Module);
+        std::set<uint64_t> OffsetDwords;
+        std::vector<std::pair<uint64_t, uint64_t>> ByteRows;
+        if(auto *Rows = Program.getRelation("pe_native_declared_offset_dword"))
+            for(auto &Row : *Rows)
+            {
+                gtirb::Addr Address;
+                Row >> Address;
+                OffsetDwords.insert(static_cast<uint64_t>(Address));
+            }
+        if(auto *Rows = Program.getRelation("pe_native_declared_data_prefix"))
+            for(auto &Row : *Rows)
+            {
+                gtirb::Addr Address;
+                uint64_t Size;
+                Row >> Address >> Size;
+                const uint64_t Begin = static_cast<uint64_t>(Address);
+                if(Size && Begin <= UINT64_MAX - Size) ByteRows.emplace_back(Begin, Begin + Size);
+            }
+        const auto Recovery = ddisasm::recoverPeInlineRvaTables(
+            Context, Module, PeRuntimeFunctions, OffsetDwords, ByteRows, &RuntimeScopes.Scopes);
+        if(Recovery.RemovedFalseCodeExpressions)
+            std::cerr << "PE inline tables: removed false native branch expressions="
+                      << Recovery.RemovedFalseCodeExpressions << '\n';
+        std::vector<PeDecodedRvaField> Fields;
+        for(const auto &F : Recovery.Fields)
+            Fields.push_back({F.Source, F.Target, !F.SourceInCode,
+                F.SourceInCode ? PeRvaSourceClass::ExecutableCode : PeRvaSourceClass::ExecutableData});
+        std::cerr << "PE must-ImageBase inline tables: declarations=" << OffsetDwords.size()
+                  << ", data prefixes=" << ByteRows.size() << ", candidates=" << Recovery.Candidates
+                  << ", runtime families/chains/rejected=" << RuntimeScopes.Scopes.size()
+                  << '/' << RuntimeScopes.ChainedFunctions << '/' << RuntimeScopes.RejectedFunctions
+                  << ", proven bases=" << Recovery.ProvenBases << ", tables=" << Recovery.Tables
+                  << ", entries=" << Recovery.Entries << ", retyped bytes=" << Recovery.RetypedBytes
+                  << ", preserved leaf suffixes=" << Recovery.PreservedSuffixes
+                  << ", rejected bounds/targets/geometry=" << Recovery.RejectedBounds << '/'
+                  << Recovery.RejectedTargets << '/' << Recovery.RejectedGeometry
+                  << ", flow regions/instructions/steps=" << Recovery.Flow.Regions << '/'
+                  << Recovery.Flow.Instructions << '/' << Recovery.Flow.WorklistSteps << '\n';
+        if(!Fields.empty())
+            printPeRvaExpressionStats("PE must-ImageBase inline dispatch",
+                materializePeRvaExpressions(Context, Module, Fields, true, true));
     }
 }
 

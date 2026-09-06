@@ -81,14 +81,9 @@ general_purpose_reg("R13").
 general_purpose_reg("R14").
 general_purpose_reg("R15").
 
-function_non_maintained_reg("RAX").
-function_non_maintained_reg("RCX").
-function_non_maintained_reg("RDX").
-
-function_non_maintained_reg("R8").
-function_non_maintained_reg("R9").
-function_non_maintained_reg("R10").
-function_non_maintained_reg("R11").
+#define PE_X64_CALL_CLOBBER(Reg) function_non_maintained_reg(#Reg).
+#include "pe_call_clobbered.inc"
+#undef PE_X64_CALL_CLOBBER
 
 // Additional volatile registers according to the 'System V AMD64 ABI' calling convention.
 function_non_maintained_reg("RDI"),

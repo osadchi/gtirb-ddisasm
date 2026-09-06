@@ -9,10 +9,13 @@ struct PeCodeOperandStats
 {
     uint64_t ConvertedDifferences = 0;
     uint64_t RetypedBranchTargets = 0;
+    uint64_t ReanchoredOperands = 0;
     uint64_t FilledBranches = 0;
     uint64_t FilledRipOperands = 0;
     uint64_t OffsetAliases = 0;
     uint64_t CfgEdges = 0;
+    uint64_t CfgConflicts = 0;
+    uint64_t BranchWidths = 0;
     uint64_t Conflicts = 0;
     uint64_t Unresolved = 0;
     uint64_t IncompleteBlocks = 0;

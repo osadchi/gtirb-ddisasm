@@ -1,0 +1,156 @@
+// Recover the strongly validated MSVC x64 inline-RVA dispatch idiom:
+//
+//   mov  r32, DWORD PTR [ImageBaseReg + IndexReg*4 + TableRva]
+//   add  r64, ImageBaseReg
+//   jmp  r64
+//
+// A table embedded in an executable section can otherwise be truncated when
+// one of its DWORDs happens to decode as analyzer-confirmed code.  Do not use
+// the byte pattern alone: require the exact register flow, an independently
+// reported DATA or indexed DWORD READ xref, and proof that the addressing base really
+// carries ImageBase.  The consumer sequence must lie in one analyzer code
+// span.  Each accepted DWORD must resolve to the exact start of a natively
+// decoded instruction in an executable section.  Repeated entries are valid
+// and propagation stops at the first DWORD that fails this test.
+.decl pe_x64_inline_rva_switch_target(EA:address,Target:address) inline
+
+pe_x64_inline_rva_switch_target(EA,Target):-
+    base_address(ImageBase),
+    data_uword(EA,4,Rva),
+    Target = as(as(ImageBase,unsigned) + Rva,address),
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Executable"),
+    Begin <= Target,
+    Target < End,
+    instruction(Target,_,_,_,_,_,_,_,_,_).
+
+.decl pe_x64_inline_rva_switch_image_base_lea(ImageBaseDef:address,BaseReg:register)
+
+pe_x64_inline_rva_switch_image_base_lea(ImageBaseDef,BaseReg):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    base_address(ImageBase),
+    instruction_get_operation(ImageBaseDef,"LEA"),
+    pc_relative_operand(ImageBaseDef,_,ImageBase),
+    instruction_get_dest_op(ImageBaseDef,_,ImageBaseDestOp),
+    op_regdirect_contains_reg(ImageBaseDestOp,BaseReg),
+    op_regdirect(ImageBaseDestOp,RawBaseReg),
+    arch.register_size_bytes(RawBaseReg,8).
+
+.decl pe_x64_inline_rva_switch_load(ImageBaseDef:address,Mov:address,
+                                    Table:address,LoadedReg:register,
+                                    BaseReg:register)
+
+// An address-size override also truncates ImageBase, even when LEA and ADD
+// use full-width registers. Inspect the unnormalized memory operand.
+.decl pe_x64_inline_rva_qword_address(EA:address,OperandIndex:unsigned) inline
+pe_x64_inline_rva_qword_address(EA,OperandIndex):-
+    instruction_get_src_op(EA,OperandIndex,Op),
+    op_indirect(Op,"NONE",RawBase,RawIndex,_,_,_),
+    arch.register_size_bytes(RawBase,8),
+    arch.register_size_bytes(RawIndex,8).
+
+pe_x64_inline_rva_switch_load(ImageBaseDef,Mov,Table,LoadedReg,BaseReg):-
+    base_address(ImageBase),
+    pe_x64_inline_rva_switch_image_base_lea(ImageBaseDef,BaseReg),
+    next(ImageBaseDef,Mov),
+    arch.load(Mov,SrcOp,_,LoadedReg,BaseRegNullable,IndexRegNullable,4,TableRva),
+    instruction_get_operation(Mov,"MOV"),
+    instruction_memory_access_size(Mov,SrcOp,4),
+    pe_x64_inline_rva_qword_address(Mov,SrcOp),
+    reg_nonnull(BaseRegNullable,BaseReg),
+    reg_nonnull(IndexRegNullable,IndexReg),
+    BaseReg != IndexReg,
+    // A DWORD destination zero-extends and destroys an aliased image base.
+    // The destination MAY equal the index register: the load consumes it first.
+    LoadedReg != BaseReg,
+    TableRva > 0,
+    Table = ImageBase + as(TableRva,unsigned).
+
+.decl pe_x64_inline_rva_switch_xref(ImageBaseDef:address,Mov:address,
+                                    Table:address,LoadedReg:register,
+                                    BaseReg:register)
+
+#include "inline_rva_xref.dl"
+
+.decl pe_x64_inline_rva_switch_add(ImageBaseDef:address,Mov:address,Add:address,
+                                   Table:address,LoadedReg:register,
+                                   BaseReg:register)
+
+// Keep actual operand widths: normalized EAX/RAX names alone erase the
+// truncation which makes a PE32+ image-relative sum invalid.
+.decl pe_x64_inline_rva_full_width_add(EA:address,LoadedReg:register,BaseReg:register) inline
+
+pe_x64_inline_rva_full_width_add(Add,LoadedReg,BaseReg):-
+    LoadedReg != BaseReg,
+    arch.reg_reg_arithmetic_operation(Add,LoadedReg,LoadedReg,BaseReg,1,0),
+    instruction(Add,_,_,"ADD",AddSrc,AddDest,0,0,_,_),
+    op_regdirect(AddSrc,RawAddSrc),
+    op_regdirect(AddDest,RawAddDest),
+    arch.register_size_bytes(RawAddSrc,8),
+    arch.register_size_bytes(RawAddDest,8).
+
+pe_x64_inline_rva_switch_add(ImageBaseDef,Mov,Add,Table,LoadedReg,BaseReg):-
+    pe_x64_inline_rva_switch_xref(ImageBaseDef,Mov,Table,LoadedReg,BaseReg),
+    next(Mov,Add),
+    pe_x64_inline_rva_full_width_add(Add,LoadedReg,BaseReg).
+
+.decl pe_x64_inline_rva_switch_jump(ImageBaseDef:address,Mov:address,Add:address,
+                                    Jump:address,Table:address,
+                                    LoadedReg:register,BaseReg:register)
+
+pe_x64_inline_rva_switch_jump(ImageBaseDef,Mov,Add,Jump,Table,LoadedReg,BaseReg):-
+    pe_x64_inline_rva_switch_add(ImageBaseDef,Mov,Add,Table,LoadedReg,BaseReg),
+    next(Add,Jump),
+    reg_jump(Jump,LoadedReg).
+
+.decl pe_x64_inline_rva_switch_span(Jump:address,Table:address)
+
+pe_x64_inline_rva_switch_span(Jump,Table):-
+    pe_x64_inline_rva_switch_jump(ImageBaseDef,_,_,Jump,Table,_,_),
+    analyzer_code_block(AnalyzerBeg,AnalyzerSize),
+    AnalyzerBeg <= ImageBaseDef,
+    Jump < AnalyzerBeg + AnalyzerSize.
+
+.decl pe_x64_inline_rva_switch_start(Jump:address,Table:address)
+
+.decl pe_x64_inline_rva_switch_source_bounds(Jump:address,Table:address,End:address)
+
+pe_x64_inline_rva_switch_source_bounds(Jump,Table,End):-
+    pe_x64_inline_rva_switch_span(Jump,Table),
+    loaded_section(Begin,End,_),
+    Begin <= Table, Table < End, End - Table >= 8.
+
+pe_x64_inline_rva_switch_start(Jump,Table):-
+    pe_x64_inline_rva_switch_source_bounds(Jump,Table,_),
+    // A dispatch table has at least two entries.  Requiring both exact
+    // instruction targets prevents a lone RVA-like scalar from seeding a run.
+    pe_x64_inline_rva_switch_target(Table,_),
+    pe_x64_inline_rva_switch_target(Table+4,_).
+
+.decl pe_x64_inline_rva_switch_entry(Jump:address,EA:address,Target:address)
+.output pe_x64_inline_rva_switch_entry
+
+pe_x64_inline_rva_switch_entry(Jump,Table,Target):-
+    pe_x64_inline_rva_switch_start(Jump,Table),
+    pe_x64_inline_rva_switch_target(Table,Target).
+
+pe_x64_inline_rva_switch_entry(Jump,EA+4,Target):-
+    pe_x64_inline_rva_switch_entry(Jump,EA,_),
+    pe_x64_inline_rva_switch_source_bounds(Jump,_,End),
+    EA < End, End - EA >= 8,
+    // data_uword also proves that all four bytes are initialized. A valid
+    // target in a neighbouring section cannot extend the SOURCE table.
+    pe_x64_inline_rva_switch_target(EA+4,Target).
+
+// Keep the validated run as one structural object.  Per-entry DataBlocks
+// unnecessarily repartition tables that were already recognized as data and
+// obscure the only conflict that matters here: a code candidate overlapping
+// any byte of the complete table.
+.decl pe_x64_inline_rva_switch_table(Jump:address,Table:address,Size:unsigned)
+
+pe_x64_inline_rva_switch_table(Jump,Table,Size):-
+    pe_x64_inline_rva_switch_start(Jump,Table),
+    pe_x64_inline_rva_switch_entry(Jump,Last,_),
+    !pe_x64_inline_rva_switch_entry(Jump,Last+4,_),
+    Size = as(Last + 4 - Table,unsigned).

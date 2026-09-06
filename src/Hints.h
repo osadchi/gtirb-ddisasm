@@ -40,7 +40,10 @@ public:
     void read(const std::string& FileName, const std::set<std::string>& Namespaces);
     void readAnalyzerCodeBlocks(const std::string& FileName);
     void readAnalyzerInstructions(const std::string& FileName);
-    void readAnalyzerIdaListing(const std::string& FileName);
+    // The full procedure lattice is consumed only by IA32 recovery. Other
+    // listing evidence (including rel32 instruction runs) is always retained.
+    void readAnalyzerIdaListing(const std::string& FileName,
+                                bool EmitProcedureLattice = true);
     void readAnalyzerDataUnits(const std::string& FileName);
     void readAnalyzerStructuredData(const std::string& FileName);
     void readAnalyzerPtrSlots(const std::string& FileName);

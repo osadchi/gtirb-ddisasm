@@ -21,6 +21,7 @@
 //
 //===----------------------------------------------------------------------===//
 #include "Hints.h"
+#include "AnalyzerIndexedRead.h"
 #include "IdaListingAddress.h"
 
 #include <algorithm>
@@ -952,7 +953,8 @@ void HintsLoader::readAnalyzerInstructions(const std::string &FileName)
               << IndexedDwordInstructionCount << "\n";
 }
 
-void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
+void HintsLoader::readAnalyzerIdaListing(const std::string &FileName,
+                                        bool EmitProcedureLattice)
 {
     std::ifstream Stream(FileName);
     if(!Stream)
@@ -1783,60 +1785,62 @@ void HintsLoader::readAnalyzerIdaListing(const std::string &FileName)
     // end.  Native recovery still re-decodes every byte with Capstone and
     // requires an independent relocated pointer to the entry, so these facts
     // cannot turn an arbitrary textual PROC marker into code by themselves.
-    std::set<std::pair<uint64_t, uint64_t>> IdaProcedureInstructionStarts;
-    for(const IdaProcedureInstruction &Instruction :
-        IdaAllProcedureInstructions)
-    {
-        if(!IdaProcedureInstructionStarts.emplace(
-                Instruction.Procedure, Instruction.Va).second)
-            continue;
-        addTuple(AnalyzerNamespace,
-                 "analyzer_ida_procedure_instruction_start",
-                 Instruction.Line,
-                 std::to_string(Instruction.Va) + "\t"
-                     + std::to_string(Instruction.Procedure));
-    }
+    size_t IdaProcedureInstructionCount = 0;
     uint64_t IdaProcedureExtentCount = 0;
-    std::set<std::pair<uint64_t, uint64_t>> EmittedProcedureExtents;
-    // Both sequences retain listing-line order. Reuse the forward cursor:
-    // repeated addresses (including repeated ENDP addresses) must not rescan
-    // the same suffix once for every procedure. This preserves the first
-    // distinct-address rule without an index proportional to listing size.
-    auto NextProcedureItem = IdaListingItems.begin();
-    for(const IdaProcedureEndMarker &Marker : IdaProcedureEndMarkers)
+    if(EmitProcedureLattice)
     {
-        uint64_t End = 0;
-        while(NextProcedureItem != IdaListingItems.end()
-              && (NextProcedureItem->Line <= Marker.Line
-                  || NextProcedureItem->Va == Marker.TerminalInstruction))
+        std::set<std::pair<uint64_t, uint64_t>> IdaProcedureInstructionStarts;
+        for(const IdaProcedureInstruction &Instruction : IdaAllProcedureInstructions)
         {
-            ++NextProcedureItem;
+            if(!IdaProcedureInstructionStarts.emplace(
+                    Instruction.Procedure, Instruction.Va).second)
+                continue;
+            addTuple(AnalyzerNamespace,
+                     "analyzer_ida_procedure_instruction_start",
+                     Instruction.Line,
+                     std::to_string(Instruction.Va) + "\t"
+                         + std::to_string(Instruction.Procedure));
         }
-        if(NextProcedureItem != IdaListingItems.end()
-           && NextProcedureItem->Va > Marker.TerminalInstruction
-           && NextProcedureItem->Va - Marker.TerminalInstruction <= 15)
-            End = NextProcedureItem->Va;
-        const auto FirstInstruction = IdaProcedureInstructionStarts.lower_bound(
-            {Marker.Procedure, 0});
-        const auto PastInstructions = IdaProcedureInstructionStarts.upper_bound(
-            {Marker.Procedure, std::numeric_limits<uint64_t>::max()});
-        if(End <= Marker.Procedure
-           || FirstInstruction == PastInstructions
-           || FirstInstruction->second != Marker.Procedure
-           || std::prev(PastInstructions)->second >= End
-           || IdaProcedureInstructionStarts.count(
-                  {Marker.Procedure, Marker.TerminalInstruction}) == 0
-           || !EmittedProcedureExtents.emplace(Marker.Procedure, End).second)
-            continue;
-        addTuple(AnalyzerNamespace, "analyzer_ida_procedure_extent",
-                 Marker.Line,
-                 std::to_string(Marker.Procedure) + "\t"
-                     + std::to_string(End));
-        ++IdaProcedureExtentCount;
+        IdaProcedureInstructionCount = IdaProcedureInstructionStarts.size();
+        std::set<std::pair<uint64_t, uint64_t>> EmittedProcedureExtents;
+        // Both sequences retain listing-line order. Reuse the forward cursor:
+        // repeated addresses (including ENDP) must not rescan each suffix.
+        auto NextProcedureItem = IdaListingItems.begin();
+        for(const IdaProcedureEndMarker &Marker : IdaProcedureEndMarkers)
+        {
+            uint64_t End = 0;
+            while(NextProcedureItem != IdaListingItems.end()
+                  && (NextProcedureItem->Line <= Marker.Line
+                      || NextProcedureItem->Va == Marker.TerminalInstruction))
+            {
+                ++NextProcedureItem;
+            }
+            if(NextProcedureItem != IdaListingItems.end()
+               && NextProcedureItem->Va > Marker.TerminalInstruction
+               && NextProcedureItem->Va - Marker.TerminalInstruction <= 15)
+                End = NextProcedureItem->Va;
+            const auto FirstInstruction = IdaProcedureInstructionStarts.lower_bound(
+                {Marker.Procedure, 0});
+            const auto PastInstructions = IdaProcedureInstructionStarts.upper_bound(
+                {Marker.Procedure, std::numeric_limits<uint64_t>::max()});
+            if(End <= Marker.Procedure
+               || FirstInstruction == PastInstructions
+               || FirstInstruction->second != Marker.Procedure
+               || std::prev(PastInstructions)->second >= End
+               || IdaProcedureInstructionStarts.count(
+                      {Marker.Procedure, Marker.TerminalInstruction}) == 0
+               || !EmittedProcedureExtents.emplace(Marker.Procedure, End).second)
+                continue;
+            addTuple(AnalyzerNamespace, "analyzer_ida_procedure_extent",
+                     Marker.Line,
+                     std::to_string(Marker.Procedure) + "\t"
+                         + std::to_string(End));
+            ++IdaProcedureExtentCount;
+        }
     }
     std::cerr << "Loaded exact IDA procedure lattices: "
               << IdaProcedureExtentCount << " extents, "
-              << IdaProcedureInstructionStarts.size()
+              << IdaProcedureInstructionCount
               << " instruction starts\n";
 
     // Turn each individual IDA data directive into an exact half-open range.
@@ -2823,6 +2827,7 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t Count = 0;
     uint64_t StrongCount = 0;
     uint64_t DataXrefCount = 0;
+    uint64_t IndexedDwordReadXrefCount = 0;
     uint64_t ImmediateAddressCount = 0;
     uint64_t DataObjectAddressCount = 0;
     uint64_t ComputedJumpCount = 0;
@@ -2996,6 +3001,20 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                      std::to_string(From) + "\t" + std::to_string(Target));
             ++DataXrefCount;
         }
+        // Indexed loads can name a later table element, and are exported as
+        // READ rather than DATA. Keep these facts separate: broadening the
+        // generic data-xref relation would affect unrelated recognizers.
+        // Native PE rules recheck the bytes, ImageBase and full dispatch idiom.
+        if(FromKind == "code" && ToSection == ".text" && RefType == "READ"
+           && getField(Header, Row, "instr_size", InstructionSizeText)
+           && getField(Header, Row, "instr_bytes", InstructionBytes)
+           && parseUnsigned(InstructionSizeText, InstructionSize)
+           && isX64IndexedDwordRead(InstructionBytes, InstructionSize))
+        {
+            addTuple(AnalyzerNamespace, "analyzer_indexed_dword_read_xref", LineNumber,
+                     std::to_string(From) + "\t" + std::to_string(Target));
+            ++IndexedDwordReadXrefCount;
+        }
         if(FromKind == "data" && RefType == "DATA")
         {
             addTuple(AnalyzerNamespace, "analyzer_data_object_address", LineNumber,
@@ -3077,6 +3096,8 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer flow targets: " << Count << "\n";
     std::cerr << "Loaded analyzer strong flow targets: " << StrongCount << "\n";
     std::cerr << "Loaded analyzer data xrefs: " << DataXrefCount << "\n";
+    std::cerr << "Loaded analyzer indexed DWORD read xrefs: "
+              << IndexedDwordReadXrefCount << "\n";
     std::cerr << "Loaded analyzer immediate addresses: " << ImmediateAddressCount << "\n";
     std::cerr << "Loaded analyzer data object addresses: " << DataObjectAddressCount << "\n";
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";

@@ -96,12 +96,53 @@ struct PeEhMetadata
     std::string Diagnostic;
 };
 
+/// The semantic role of an image-relative DWORD in the native x64
+/// __C_specific_handler scope table which follows an UNWIND_INFO handler RVA.
+enum class PeSehFieldKind
+{
+    Begin,
+    End,
+    Handler,
+    JumpTarget
+};
+
+struct PeSehRvaField
+{
+    /// Address of the four-byte encoded RVA (not the target address).
+    uint64_t Source;
+    /// Resolved in-image VA: ImageBase + the encoded RVA.
+    uint64_t Target;
+    PeSehFieldKind Kind;
+};
+
+/// Fail-closed recovery of native x64 C scope tables.  Candidate handler
+/// families are discovered only through the PE exception directory and
+/// validated against exact runtime-function/CHAININFO scopes.  No analyzer
+/// labels or project identity participate in the decision.
+struct PeSehMetadata
+{
+    bool Accepted{false};
+    size_t HandlerFamilies{0};
+    uint64_t Handler{0};
+    std::vector<PeSehRvaField> Fields;
+
+    size_t RuntimeFunctions{0};
+    size_t CandidateHandlers{0};
+    size_t ScopeTables{0};
+    size_t RejectedTables{0};
+    std::string Diagnostic;
+};
+
 /// Recover MSVC x64 compressed EH4 metadata directly from PE bytes and the
 /// exception directory.  No project names, fixed RVAs, or analyzer layout are
 /// used.  In the absence of a named __CxxFrameHandler4 symbol, the decoder
 /// accepts a handler family only when its fully validated graph population is
 /// overwhelmingly larger than every competing handler family.
 PeEhMetadata recoverPeEhMetadata(const gtirb::Module &Module);
+
+/// Recover PE32+ __C_specific_handler scope-table RVA fields.  Sentinel
+/// HandlerAddress values 0 and 1 and null JumpTarget values remain numeric.
+PeSehMetadata recoverPeSehMetadata(const gtirb::Module &Module);
 
 struct PeEhIntegrationStats
 {

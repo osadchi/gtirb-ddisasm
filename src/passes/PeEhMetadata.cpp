@@ -615,6 +615,21 @@ bool symbolNamesHandler4(const gtirb::Module &Module, uint64_t Address)
     return false;
 }
 
+bool symbolNamesSpecificHandler(const gtirb::Module &Module, uint64_t Address)
+{
+    for(const gtirb::Symbol &Symbol : Module.findSymbols(gtirb::Addr(Address)))
+    {
+        std::string Name = Symbol.getName();
+        std::transform(Name.begin(), Name.end(), Name.begin(),
+                       [](unsigned char C) { return static_cast<char>(std::tolower(C)); });
+        if(Name.find("c_specific_handler") != std::string::npos)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool mergeGraph(Graph &Destination, const Graph &Source)
 {
     for(const auto &[Address, Field] : Source.Fields)
@@ -982,6 +997,324 @@ PeEhMetadata recoverPeEhMetadata(const gtirb::Module &Module)
             << ": graphs=" << Result.FuncInfoGraphs
             << " fields=" << Result.Fields.size()
             << " objects=" << Result.Objects.size();
+    Result.Diagnostic = Message.str();
+    return Result;
+}
+
+PeSehMetadata recoverPeSehMetadata(const gtirb::Module &Module)
+{
+    PeSehMetadata Result;
+    if(Module.getFileFormat() != gtirb::FileFormat::PE
+       || Module.getISA() != gtirb::ISA::X64)
+    {
+        Result.Diagnostic = "SEH scope recovery applies only to PE32+ x64 modules";
+        return Result;
+    }
+    const auto *Directories = Module.getAuxData<gtirb::schema::PeDataDirectories>();
+    if(!Directories)
+    {
+        Result.Diagnostic = "PE data-directory auxiliary data is absent";
+        return Result;
+    }
+
+    const uint64_t ImageBase = static_cast<uint64_t>(Module.getPreferredAddr());
+    if(ImageBase > std::numeric_limits<uint64_t>::max()
+                         - std::numeric_limits<uint32_t>::max())
+    {
+        Result.Diagnostic = "PE image range overflows";
+        return Result;
+    }
+    const PeRuntimeScopes RuntimeScopes = recoverPeRuntimeScopes(Module);
+    if(RuntimeScopes.Scopes.empty())
+    {
+        Result.Diagnostic = "no validated PE runtime-function scopes";
+        return Result;
+    }
+    const PeRuntimeScopeIndex ScopeIndex(RuntimeScopes.Scopes);
+    ByteReader Reader(Module);
+
+    struct Seed
+    {
+        uint64_t Table;
+        size_t Scope;
+    };
+    std::map<uint32_t, std::vector<Seed>> Seeds;
+    for(const auto &[Type, Address, Size] : *Directories)
+    {
+        if(Type != "EXCEPTION_TABLE")
+        {
+            continue;
+        }
+        if(Size < 12 || Size % 12 != 0 || !Reader.mapped(Address, Size))
+        {
+            Result.Diagnostic = "PE exception directory is truncated or mis-sized";
+            return Result;
+        }
+        for(uint64_t Offset = 0; Offset < Size; Offset += 12)
+        {
+            ++Result.RuntimeFunctions;
+            const auto Begin = Reader.read(Address + Offset, 4);
+            const auto End = Reader.read(Address + Offset + 4, 4);
+            const auto Unwind = Reader.read(Address + Offset + 8, 4);
+            if(!Begin || !End || !Unwind || *Begin == 0 || *Begin >= *End
+               || *Unwind == 0 || *Begin > std::numeric_limits<uint32_t>::max()
+               || *End > std::numeric_limits<uint32_t>::max()
+               || *Unwind > std::numeric_limits<uint32_t>::max())
+            {
+                continue;
+            }
+            const auto Owner = ScopeIndex.owner(ImageBase + *Begin);
+            if(!Owner)
+            {
+                continue;
+            }
+
+            RuntimeFunction Runtime{static_cast<uint32_t>(*Begin),
+                                    static_cast<uint32_t>(*End),
+                                    static_cast<uint32_t>(*Unwind)};
+            std::set<std::tuple<uint32_t, uint32_t, uint32_t>> Seen;
+            for(size_t Depth = 0; Depth < MaxUnwindChain; ++Depth)
+            {
+                if(!Seen.emplace(Runtime.Begin, Runtime.End, Runtime.Unwind).second)
+                {
+                    break;
+                }
+                const uint32_t UnwindRva = Runtime.Unwind & ~uint32_t{3};
+                const uint64_t UnwindAddress = ImageBase + UnwindRva;
+                const auto VersionFlags = Reader.read(UnwindAddress, 1);
+                const auto CodeCount = Reader.read(UnwindAddress + 2, 1);
+                if(!VersionFlags || !CodeCount)
+                {
+                    break;
+                }
+                const uint8_t Version = static_cast<uint8_t>(*VersionFlags) & 7;
+                const uint8_t Flags = static_cast<uint8_t>(*VersionFlags) >> 3;
+                if((Version != 1 && Version != 2) || Flags > 7
+                   || ((Flags & UnwindFlagChainInfo)
+                       && (Flags & (UnwindFlagEHandler | UnwindFlagUHandler))))
+                {
+                    break;
+                }
+                const uint64_t CodesSize =
+                    2 * ((*CodeCount + 1) & ~uint64_t{1});
+                const uint64_t Tail = UnwindAddress + 4 + CodesSize;
+                if(Flags & (UnwindFlagEHandler | UnwindFlagUHandler))
+                {
+                    const auto Handler = Reader.read(Tail, 4);
+                    if(Handler && *Handler != 0
+                       && *Handler <= std::numeric_limits<uint32_t>::max()
+                       && Reader.executable(ImageBase + *Handler) == true)
+                    {
+                        Seeds[static_cast<uint32_t>(*Handler)].push_back(
+                            {Tail + 4, *Owner});
+                    }
+                    break;
+                }
+                if(!(Flags & UnwindFlagChainInfo))
+                {
+                    break;
+                }
+                const auto ParentBegin = Reader.read(Tail, 4);
+                const auto ParentEnd = Reader.read(Tail + 4, 4);
+                const auto ParentUnwind = Reader.read(Tail + 8, 4);
+                if(!ParentBegin || !ParentEnd || !ParentUnwind
+                   || *ParentBegin == 0 || *ParentBegin >= *ParentEnd
+                   || *ParentUnwind == 0
+                   || *ParentBegin > std::numeric_limits<uint32_t>::max()
+                   || *ParentEnd > std::numeric_limits<uint32_t>::max()
+                   || *ParentUnwind > std::numeric_limits<uint32_t>::max())
+                {
+                    break;
+                }
+                Runtime = {static_cast<uint32_t>(*ParentBegin),
+                           static_cast<uint32_t>(*ParentEnd),
+                           static_cast<uint32_t>(*ParentUnwind)};
+            }
+        }
+    }
+    Result.CandidateHandlers = Seeds.size();
+
+    struct TableGraph
+    {
+        std::map<uint64_t, PeSehRvaField> Fields;
+    };
+    struct Candidate
+    {
+        uint32_t HandlerRva{0};
+        std::map<std::pair<uint64_t, size_t>, TableGraph> Tables;
+        size_t Rejected{0};
+    };
+    constexpr uint64_t MaxScopeRecords = 10000;
+    std::vector<Candidate> Candidates;
+    for(const auto &[Handler, HandlerSeeds] : Seeds)
+    {
+        Candidate Item;
+        Item.HandlerRva = Handler;
+        std::set<std::pair<uint64_t, size_t>> UniqueSeeds;
+        for(const Seed &Seed : HandlerSeeds)
+        {
+            if(!UniqueSeeds.emplace(Seed.Table, Seed.Scope).second)
+            {
+                continue;
+            }
+            const auto CountValue = Reader.read(Seed.Table, 4);
+            if(!CountValue || *CountValue == 0 || *CountValue > MaxScopeRecords
+               || *CountValue > (std::numeric_limits<uint64_t>::max() - 4) / 16)
+            {
+                ++Item.Rejected;
+                continue;
+            }
+            const uint64_t TableSize = 4 + *CountValue * 16;
+            if(!Reader.mapped(Seed.Table, TableSize)
+               || Reader.executable(Seed.Table) != false
+               || Seed.Scope >= RuntimeScopes.Scopes.size())
+            {
+                ++Item.Rejected;
+                continue;
+            }
+
+            TableGraph Graph;
+            bool Valid = true;
+            for(uint64_t Index = 0; Index < *CountValue && Valid; ++Index)
+            {
+                const uint64_t Record = Seed.Table + 4 + Index * 16;
+                const auto Begin = Reader.read(Record, 4);
+                const auto End = Reader.read(Record + 4, 4);
+                const auto HandlerAddress = Reader.read(Record + 8, 4);
+                const auto JumpTarget = Reader.read(Record + 12, 4);
+                if(!Begin || !End || !HandlerAddress || !JumpTarget
+                   || *Begin == 0 || *Begin >= *End
+                   || *Begin > std::numeric_limits<uint32_t>::max()
+                   || *End > std::numeric_limits<uint32_t>::max()
+                   || *HandlerAddress > std::numeric_limits<uint32_t>::max()
+                   || *JumpTarget > std::numeric_limits<uint32_t>::max())
+                {
+                    Valid = false;
+                    break;
+                }
+                const uint64_t BeginAddress = ImageBase + *Begin;
+                const uint64_t EndAddress = ImageBase + *End;
+                if(!RuntimeScopes.Scopes[Seed.Scope].covers(BeginAddress,
+                                                            EndAddress)
+                   || Reader.executable(BeginAddress) != true
+                   || Reader.executable(EndAddress - 1) != true)
+                {
+                    Valid = false;
+                    break;
+                }
+                const auto AddField = [&](uint64_t Source, uint64_t Rva,
+                                          PeSehFieldKind Kind) {
+                    if(Rva == 0)
+                    {
+                        return true;
+                    }
+                    const uint64_t Target = ImageBase + Rva;
+                    if(Reader.executable(Target) != true)
+                    {
+                        return false;
+                    }
+                    const PeSehRvaField Field{Source, Target, Kind};
+                    auto [It, Inserted] = Graph.Fields.emplace(Source, Field);
+                    return Inserted || (It->second.Target == Target
+                                        && It->second.Kind == Kind);
+                };
+                Valid = AddField(Record, *Begin, PeSehFieldKind::Begin)
+                     && AddField(Record + 4, *End, PeSehFieldKind::End);
+                // HandlerAddress 0 and 1 are architectural filter sentinels,
+                // not RVAs.  Every larger value must name executable code.
+                if(Valid && *HandlerAddress > 1)
+                {
+                    Valid = AddField(Record + 8, *HandlerAddress,
+                                     PeSehFieldKind::Handler);
+                }
+                if(Valid && *JumpTarget != 0)
+                {
+                    const uint64_t JumpAddress = ImageBase + *JumpTarget;
+                    Valid = RuntimeScopes.Scopes[Seed.Scope].contains(JumpAddress)
+                         && AddField(Record + 12, *JumpTarget,
+                                     PeSehFieldKind::JumpTarget);
+                }
+            }
+            if(!Valid || Graph.Fields.empty())
+            {
+                ++Item.Rejected;
+                continue;
+            }
+            Item.Tables.emplace(std::make_pair(Seed.Table, Seed.Scope),
+                                std::move(Graph));
+        }
+        Candidates.push_back(std::move(Item));
+    }
+    std::map<uint64_t, PeSehRvaField> Combined;
+    std::vector<std::pair<uint64_t, size_t>> AcceptedHandlers;
+    for(const Candidate &Item : Candidates)
+    {
+        const uint64_t HandlerAddress = ImageBase + Item.HandlerRva;
+        const bool Named = symbolNamesSpecificHandler(Module, HandlerAddress);
+        // A binary may legitimately use both __C_specific_handler and its
+        // noexcept variant.  Selecting only the numerically largest family
+        // drops the other one's relocation-bearing scope records.  Accept
+        // each family independently when every unique handler tail parses as
+        // a complete scope table.  Without a surviving handler name, require
+        // several independent tables so a single coincidental DWORD sequence
+        // cannot establish a language-specific metadata format.
+        if(Item.Rejected != 0 || Item.Tables.empty()
+           || (!Named && Item.Tables.size() < 4))
+        {
+            continue;
+        }
+        AcceptedHandlers.emplace_back(HandlerAddress, Item.Tables.size());
+        for(const auto &[Key, Graph] : Item.Tables)
+        {
+            (void)Key;
+            for(const auto &[Source, Field] : Graph.Fields)
+            {
+                auto [It, Inserted] = Combined.emplace(Source, Field);
+                if(!Inserted
+                   && (It->second.Target != Field.Target
+                       || It->second.Kind != Field.Kind))
+                {
+                    Result.Diagnostic =
+                        "conflicting fields across x64 C scope handler families";
+                    return Result;
+                }
+            }
+        }
+    }
+    if(AcceptedHandlers.empty() || Combined.empty())
+    {
+        Result.Diagnostic = "no independently validated x64 C scope handler family";
+        return Result;
+    }
+    Result.Accepted = true;
+    Result.HandlerFamilies = AcceptedHandlers.size();
+    Result.Handler = AcceptedHandlers.size() == 1
+                         ? AcceptedHandlers.front().first
+                         : 0;
+    for(const auto &[HandlerAddress, Tables] : AcceptedHandlers)
+    {
+        (void)HandlerAddress;
+        Result.ScopeTables += Tables;
+    }
+    Result.Fields.reserve(Combined.size());
+    for(const auto &[Source, Field] : Combined)
+    {
+        (void)Source;
+        Result.Fields.push_back(Field);
+    }
+    std::ostringstream Message;
+    Message << "accepted x64 C scope handler families="
+            << Result.HandlerFamilies << ": tables=" << Result.ScopeTables
+            << " fields=" << Result.Fields.size() << " handlers=";
+    for(size_t Index = 0; Index < AcceptedHandlers.size(); ++Index)
+    {
+        if(Index != 0)
+        {
+            Message << ',';
+        }
+        Message << "0x" << std::hex << AcceptedHandlers[Index].first
+                << std::dec << '/' << AcceptedHandlers[Index].second;
+    }
     Result.Diagnostic = Message.str();
     return Result;
 }

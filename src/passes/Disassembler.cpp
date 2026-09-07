@@ -8814,6 +8814,23 @@ void recoverIdaRel32TerminatedCodeBlocks(gtirb::Context &Context,
         IdaProcedureEntries.insert(static_cast<uint64_t>(Address));
     }
 
+    std::map<uint64_t, uint64_t> AnalyzerInstructions;
+    for(auto &Tuple :
+        *Program.getRelation("analyzer_ghidra_instruction_final"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        const uint64_t Begin = static_cast<uint64_t>(Address);
+        if(Size != 0
+           && Begin <= std::numeric_limits<uint64_t>::max() - Size)
+        {
+            auto [It, Inserted] = AnalyzerInstructions.emplace(Begin, Size);
+            if(!Inserted && It->second != Size)
+                It->second = 0;
+        }
+    }
+
     ModuleByteReader Reader(Module);
     size_t RetypedRel32CodeBlocks = 0;
     for(auto &Tuple : *Program.getRelation("analyzer_ida_rel32_code_run_final"))
@@ -8834,18 +8851,57 @@ void recoverIdaRel32TerminatedCodeBlocks(gtirb::Context &Context,
         if(DecodedTarget < 0
            || IdaProcedureEntries.count(static_cast<uint64_t>(DecodedTarget)) == 0)
             continue;
-        bool ExactCodeTarget = false;
-        for(gtirb::CodeBlock &Block : Module.findCodeBlocksAt(gtirb::Addr(DecodedTarget)))
+        // Preserve the original exact-CodeBlock proof. Some valid Delphi
+        // procedure entries are absent from the Ghidra instruction export, so
+        // replacing that proof with analyzer consensus drops already recovered
+        // code. Only the new interior-target case needs the stronger two-source
+        // check below.
+        bool ConfirmedCodeTarget = false;
+        for(gtirb::CodeBlock &Block :
+            Module.findCodeBlocksAt(gtirb::Addr(DecodedTarget)))
         {
-            if(Block.getAddress()
+            if(Block.getAddress() && Block.getSize() != 0
                && static_cast<uint64_t>(*Block.getAddress())
                       == static_cast<uint64_t>(DecodedTarget))
             {
-                ExactCodeTarget = true;
+                ConfirmedCodeTarget = true;
                 break;
             }
         }
-        if(!ExactCodeTarget)
+        // Requiring a separate final CodeBlock at the target loses a real
+        // procedure whenever recursive descent selected a coarse block which
+        // begins in alignment bytes and crosses the procedure entry. The IDA
+        // listing alone is not enough to relax that requirement: require
+        // Ghidra to independently start an instruction at the decoded target,
+        // and require that complete instruction to remain inside an existing
+        // positive CodeBlock. This changes only the source run; the target's
+        // existing partition is preserved and the late rel32 materializer can
+        // address its containing anchor with an exact addend.
+        if(!ConfirmedCodeTarget)
+        {
+            const auto TargetInstruction = AnalyzerInstructions.find(
+                static_cast<uint64_t>(DecodedTarget));
+            if(TargetInstruction == AnalyzerInstructions.end()
+               || TargetInstruction->second == 0)
+                continue;
+            for(gtirb::CodeBlock &Block :
+                Module.findCodeBlocksOn(gtirb::Addr(DecodedTarget)))
+            {
+                if(!Block.getAddress() || Block.getSize() == 0)
+                    continue;
+                const uint64_t Begin =
+                    static_cast<uint64_t>(*Block.getAddress());
+                const uint64_t Target = static_cast<uint64_t>(DecodedTarget);
+                if(Begin <= Target && Target - Begin <= Block.getSize()
+                   && TargetInstruction->second
+                          <= Block.getSize() - (Target - Begin))
+                {
+                    ConfirmedCodeTarget = true;
+                    break;
+                }
+            }
+        }
+        if(!ConfirmedCodeTarget)
             continue;
 
         gtirb::DataBlock *Data = nullptr;
@@ -11603,11 +11659,18 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
        || Module.getISA() != gtirb::ISA::IA32)
         return;
 
+    struct CodeAnchor
+    {
+        uint64_t NamedAddress;
+        gtirb::Symbol *Symbol;
+    };
     std::map<std::pair<std::string, uint64_t>, gtirb::Symbol *> Targets;
     std::map<uint64_t, gtirb::Symbol *> AddressTargets;
+    std::map<gtirb::UUID, std::vector<CodeAnchor>> CodeAnchorsByReferent;
     std::set<uint64_t> AnalyzerFunctionEntries;
     std::set<uint64_t> IdaProcedureEntries;
     std::set<uint64_t> IdaNoReturnProcedureEntries;
+    std::map<uint64_t, uint64_t> AnalyzerInstructions;
     for(auto &Tuple : *Program.getRelation("analyzer_function_entry_final"))
     {
         gtirb::Addr Address;
@@ -11626,6 +11689,21 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         Tuple >> Address;
         IdaNoReturnProcedureEntries.insert(static_cast<uint64_t>(Address));
     }
+    for(auto &Tuple :
+        *Program.getRelation("analyzer_ghidra_instruction_final"))
+    {
+        gtirb::Addr Address;
+        uint64_t Size;
+        Tuple >> Address >> Size;
+        const uint64_t Begin = static_cast<uint64_t>(Address);
+        if(Size != 0
+           && Begin <= std::numeric_limits<uint64_t>::max() - Size)
+        {
+            auto [It, Inserted] = AnalyzerInstructions.emplace(Begin, Size);
+            if(!Inserted && It->second != Size)
+                It->second = 0;
+        }
+    }
     const std::regex LocalPattern(R"(^\.L_([0-9a-fA-F]+)$)");
     const std::regex FunctionPattern(R"(^FUN_([0-9a-fA-F]+)$)");
     for(gtirb::Symbol &Symbol : Module.symbols())
@@ -11637,16 +11715,35 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
         const std::string Name = Symbol.getName();
         if(std::regex_match(Name, Match, LocalPattern))
         {
-            Targets.emplace(std::make_pair("jump", std::stoull(Match[1].str(), nullptr, 16)),
-                            &Symbol);
-            AddressTargets.emplace(std::stoull(Match[1].str(), nullptr, 16), &Symbol);
+            const uint64_t NamedAddress =
+                std::stoull(Match[1].str(), nullptr, 16);
+            Targets.emplace(std::make_pair("jump", NamedAddress), &Symbol);
+            AddressTargets.emplace(NamedAddress, &Symbol);
+            if(!Symbol.getAtEnd())
+                CodeAnchorsByReferent[Block->getUUID()].push_back(
+                    {NamedAddress, &Symbol});
         }
         else if(std::regex_match(Name, Match, FunctionPattern))
         {
-            Targets.emplace(std::make_pair("call", std::stoull(Match[1].str(), nullptr, 16)),
-                            &Symbol);
-            AddressTargets.emplace(std::stoull(Match[1].str(), nullptr, 16), &Symbol);
+            const uint64_t NamedAddress =
+                std::stoull(Match[1].str(), nullptr, 16);
+            Targets.emplace(std::make_pair("call", NamedAddress), &Symbol);
+            AddressTargets.emplace(NamedAddress, &Symbol);
+            if(!Symbol.getAtEnd())
+                CodeAnchorsByReferent[Block->getUUID()].push_back(
+                    {NamedAddress, &Symbol});
         }
+    }
+    for(auto &[Referent, Anchors] : CodeAnchorsByReferent)
+    {
+        (void)Referent;
+        std::sort(Anchors.begin(), Anchors.end(),
+                  [](const CodeAnchor &Left, const CodeAnchor &Right) {
+                      return std::tie(Left.NamedAddress,
+                                      Left.Symbol->getName())
+                           < std::tie(Right.NamedAddress,
+                                      Right.Symbol->getName());
+                  });
     }
 
     std::set<uint64_t> Existing;
@@ -11659,15 +11756,39 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                             + Expression.getOffset());
     }
 
-    std::map<std::pair<uint64_t, std::string>, uint64_t> Candidates;
+    struct Candidate
+    {
+        uint64_t Target;
+        bool AnalyzerConfirmed;
+        bool IdaConfirmed;
+    };
+    using CandidateKey = std::pair<uint64_t, std::string>;
+    std::map<CandidateKey, Candidate> Candidates;
+    std::set<CandidateKey> ConflictingCandidates;
+    const auto AddCandidate = [&](CandidateKey Key, uint64_t Target,
+                                  bool AnalyzerConfirmed,
+                                  bool IdaConfirmed) {
+        auto [It, Inserted] = Candidates.emplace(
+            Key, Candidate{Target, AnalyzerConfirmed, IdaConfirmed});
+        if(!Inserted)
+        {
+            if(It->second.Target != Target)
+                ConflictingCandidates.insert(std::move(Key));
+            else
+            {
+                It->second.AnalyzerConfirmed |= AnalyzerConfirmed;
+                It->second.IdaConfirmed |= IdaConfirmed;
+            }
+        }
+    };
     for(auto &Tuple : *Program.getRelation("analyzer_rel32_operand_final"))
     {
         gtirb::Addr Address, Target;
         std::string Kind;
         Tuple >> Address >> Target >> Kind;
-        Candidates.emplace(
+        AddCandidate(
             std::make_pair(static_cast<uint64_t>(Address), std::move(Kind)),
-            static_cast<uint64_t>(Target));
+            static_cast<uint64_t>(Target), true, false);
     }
 
     ModuleByteReader Reader(Module);
@@ -11691,25 +11812,34 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
             static_cast<int64_t>(InstructionAddress) + 5 + Displacement;
         if(DecodedTarget < 0)
             continue;
-        Candidates.emplace(
+        AddCandidate(
             std::make_pair(InstructionAddress + 1,
                            Opcode == 0xe8 ? std::string("call") : std::string("jump")),
-            static_cast<uint64_t>(DecodedTarget));
+            static_cast<uint64_t>(DecodedTarget), false, true);
     }
 
     std::map<uint64_t, size_t> MissingCallTargets;
-    for(const auto &[Key, TargetAddress] : Candidates)
+    for(const auto &[Key, Item] : Candidates)
     {
-        if(Key.second == "call" && Existing.count(Key.first) == 0)
-            ++MissingCallTargets[TargetAddress];
+        if(ConflictingCandidates.count(Key) == 0 && Key.second == "call"
+           && Existing.count(Key.first) == 0)
+            ++MissingCallTargets[Item.Target];
     }
 
     size_t Recovered = 0;
     size_t SynthesizedFunctions = 0;
     size_t SynthesizedIdaProcedures = 0;
     size_t SynthesizedJumpTargets = 0;
-    for(const auto &[Key, TargetAddress] : Candidates)
+    size_t ContainingTargetAnchors = 0;
+    size_t ConflictingCandidateCount = 0;
+    for(const auto &[Key, Item] : Candidates)
     {
+        if(ConflictingCandidates.count(Key) != 0)
+        {
+            ++ConflictingCandidateCount;
+            continue;
+        }
+        const uint64_t TargetAddress = Item.Target;
         const gtirb::Addr Address(Key.first);
         const gtirb::Addr Target(TargetAddress);
         const std::string &Kind = Key.second;
@@ -11718,18 +11848,19 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
             continue;
 
         const gtirb::Addr Instruction = Address - 1;
-        bool CompleteMappedInstruction = false;
+        bool CompleteCodeInstruction = false;
         for(gtirb::CodeBlock &Block : Module.findCodeBlocksOn(Instruction))
         {
             if(Block.getAddress()
                && *Block.getAddress() <= Instruction
                && Instruction + 5 <= *Block.getAddress() + Block.getSize())
             {
-                CompleteMappedInstruction = true;
+                CompleteCodeInstruction = true;
                 break;
             }
         }
-        if(!CompleteMappedInstruction)
+        bool CompleteDataInstruction = false;
+        if(!CompleteCodeInstruction)
         {
             for(gtirb::DataBlock &Block : Module.findDataBlocksOn(Instruction))
             {
@@ -11737,13 +11868,20 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                    && *Block.getAddress() <= Instruction
                    && Instruction + 5 <= *Block.getAddress() + Block.getSize())
                 {
-                    CompleteMappedInstruction = true;
+                    CompleteDataInstruction = true;
                     break;
                 }
             }
         }
-        if(!CompleteMappedInstruction)
+        if(!CompleteCodeInstruction && !CompleteDataInstruction)
             continue;
+
+        // Do not reject an IDA-only rel32 merely because its owner is still a
+        // DataBlock at this point. recoverValidatedIdaCollapsedFunctions runs
+        // later and deliberately uses these expressions as native evidence
+        // before atomically retyping a validated instruction lattice. An early
+        // rejection strands those proven calls as raw bytes and changes their
+        // target after a layout shift.
 
         auto Intervals = Module.findByteIntervalsOn(Address);
         if(Intervals.empty())
@@ -11755,6 +11893,7 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
 
         auto TargetIt = Targets.find({Kind, TargetAddress});
         gtirb::Symbol *TargetSymbol = nullptr;
+        int64_t TargetAddend = 0;
         if(TargetIt != Targets.end())
             TargetSymbol = TargetIt->second;
         else if(Kind == "call" && AnalyzerFunctionEntries.count(TargetAddress) != 0
@@ -11845,23 +11984,82 @@ void recoverAnalyzerRel32Operands(gtirb::Context &Context, gtirb::Module &Module
                AnyTarget != AddressTargets.end())
                 TargetSymbol = AnyTarget->second;
         }
+        if(!TargetSymbol && CompleteCodeInstruction && Item.IdaConfirmed
+           && IdaProcedureEntries.count(TargetAddress) != 0)
+        {
+            const auto TargetInstruction =
+                AnalyzerInstructions.find(TargetAddress);
+            if(TargetInstruction != AnalyzerInstructions.end()
+               && TargetInstruction->second != 0)
+            {
+                gtirb::CodeBlock *Owner = nullptr;
+                for(gtirb::CodeBlock &Block :
+                    Module.findCodeBlocksOn(Target))
+                {
+                    if(!Block.getAddress() || Block.getSize() == 0)
+                        continue;
+                    const uint64_t Begin =
+                        static_cast<uint64_t>(*Block.getAddress());
+                    if(Begin > TargetAddress
+                       || TargetAddress - Begin > Block.getSize()
+                       || TargetInstruction->second
+                              > Block.getSize() - (TargetAddress - Begin))
+                        continue;
+                    if(Owner && Owner != &Block)
+                    {
+                        Owner = nullptr;
+                        break;
+                    }
+                    Owner = &Block;
+                }
+                if(Owner)
+                {
+                    auto Anchors = CodeAnchorsByReferent.find(Owner->getUUID());
+                    if(Anchors != CodeAnchorsByReferent.end())
+                    {
+                        const CodeAnchor *Best = nullptr;
+                        for(const CodeAnchor &Anchor : Anchors->second)
+                        {
+                            if(Anchor.NamedAddress <= TargetAddress
+                               && (!Best
+                                   || Best->NamedAddress
+                                          < Anchor.NamedAddress))
+                                Best = &Anchor;
+                        }
+                        if(Best
+                           && TargetAddress - Best->NamedAddress
+                                  <= static_cast<uint64_t>(
+                                      std::numeric_limits<int64_t>::max()))
+                        {
+                            TargetSymbol = Best->Symbol;
+                            TargetAddend = static_cast<int64_t>(
+                                TargetAddress - Best->NamedAddress);
+                            ++ContainingTargetAnchors;
+                        }
+                    }
+                }
+            }
+        }
         if(!TargetSymbol)
             continue;
         const uint64_t Offset = static_cast<uint64_t>(Address - *ByteInterval.getAddress());
         ByteInterval.addSymbolicExpression<gtirb::SymAddrConst>(
-            Offset, 0, TargetSymbol, gtirb::SymAttributeSet{});
+            Offset, TargetAddend, TargetSymbol, gtirb::SymAttributeSet{});
         if(auto *Sizes = Module.getAuxData<gtirb::schema::SymbolicExpressionSizes>())
             (*Sizes)[gtirb::Offset(ByteInterval.getUUID(), Offset)] = 4;
         Existing.insert(static_cast<uint64_t>(Address));
         ++Recovered;
     }
-    if(Recovered != 0)
+    if(Recovered != 0 || ConflictingCandidateCount != 0)
         std::cerr << "INFO: Recovered " << Recovered
                   << " analyzer-confirmed rel32 operands and synthesized "
                   << SynthesizedFunctions << " analyzer-confirmed function symbols from "
                   << AnalyzerFunctionEntries.size() << " entries and "
                   << SynthesizedIdaProcedures << " IDA procedure labels and "
-                  << SynthesizedJumpTargets << " direct-jump labels\n";
+                  << SynthesizedJumpTargets << " direct-jump labels; "
+                  << ContainingTargetAnchors
+                  << " containing code anchors and "
+                  << ConflictingCandidateCount << " conflicting candidates\n";
 }
 
 // Restore PE32 loader-relocated pointers which were left raw after block
@@ -18198,6 +18396,27 @@ void materializePeExceptionRvaExpressions(gtirb::Context &Context,
     printPeRvaExpressionStats("PE FH4",
                               materializePeRvaExpressions(Context, Module,
                                                           EhFields));
+
+    const ddisasm::PeSehMetadata SehMetadata =
+        ddisasm::recoverPeSehMetadata(Module);
+    std::vector<PeDecodedRvaField> SehFields;
+    if(SehMetadata.Accepted)
+    {
+        SehFields.reserve(SehMetadata.Fields.size());
+        for(const ddisasm::PeSehRvaField &Field : SehMetadata.Fields)
+        {
+            SehFields.push_back(
+                PeDecodedRvaField{Field.Source, Field.Target, true});
+        }
+    }
+    std::cerr << "PE x64 C scope metadata: " << SehMetadata.Diagnostic
+              << std::endl;
+    // Scope tables live outside their owning PROC.  Use only a pre-existing
+    // global/exact anchor (or a pre-existing zero alias); never create target
+    // symbols or alter block geometry for these fill-only RVA fields.
+    printPeRvaExpressionStats(
+        "PE x64 C scope",
+        materializePeRvaExpressions(Context, Module, SehFields, false));
 
     const std::vector<ddisasm::PeThrowCallSite> CallSites =
         collectPeThrowCallSites(Module, Program);

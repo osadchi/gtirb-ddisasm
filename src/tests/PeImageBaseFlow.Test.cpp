@@ -161,6 +161,125 @@ TEST_F(PeImageBaseFlow, PeChainDecoderUsesExactParentsAndRejectsCycles)
     EXPECT_TRUE(ddisasm::recoverPeRuntimeScopes(*M).Scopes.empty());
 }
 
+TEST_F(PeImageBaseFlow, NativeSehScopeTableRecoversExecutableRvaFields)
+{
+    gtirb::AuxDataContainer::registerAuxDataType<gtirb::schema::PeDataDirectories>();
+    auto *XData = M->addSection(Context, ".xdata");
+    auto *PData = M->addSection(Context, ".pdata");
+    const std::vector<uint8_t> XBytes(64, 0), PBytes(12, 0);
+    auto *U = XData->addByteInterval(
+        Context, gtirb::Addr(Image + 0x2000), XBytes.begin(), XBytes.end());
+    auto *P = PData->addByteInterval(
+        Context, gtirb::Addr(Image + 0x3000), PBytes.begin(), PBytes.end());
+    const auto put = [](gtirb::ByteInterval *I, size_t O, uint32_t V) {
+        std::memcpy(I->rawBytes<uint8_t>() + O, &V, 4);
+    };
+    put(P, 0, 0x1000); put(P, 4, 0x1080); put(P, 8, 0x2000);
+    U->rawBytes<uint8_t>()[0] = 0x09; // version 1, UNW_FLAG_EHANDLER
+    put(U, 4, 0x1060);               // language-specific handler
+    put(U, 8, 1);                    // one C_SCOPE_TABLE record
+    put(U, 12, 0x1004);              // BeginAddress
+    put(U, 16, 0x1020);              // EndAddress
+    put(U, 20, 0x1040);              // HandlerAddress
+    put(U, 24, 0x1020);              // JumpTarget
+    auto *Handler = block(0x60, 1);
+    M->addSymbol(Context, Handler, "__C_specific_handler");
+    M->addAuxData<gtirb::schema::PeDataDirectories>(
+        gtirb::schema::PeDataDirectories::Type{
+            {"EXCEPTION_TABLE", Image + 0x3000, 12}});
+
+    const auto R = ddisasm::recoverPeSehMetadata(*M);
+    ASSERT_TRUE(R.Accepted) << R.Diagnostic;
+    ASSERT_EQ(R.ScopeTables, 1);
+    ASSERT_EQ(R.Fields.size(), 4);
+    EXPECT_EQ(R.Fields[0].Source, Image + 0x200c);
+    EXPECT_EQ(R.Fields[0].Target, Image + 0x1004);
+    EXPECT_EQ(R.Fields[2].Source, Image + 0x2014);
+    EXPECT_EQ(R.Fields[2].Target, Image + 0x1040);
+
+    // HandlerAddress 1 is the execute-handler sentinel and must remain raw.
+    put(U, 20, 1);
+    const auto Sentinel = ddisasm::recoverPeSehMetadata(*M);
+    ASSERT_TRUE(Sentinel.Accepted) << Sentinel.Diagnostic;
+    ASSERT_EQ(Sentinel.Fields.size(), 3);
+    EXPECT_TRUE(std::none_of(
+        Sentinel.Fields.begin(), Sentinel.Fields.end(),
+        [](const ddisasm::PeSehRvaField &F) {
+            return F.Kind == ddisasm::PeSehFieldKind::Handler;
+        }));
+}
+
+TEST_F(PeImageBaseFlow, NativeSehScopeTableRejectsForeignProtectedRange)
+{
+    gtirb::AuxDataContainer::registerAuxDataType<gtirb::schema::PeDataDirectories>();
+    auto *XData = M->addSection(Context, ".xdata");
+    auto *PData = M->addSection(Context, ".pdata");
+    const std::vector<uint8_t> XBytes(64, 0), PBytes(12, 0);
+    auto *U = XData->addByteInterval(
+        Context, gtirb::Addr(Image + 0x2000), XBytes.begin(), XBytes.end());
+    auto *P = PData->addByteInterval(
+        Context, gtirb::Addr(Image + 0x3000), PBytes.begin(), PBytes.end());
+    const auto put = [](gtirb::ByteInterval *I, size_t O, uint32_t V) {
+        std::memcpy(I->rawBytes<uint8_t>() + O, &V, 4);
+    };
+    put(P, 0, 0x1000); put(P, 4, 0x1080); put(P, 8, 0x2000);
+    U->rawBytes<uint8_t>()[0] = 0x09;
+    put(U, 4, 0x1060); put(U, 8, 1);
+    put(U, 12, 0x1080); put(U, 16, 0x1090); // outside runtime scope
+    put(U, 20, 0x1040); put(U, 24, 0x1020);
+    auto *Handler = block(0x60, 1);
+    M->addSymbol(Context, Handler, "__C_specific_handler");
+    M->addAuxData<gtirb::schema::PeDataDirectories>(
+        gtirb::schema::PeDataDirectories::Type{
+            {"EXCEPTION_TABLE", Image + 0x3000, 12}});
+
+    const auto R = ddisasm::recoverPeSehMetadata(*M);
+    EXPECT_FALSE(R.Accepted);
+    EXPECT_TRUE(R.Fields.empty());
+}
+
+TEST_F(PeImageBaseFlow, NativeSehAcceptsIndependentRegularAndNoexceptFamilies)
+{
+    gtirb::AuxDataContainer::registerAuxDataType<gtirb::schema::PeDataDirectories>();
+    auto *XData = M->addSection(Context, ".xdata");
+    auto *PData = M->addSection(Context, ".pdata");
+    const std::vector<uint8_t> XBytes(128, 0), PBytes(24, 0);
+    auto *U = XData->addByteInterval(
+        Context, gtirb::Addr(Image + 0x2000), XBytes.begin(), XBytes.end());
+    auto *P = PData->addByteInterval(
+        Context, gtirb::Addr(Image + 0x3000), PBytes.begin(), PBytes.end());
+    const auto put = [](gtirb::ByteInterval *I, size_t O, uint32_t V) {
+        std::memcpy(I->rawBytes<uint8_t>() + O, &V, 4);
+    };
+    const auto runtime = [&](size_t O, uint32_t Begin, uint32_t End,
+                             uint32_t Unwind) {
+        put(P, O, Begin); put(P, O + 4, End); put(P, O + 8, Unwind);
+    };
+    const auto scope = [&](size_t O, uint32_t Handler, uint32_t Begin,
+                           uint32_t End, uint32_t Filter, uint32_t Jump) {
+        U->rawBytes<uint8_t>()[O] = 0x09;
+        put(U, O + 4, Handler); put(U, O + 8, 1);
+        put(U, O + 12, Begin); put(U, O + 16, End);
+        put(U, O + 20, Filter); put(U, O + 24, Jump);
+    };
+    runtime(0, 0x1000, 0x1040, 0x2000);
+    runtime(12, 0x1040, 0x1080, 0x2040);
+    scope(0, 0x1060, 0x1004, 0x1020, 0x1068, 0x1020);
+    scope(0x40, 0x1070, 0x1044, 0x1050, 0x1078, 0x1050);
+    M->addSymbol(Context, block(0x60, 1), "__C_specific_handler");
+    M->addSymbol(Context, block(0x70, 1), "__C_specific_handler_noexcept");
+    M->addAuxData<gtirb::schema::PeDataDirectories>(
+        gtirb::schema::PeDataDirectories::Type{
+            {"EXCEPTION_TABLE", Image + 0x3000, 24}});
+
+    const auto R = ddisasm::recoverPeSehMetadata(*M);
+    ASSERT_TRUE(R.Accepted) << R.Diagnostic;
+    EXPECT_EQ(R.HandlerFamilies, 2);
+    EXPECT_EQ(R.Handler, 0);
+    EXPECT_EQ(R.ScopeTables, 2);
+    EXPECT_EQ(R.Fields.size(), 8);
+}
+
 TEST_F(PeImageBaseFlow, ReachableUnknownPathDestroysProofAtJoin)
 {
     lea(0); raw(7, {0x75, 4}); block(0, 9);

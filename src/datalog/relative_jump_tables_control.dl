@@ -16,12 +16,12 @@ jump_table_start(EA_jump,Size,TableStart,as(Base,address),Scale):-
 relative_jump_table_entry(EA,TableStart,Size,Reference,Dest,Scale,Offset):-
     !binary_isa("ARM"),
     relative_jump_table_entry(LastEA,TableStart,Size,Reference,_,Scale,Offset),
-    // PE byte selectors also seed relative_jump_table_entry, but refer to
-    // data slots in another table, not to code. Never extend such a selector
-    // with the code-target predicate merely because a padding byte happens
-    // to give Reference + byte * Scale == a valid instruction address.
-    // Selector propagation remains in the PE recognizer with its own bounds.
-    jump_table_start(_,Size,TableStart,Reference,Scale),
+    // The first accepted relative_jump_table_entry is already the table seed.
+    // Do not demand a second jump_table_start proof here: PE selector tables
+    // can seed this relation through their structural recognizer, and that
+    // redundant condition used to truncate a real compiler-emitted tail into
+    // a different block/expression topology.  Bounds and target validity are
+    // still checked below for every complete entry.
     !jump_table_max(TableStart,_),
     EA = LastEA + Size,
     !symbol(EA,_,_,_,_,_,_,_,_),

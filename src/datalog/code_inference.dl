@@ -339,6 +339,9 @@ basic_target(Val):-
         // cutting native value propagation (including PE ImageBase tracking)
         // at every arbitrary analyzer partition. Real branch/call targets are
         // still supplied independently by analyzer_flow_target above.
+        // PE/X64 quarantine: a listing span is not an independent CFG root.
+        // See analyzer_ida_code_geometry_allowed before enabling this again.
+        analyzer_ida_code_geometry_allowed(),
         analyzer_code_block(Val,_),
         analyzer_ida_function_instruction(Val,_),
         (
@@ -850,6 +853,9 @@ known_block(Pointer,"data",4,"relocated pointer after analyzer string"):-
 // plausible fall-through instruction stream.
 data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"IDA pointer-record tail in code"):-
+    // Raw listing ownership is not sufficient to repartition PE/X64.  The
+    // parsed record remains available to the native structural recognizers.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_ida_pointer_record_tail(EA,Size),
     loaded_section(Begin,End,Section),
     code_section(Section),
@@ -858,6 +864,7 @@ known_block(EA,"data",Size,"IDA pointer-record tail in code"):-
 
 data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"IDA pointer-led record in code"):-
+    analyzer_ida_code_geometry_allowed(),
     analyzer_ida_pointer_record(EA,Size),
     loaded_section(Begin,End,Section),
     code_section(Section),
@@ -866,6 +873,7 @@ known_block(EA,"data",Size,"IDA pointer-led record in code"):-
 
 data_block_candidate(EA,Size),
 known_block(EA,"data",Size,"IDA data directive in code"):-
+    analyzer_ida_code_geometry_allowed(),
     analyzer_ida_data_range(EA,Size),
     loaded_section(Begin,End,Section),
     code_section(Section),
@@ -954,6 +962,7 @@ known_block(EA,"data",4,"IDA relocated pointer in code"):-
 .decl analyzer_ida_pointer_record_overlap(Block:address,Size:unsigned)
 
 analyzer_ida_pointer_record_overlap(Block,Size):-
+    analyzer_ida_code_geometry_allowed(),
     analyzer_code_block(Block,Size),
     analyzer_ida_pointer_record(Record,RecordSize),
     Block < Record + RecordSize,
@@ -1208,6 +1217,8 @@ known_block(Block,"code",Size,"analyzer computed jump target"):-
 // both Ghidra and IDA, an internal data candidate must not split that span.
 // The containment requirement keeps analyzer boundaries out of ordinary code.
 known_block(Block,"code",Size,"analyzer consensus span over data"):-
+    // Decode agreement alone must not override PE/X64 data ownership.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_code_block(Block,AnalyzerSize),
     analyzer_consensus_instruction(Block,_),
     !analyzer_ida_pointer_record_overlap(Block,AnalyzerSize),
@@ -1223,6 +1234,8 @@ known_block(Block,"code",Size,"analyzer consensus span over data"):-
 // classified as data, while excluding coincidental instruction decodes in
 // pointer and scalar tables outside procedures.
 known_block(Block,"code",Size,"IDA procedure span over data"):-
+    // A PROC marker does not authorize replacing relocatable data with code.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_code_block(Block,AnalyzerSize),
     analyzer_ida_function_instruction(Block,_),
     !analyzer_ida_pointer_record_overlap(Block,AnalyzerSize),
@@ -1236,6 +1249,8 @@ known_block(Block,"code",Size,"IDA procedure span over data"):-
 // than a guessed instruction.  Require Ghidra to report the identical span
 // before making it structural code evidence.
 known_block(Block,"code",Size,"analyzer collapsed function"):-
+    // A collapsed listing gives a span, not its safe GTIRB partition.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_ida_collapsed_function(Block,AnalyzerSize),
     analyzer_code_block(Block,AnalyzerSize),
     block_candidate_boundaries(Block,"code",Beg,End),
@@ -1536,6 +1551,7 @@ discarded_block(Block,Type,Size,"impossible",0):-
     impossible_block(Block,Type,Size,_).
 
 discarded_block(Block,"code",Size,"IDA pointer-led record",0):-
+    analyzer_ida_code_geometry_allowed(),
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg,
     analyzer_ida_pointer_record(Record,RecordSize),
@@ -1543,6 +1559,7 @@ discarded_block(Block,"code",Size,"IDA pointer-led record",0):-
     Record < End.
 
 discarded_block(Block,"code",Size,"IDA data directive",0):-
+    analyzer_ida_code_geometry_allowed(),
     block_candidate_boundaries(Block,"code",Beg,End),
     Size = End - Beg,
     analyzer_ida_data_range(Data,DataSize),
@@ -1771,6 +1788,8 @@ block_points(Block,"code",Size,0,StrongWeight,"analyzer strong flow target"):-
 // places it in a function body.  Apply this only to unresolved code/data
 // overlaps so already-resolved code is not repartitioned into instructions.
 dense_code_block_heuristic(Block,[Size,"analyzer instruction consensus"]):-
+    // Do not reintroduce the disabled structural override through a score.
+    analyzer_ida_code_geometry_allowed(),
     unresolved_block(Block,"code",Size),
     analyzer_consensus_instruction(Block,_).
 

@@ -522,12 +522,55 @@ analyzer_retyped_delphi_property_block(Block):-
 analyzer_jump_table_entry_start(EA):-
     analyzer_jump_table_entry(_,EA,_).
 
+// Diagnostic sinks only: no inference rule consumes these relations. A span
+// can have several proofs; retain all of them rather than guessing a winner
+// from the final CodeBlock. Do not emit every instruction in a procedure.
+.decl analyzer_ida_missing_span_reason(EA:address,Size:unsigned,Reason:symbol)
+.decl analyzer_ida_geometry_evidence(Stage:symbol,Reason:symbol,EA:address,Size:unsigned)
+.output analyzer_ida_geometry_evidence
+
+analyzer_ida_geometry_evidence("late-functions",Reason,EA,Size):-
+    analyzer_ida_missing_span_reason(EA,Size,Reason).
+
+analyzer_ida_geometry_evidence("early-known",Reason,EA,Size):-
+    binary_format("PE"), binary_isa("X64"),
+    known_block(EA,_,Size,Reason),
+    (
+        Reason = "analyzer consensus span over data";
+        Reason = "IDA procedure span over data";
+        Reason = "analyzer collapsed function";
+        Reason = "IDA pointer-record tail in code";
+        Reason = "IDA pointer-led record in code";
+        Reason = "IDA data directive in code";
+        Reason = "analyzer-anchored IDA data run";
+        Reason = "analyzer-bounded IDA data island";
+        Reason = "IDA relocated pointer in code"
+    ).
+
+analyzer_ida_geometry_evidence("early-weight","ida-ghidra-consensus",EA,Size):-
+    binary_format("PE"), binary_isa("X64"),
+    dense_code_block_heuristic(EA,[Size,"analyzer instruction consensus"]).
+
+analyzer_ida_geometry_evidence("early-root","ida-procedure-root",EA,1):-
+    binary_format("PE"), binary_isa("X64"),
+    analyzer_ida_code_geometry_allowed(),
+    analyzer_code_block(EA,_), analyzer_ida_function_instruction(EA,_),
+    (
+        analyzer_ida_procedure_start(EA);
+        analyzer_function_entry(EA);
+        !analyzer_code_block_fallthrough(_,EA)
+    ).
+
 // Recover only analyzer-confirmed procedure entries that did not survive the
 // final code-block selection.  Ghidra supplies the exact span and IDA must
 // decode its first instruction inside a procedure; pointer-record overlaps
 // remain data.  Restricting the relation to missing refined blocks keeps the
 // materialization pass small even for large Delphi images.
-analyzer_missing_reached_function_span(Block,Size):-
+analyzer_missing_reached_function_span(Block,Size),
+analyzer_ida_missing_span_reason(Block,Size,"ida-procedure"):-
+    // PE/X64 listing-only recovery is quarantined; do not bypass the early
+    // geometry guard after interval selection (see main.dl).
+    analyzer_ida_code_geometry_allowed(),
     analyzer_code_block(Block,Size),
     analyzer_ida_function_instruction(Block,_),
     !analyzer_ida_pointer_record_overlap(Block,Size),
@@ -537,7 +580,10 @@ analyzer_missing_reached_function_span(Block,Size):-
 // Ghidra's function membership plus an identical IDA decode is independent
 // executable evidence even when neither analyzer emitted a direct CFG edge
 // to the block.  The final materializer still rejects partial overlaps.
-analyzer_missing_reached_function_span(Block,Size):-
+analyzer_missing_reached_function_span(Block,Size),
+analyzer_ida_missing_span_reason(Block,Size,"ida-ghidra-consensus"):-
+    // Consensus is not proof that a selected data encoding is missing code.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_code_block(Block,Size),
     analyzer_consensus_instruction(Block,_),
     !analyzer_ida_pointer_record_overlap(Block,Size),
@@ -548,7 +594,10 @@ analyzer_missing_reached_function_span(Block,Size):-
 // Recover it when Ghidra reports the identical code span and an independent
 // analyzer control-flow reference reaches its entry.  Exact span agreement
 // avoids treating adjacent Delphi metadata as executable bytes.
-analyzer_missing_reached_function_span(Block,Size):-
+analyzer_missing_reached_function_span(Block,Size),
+analyzer_ida_missing_span_reason(Block,Size,"ida-collapsed-flow"):-
+    // A collapsed PROC range must not replace PE/X64 owners wholesale.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_code_block(Block,Size),
     analyzer_ida_collapsed_function(Block,Size),
     analyzer_strong_flow_target(Block),
@@ -560,7 +609,8 @@ analyzer_missing_reached_function_span(Block,Size):-
 // islands.  Ghidra supplies their exact block extent, while the decoded final
 // rel32 jump independently proves both the end boundary and a real function
 // destination.  Recover the whole span when ddisasm retained only fragments.
-analyzer_missing_reached_function_span(Block,Size):-
+analyzer_missing_reached_function_span(Block,Size),
+analyzer_ida_missing_span_reason(Block,Size,"native-rel32-thunk"):-
     analyzer_code_block(Block,Size),
     analyzer_rel32_operand(Operand,Target,"jump"),
     Block < Operand,
@@ -698,11 +748,14 @@ analyzer_missing_ida_call_fallthrough(Call,Target):-
 // survive as final code-block starts.  The C++ postprocess uses these facts
 // only when the instructions cover a complete data island between code blocks.
 analyzer_missing_procedure_instruction(EA,Size):-
+    // Keep the PE/X64 data-island materializer from undoing the same guard.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_ida_function_instruction(EA,Size),
     !analyzer_jump_table_entry_start(EA),
     !refined_block(EA).
 
 analyzer_missing_procedure_instruction(EA,Size):-
+    analyzer_ida_code_geometry_allowed(),
     analyzer_ida_linear_instruction(EA,Size),
     !analyzer_jump_table_entry_start(EA),
     !refined_block(EA).
@@ -716,6 +769,8 @@ analyzer_missing_procedure_instruction(EA,Size):-
 .output analyzer_missing_consensus_instruction
 
 analyzer_missing_consensus_instruction(EA,Size):-
+    // A matching listing decode is insufficient for repartitioning PE/X64.
+    analyzer_ida_code_geometry_allowed(),
     analyzer_consensus_instruction(EA,Size),
     !analyzer_jump_table_entry_start(EA),
     !code_in_refined_block(EA,_).

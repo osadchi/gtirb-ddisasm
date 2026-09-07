@@ -21,7 +21,6 @@
 //
 //===----------------------------------------------------------------------===//
 #include "Hints.h"
-#include "AnalyzerIndexedRead.h"
 #include "IdaListingAddress.h"
 
 #include <algorithm>
@@ -2827,7 +2826,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     uint64_t Count = 0;
     uint64_t StrongCount = 0;
     uint64_t DataXrefCount = 0;
-    uint64_t IndexedDwordReadXrefCount = 0;
     uint64_t ImmediateAddressCount = 0;
     uint64_t DataObjectAddressCount = 0;
     uint64_t ComputedJumpCount = 0;
@@ -3001,20 +2999,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
                      std::to_string(From) + "\t" + std::to_string(Target));
             ++DataXrefCount;
         }
-        // Indexed loads can name a later table element, and are exported as
-        // READ rather than DATA. Keep these facts separate: broadening the
-        // generic data-xref relation would affect unrelated recognizers.
-        // Native PE rules recheck the bytes, ImageBase and full dispatch idiom.
-        if(FromKind == "code" && ToSection == ".text" && RefType == "READ"
-           && getField(Header, Row, "instr_size", InstructionSizeText)
-           && getField(Header, Row, "instr_bytes", InstructionBytes)
-           && parseUnsigned(InstructionSizeText, InstructionSize)
-           && isX64IndexedDwordRead(InstructionBytes, InstructionSize))
-        {
-            addTuple(AnalyzerNamespace, "analyzer_indexed_dword_read_xref", LineNumber,
-                     std::to_string(From) + "\t" + std::to_string(Target));
-            ++IndexedDwordReadXrefCount;
-        }
         if(FromKind == "data" && RefType == "DATA")
         {
             addTuple(AnalyzerNamespace, "analyzer_data_object_address", LineNumber,
@@ -3096,8 +3080,6 @@ void HintsLoader::readAnalyzerXrefs(const std::string &FileName)
     std::cerr << "Loaded analyzer flow targets: " << Count << "\n";
     std::cerr << "Loaded analyzer strong flow targets: " << StrongCount << "\n";
     std::cerr << "Loaded analyzer data xrefs: " << DataXrefCount << "\n";
-    std::cerr << "Loaded analyzer indexed DWORD read xrefs: "
-              << IndexedDwordReadXrefCount << "\n";
     std::cerr << "Loaded analyzer immediate addresses: " << ImmediateAddressCount << "\n";
     std::cerr << "Loaded analyzer data object addresses: " << DataObjectAddressCount << "\n";
     std::cerr << "Loaded analyzer computed jump targets: " << ComputedJumpCount << "\n";

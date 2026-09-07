@@ -61,7 +61,7 @@ analyzer_indexed_dword_read_xref(140,0x2014).
 .decl passed(Case:unsigned)
 .output passed
 passed(1):- pe_x64_inline_rva_switch_xref(1,10,0x2004,"RAX","RBX").
-passed(2):- pe_x64_inline_rva_switch_xref(2,20,0x2004,"RAX","RBX").
+passed(2):- !pe_x64_inline_rva_switch_xref(_,20,_,_,_).
 passed(3):- !pe_x64_inline_rva_switch_xref(_,30,_,_,_).
 passed(4):- !pe_x64_inline_rva_switch_xref(_,40,_,_,_).
 passed(5):- !pe_x64_inline_rva_switch_xref(_,50,_,_,_).
@@ -70,9 +70,10 @@ passed(7):- !pe_x64_inline_rva_switch_xref(_,70,_,_,_).
 passed(8):- !pe_x64_inline_rva_switch_xref(_,80,_,_,_).
 passed(9):- !pe_x64_inline_rva_switch_xref(_,90,_,_,_).
 passed(10):- !pe_x64_inline_rva_switch_xref(_,100,_,_,_).
-passed(11):- pe_x64_inline_rva_switch_xref(11,110,0x2040,"RAX","RBX"),
-             !pe_x64_inline_rva_switch_xref_member(0x2040,0x2044,_).
-passed(12):- pe_x64_inline_rva_switch_xref(12,120,0x2004,"RAX","RBX"),
+passed(11):- pe_x64_inline_rva_switch_xref(11,110,0x2040,"RAX","RBX").
+// An indexed READ to an element is not proof that the encoded displacement is
+// the logical beginning of this table.  Only an exact DATA xref may admit it.
+passed(12):- !pe_x64_inline_rva_switch_xref(_,120,_,_,_),
              !analyzer_data_xref(120,_).
 passed(13):- !pe_x64_inline_rva_switch_xref(_,130,_,_,_).
 passed(14):- !pe_x64_inline_rva_switch_xref(_,140,_,_,_).

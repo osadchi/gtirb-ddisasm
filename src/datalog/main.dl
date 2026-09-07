@@ -241,6 +241,30 @@ binary_isa(ArchName):-
 .decl analyzer_consensus_instruction(EA:address,Size:unsigned)
 .input analyzer_consensus_instruction
 
+// Proposed PE/X64 quarantine: agreeing with an IDA instruction/PROC listing does
+// not prove that a selected DataBlock must become code. Such promotion changes
+// block ownership and target-source relocations, including explicit rel32 data
+// encodings. Keep parsing full-width addresses and retain instruction/operand
+// facts; only the listing-driven geometry rules below are quarantined.
+// Do not enable these rules merely because both analyzers decode the bytes.
+// Re-enabling requires a complete ownership/relocation-preserving conversion
+// and unchanged strict regression results, not just a plausible instruction.
+.decl analyzer_ida_code_geometry_allowed()
+// A PE/X64 IDA listing is useful as address/operand evidence, but its PROC,
+// instruction, and data-directive partition is not independently encoded in
+// the PE.  In particular, absence of a listed predecessor turned padding into
+// code roots, while DB/DD directives split otherwise stable padding/data
+// owners.  Keep every full-width input fact for the native RVA recovery passes,
+// but do not let listing-only evidence choose PE/X64 block geometry.  PE/IA32
+// keeps the established Delphi and pointer-record recovery behaviour.
+analyzer_ida_code_geometry_allowed():-
+    binary_format(Format),
+    Format != "PE".
+
+analyzer_ida_code_geometry_allowed():-
+    binary_isa(Isa),
+    Isa != "X64".
+
 .decl analyzer_exact_instruction(EA:address,Size:unsigned)
 .input analyzer_exact_instruction
 
@@ -365,11 +389,6 @@ analyzer_ida_procedure_candidate(EA):-
 .decl analyzer_data_xref(From:address,To:address)
 .input analyzer_data_xref
 .output analyzer_data_xref
-
-// Only PE inline-RVA dispatch recognition consumes these indexed READ xrefs.
-// Do not merge them into analyzer_data_xref used by other analyses.
-.decl analyzer_indexed_dword_read_xref(From:address,To:address)
-.input analyzer_indexed_dword_read_xref
 
 .decl analyzer_absolute_operand(EA:address,Target:address)
 .input analyzer_absolute_operand

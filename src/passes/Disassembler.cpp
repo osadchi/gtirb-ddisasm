@@ -25,6 +25,8 @@
 #include "BlockIntervalQuery.h"
 #include "PeCodeOperands.h"
 #include "PeControlEntryRecovery.h"
+#include "PeRel32DataEncoding.h"
+#include "PeIdaTrace.h"
 #include "PeInlineRvaTables.h"
 #include "SymbolicExpressionIntervals.h"
 #include "PeEhMetadata.h"
@@ -3323,11 +3325,41 @@ void retypeMasmDataTargetShortBranches(gtirb::Context &Context,
     }
 }
 
-// Materialize procedure entries independently confirmed by Ghidra, IDA, and
-// an incoming analyzer CFG edge when weighted interval selection retained the
-// same bytes only as data.  The Datalog relation is already restricted to
-// missing final code-block starts.  Query GTIRB's live block indexes so each
-// recovery inspects only its overlaps, even when thousands of spans change.
+// Project only the exact E8/E9 contract consumed by the late PE relative-data
+// materializer. Native decoding and live ownership are checked by the caller.
+static std::map<uint64_t, ddisasm::PeDeferredRel32>
+deferredPeRel32Operands(gtirb::Module &Module, souffle::SouffleProgram &Program)
+{
+    std::map<uint64_t, ddisasm::PeDeferredRel32> DeferredRel32;
+    std::set<uint64_t> ConflictingRel32;
+    if(Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64)
+        if(auto *Rel32 = Program.getRelation("analyzer_pcrel_operand_final"))
+            for(auto &Tuple : *Rel32)
+            {
+                gtirb::Addr Field, Target, Instruction;
+                uint64_t Size;
+                std::string Kind;
+                Tuple >> Field >> Target >> Instruction >> Size >> Kind;
+                const uint64_t Begin = static_cast<uint64_t>(Instruction);
+                if(Size != 5 || Begin > UINT64_MAX - 5
+                   || Field != Instruction + 1 || (Kind != "call" && Kind != "jump")
+                   || ConflictingRel32.count(Begin)) continue;
+                const auto [It, New] = DeferredRel32.emplace(
+                    Begin, ddisasm::PeDeferredRel32{static_cast<uint64_t>(Target), Kind == "call"});
+                if(!New && (It->second.Target != static_cast<uint64_t>(Target)
+                            || It->second.Call != (Kind == "call")))
+                {
+                    DeferredRel32.erase(It);
+                    ConflictingRel32.insert(Begin);
+                }
+            }
+    return DeferredRel32;
+}
+
+// Recover listing-confirmed spans only when the selected data representation
+// is not already handled by the layout-safe relative-data materializer.
+// Query live indexes instead of rescanning all owners for every candidate.
 void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Module,
                                      souffle::SouffleProgram &Program)
 {
@@ -3335,6 +3367,9 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
     TransformStageTimer Timer("recoverAnalyzerMissingFunctions", MissingSpans->size());
     size_t Recovered = 0;
     size_t SkippedPartialOverlap = 0;
+    size_t PreservedRel32Encodings = 0;
+    ddisasm::SymbolicExpressionIntervals Rel32Fields(Module);
+    const auto DeferredRel32 = deferredPeRel32Operands(Module, Program);
     for(auto &Tuple : *MissingSpans)
     {
         gtirb::Addr Address;
@@ -3342,6 +3377,18 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
         Tuple >> Address >> Size;
         if(Size == 0)
         {
+            continue;
+        }
+
+        // A listing describes instructions, not a mandate to replace an
+        // already relocatable explicit encoding and its anchor ownership.
+        if(ddisasm::canPreservePeRel32DataEncoding(
+               Module, Rel32Fields, static_cast<uint64_t>(Address), Size,
+               true, &DeferredRel32))
+        {
+            ddisasm::peIdaTrace().range(Module, "late-functions", "joined-evidence",
+                "preserved-rel32", uint64_t(Address), Size);
+            ++PreservedRel32Encodings;
             continue;
         }
 
@@ -3401,10 +3448,15 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
         }
         if(PartialOverlap || DataToRemove.empty())
         {
+            ddisasm::peIdaTrace().range(Module, "late-functions", "joined-evidence",
+                PartialOverlap ? "rejected-partial" : "no-data-owner",
+                uint64_t(Address), Size, false);
             SkippedPartialOverlap += PartialOverlap ? 1 : 0;
             continue;
         }
 
+        ddisasm::peIdaTrace().range(Module, "late-functions", "joined-evidence",
+            "before", uint64_t(Address), Size);
         auto *Encodings = Module.getAuxData<gtirb::schema::Encodings>();
         auto *Alignments = Module.getAuxData<gtirb::schema::Alignment>();
         struct DataFragment
@@ -3491,13 +3543,16 @@ void recoverAnalyzerMissingFunctions(gtirb::Context &Context, gtirb::Module &Mod
         {
             (*Alignments)[RecoveredBlock->getUUID()] = *Alignment;
         }
+        ddisasm::peIdaTrace().range(Module, "late-functions", "joined-evidence",
+            "after", uint64_t(Address), Size);
         ++Recovered;
     }
-    if(Recovered != 0 || SkippedPartialOverlap != 0)
+    if(Recovered != 0 || SkippedPartialOverlap != 0 || PreservedRel32Encodings != 0)
     {
         std::cerr << "INFO: Recovered " << Recovered
                   << " missing analyzer-reached procedure spans as code; skipped "
-                  << SkippedPartialOverlap << " partial overlaps\n";
+                  << SkippedPartialOverlap << " partial overlaps; preserved "
+                  << PreservedRel32Encodings << " data encodings for rel32 materialization\n";
     }
 }
 
@@ -4510,6 +4565,8 @@ void propagateSplitCodeBlockFunctionOwnership(
 void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Module,
                                     souffle::SouffleProgram &Program)
 {
+    ddisasm::SymbolicExpressionIntervals Rel32Fields(Module);
+    const auto DeferredRel32 = deferredPeRel32Operands(Module, Program);
     std::map<gtirb::Addr, uint64_t> ExactProcedureInstructions;
     for(auto &Tuple : *Program.getRelation("analyzer_missing_procedure_instruction"))
     {
@@ -4531,7 +4588,7 @@ void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Modu
         {
             for(gtirb::DataBlock &Block : ByteInterval.data_blocks())
             {
-                if(Block.getAddress())
+                if(Block.getAddress() && Block.getSize())
                 {
                     DataByBegin.emplace(*Block.getAddress(), &Block);
                 }
@@ -4602,6 +4659,16 @@ void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Modu
     size_t Recovered = 0;
     for(const Candidate &Item : Candidates)
     {
+        if(ddisasm::canPreservePeRel32DataEncoding(
+               Module, Rel32Fields, static_cast<uint64_t>(Item.Begin),
+               static_cast<uint64_t>(Item.End - Item.Begin), true, &DeferredRel32))
+        {
+            ddisasm::peIdaTrace().range(Module, "late-islands", "ida-procedure-instructions",
+                "preserved-rel32", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin));
+            continue;
+        }
+        ddisasm::peIdaTrace().range(Module, "late-islands", "ida-procedure-instructions",
+            "before", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin));
         std::optional<uint64_t> Alignment;
         for(gtirb::DataBlock *Block : Item.Blocks)
         {
@@ -4629,6 +4696,8 @@ void recoverAnalyzerCodeDataIslands(gtirb::Context &Context, gtirb::Module &Modu
         {
             (*Alignments)[Block->getUUID()] = *Alignment;
         }
+        ddisasm::peIdaTrace().range(Module, "late-islands", "ida-procedure-instructions",
+            "after", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin));
         ++Recovered;
     }
     if(Recovered != 0)
@@ -4647,6 +4716,8 @@ void recoverAnalyzerConsensusDataRuns(gtirb::Context &Context,
                                       gtirb::Module &Module,
                                       souffle::SouffleProgram &Program)
 {
+    ddisasm::SymbolicExpressionIntervals Rel32Fields(Module);
+    const auto DeferredRel32 = deferredPeRel32Operands(Module, Program);
     std::map<gtirb::Addr, uint64_t> Instructions;
     for(auto &Tuple : *Program.getRelation("analyzer_missing_consensus_instruction"))
     {
@@ -4683,6 +4754,14 @@ void recoverAnalyzerConsensusDataRuns(gtirb::Context &Context,
     size_t SkippedIncompleteCoverage = 0;
     for(const Run &Item : Runs)
     {
+        if(ddisasm::canPreservePeRel32DataEncoding(
+               Module, Rel32Fields, static_cast<uint64_t>(Item.Begin),
+               static_cast<uint64_t>(Item.End - Item.Begin), true, &DeferredRel32))
+        {
+            ddisasm::peIdaTrace().range(Module, "late-consensus", "ida-ghidra-instructions",
+                "preserved-rel32", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin));
+            continue;
+        }
         auto Intervals = Module.findByteIntervalsOn(Item.Begin);
         if(Intervals.empty())
             continue;
@@ -4708,6 +4787,8 @@ void recoverAnalyzerConsensusDataRuns(gtirb::Context &Context,
         }
         if(CodeOverlap)
         {
+            ddisasm::peIdaTrace().range(Module, "late-consensus", "ida-ghidra-instructions",
+                "rejected-code-overlap", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin), false);
             ++SkippedCodeOverlap;
             continue;
         }
@@ -4739,10 +4820,14 @@ void recoverAnalyzerConsensusDataRuns(gtirb::Context &Context,
         }
         if(Cursor != Item.End)
         {
+            ddisasm::peIdaTrace().range(Module, "late-consensus", "ida-ghidra-instructions",
+                "rejected-incomplete", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin), false);
             ++SkippedIncompleteCoverage;
             continue;
         }
 
+        ddisasm::peIdaTrace().range(Module, "late-consensus", "ida-ghidra-instructions",
+            "before", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin));
         struct Fragment
         {
             gtirb::Addr Begin;
@@ -4811,6 +4896,8 @@ void recoverAnalyzerConsensusDataRuns(gtirb::Context &Context,
                 (*Alignments)[Code->getUUID()] = *RecoveredAlignment;
             FirstInstruction = false;
         }
+        ddisasm::peIdaTrace().range(Module, "late-consensus", "ida-ghidra-instructions",
+            "after", uint64_t(Item.Begin), uint64_t(Item.End - Item.Begin));
         ++Recovered;
     }
     if(Recovered != 0 || SkippedCodeOverlap != 0 || SkippedIncompleteCoverage != 0)
@@ -19068,6 +19155,34 @@ void removePreviousModuleContent(gtirb::Module &Module)
         }
     }
 }
+void traceIdaGeometryEvidence(gtirb::Module &Module, souffle::SouffleProgram &Program)
+{
+    auto &Trace = ddisasm::peIdaTrace();
+    auto *Evidence = Program.getRelation("analyzer_ida_geometry_evidence");
+    if(Trace.enabled() && Module.getFileFormat() == gtirb::FileFormat::PE
+       && Module.getISA() == gtirb::ISA::X64)
+    {
+        if(!Evidence) throw std::runtime_error("Missing IDA diagnostic relation in compiled rules");
+        std::map<std::pair<std::string, std::string>, size_t> Counts;
+        for(auto &Tuple : *Evidence)
+        {
+            std::string Stage, Reason;
+            uint64_t Begin, Size;
+            Tuple >> Stage >> Reason >> Begin >> Size;
+            Trace.range(Module, Stage, Reason, "candidate", Begin, Size, false);
+            // Late decisions get a before/after snapshot at the mutation site.
+            // Early rules are inspected immediately after block selection.
+            if(Stage != "late-functions")
+                Trace.range(Module, Stage, Reason, "selected", Begin, Size);
+            ++Counts[{Stage, Reason}];
+        }
+        for(const auto &[Key, Count] : Counts)
+            std::cerr << "IDA_RULE_CANDIDATES stage=" << Key.first
+                      << " rule=" << Key.second << " count=" << Count << '\n';
+    }
+    if(Evidence) Evidence->purge();
+}
+
 void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
                        souffle::SouffleProgram &Program, bool SelfDiagnose,
                        const std::vector<std::pair<uint64_t, uint64_t>> &PeRuntimeFunctions)
@@ -19084,6 +19199,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     buildCodeBlocks(Context, Module, Program);
     purgeRelations(Program, {"block_information"});
     buildDataBlocks(Context, Module, Program);
+    traceIdaGeometryEvidence(Module, Program);
     {
         TransformStageTimer Timer("repairPeX64CanonicalUnwindMetadata");
         const ddisasm::PeUnwindRepairStats Stats =
@@ -19267,35 +19383,13 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
     // reintroduce an unrelocated image-base mask as an address expression.
     removeUnrelocatedPeImageBaseLogicalImmediateExpressions(Module);
     removeOverlappingShortBranchExpressions(Module, Program);
-    {
-        TransformStageTimer Timer("repairPeNativeCode");
-        const auto Recovery=ddisasm::repairPeNativeCode(Context,Module);
-        const auto &S=Recovery.Entries;
-        std::cerr << "PE native control entries: candidates=" << S.Candidates
-                  << ", groups=" << S.Groups << ", calls=" << S.Calls << ", traps=" << S.Traps
-                  << ", rebound symbols=" << S.ReboundSymbols
-                  << ", reanchored expressions=" << S.ReanchoredExpressions
-                  << ", recovered function entries=" << S.RecoveredFunctionEntries
-                  << ", rejected geometry=" << S.RejectedGeometry
-                  << ", rejected entries=" << S.RejectedEntries
-                  << ", rejected symbols=" << S.RejectedSymbols
-                  << ", rejected fields=" << S.RejectedFields << '\n';
-        const auto PrintOperands=[&](const char *Stage,const auto &Stats) {
-        std::cerr << "PE x64 " << Stage << " code operands: converted differences="
-                  << Stats.ConvertedDifferences << ", retyped branch targets="
-                  << Stats.RetypedBranchTargets << ", filled branches="
-                  << Stats.FilledBranches << ", filled RIP=" << Stats.FilledRipOperands
-                  << ", reanchored operands=" << Stats.ReanchoredOperands
-                  << ", exact-offset aliases=" << Stats.OffsetAliases
-                  << ", branch widths=" << Stats.BranchWidths
-                  << ", CFG edges=" << Stats.CfgEdges << ", conflicts=" << Stats.Conflicts
-                  << ", CFG conflicts=" << Stats.CfgConflicts
-                  << ", unresolved=" << Stats.Unresolved
-                  << ", incomplete blocks=" << Stats.IncompleteBlocks << '\n';
-        };
-        PrintOperands("initial",Recovery.Operands);
-        if(S.Groups) PrintOperands("final",Recovery.FinalOperands);
-    }
+    // PeCodeOperands remains available as a separately tested repair engine,
+    // but is intentionally not part of the production PE64 pipeline yet.
+    // Its current numeric-target check can reanchor an already-correct RIP
+    // expression to a different movable owner and can discard useful local
+    // aliases.  Re-enable this call only after the independent-owner movement
+    // proof preserves valid existing representations; matching a VA once is
+    // not sufficient relocation semantics.
     if(Module.getFileFormat() == gtirb::FileFormat::PE && Module.getISA() == gtirb::ISA::X64)
     {
         TransformStageTimer Timer("recoverPeInlineRvaTables");
@@ -19342,6 +19436,7 @@ void disassembleModule(gtirb::Context &Context, gtirb::Module &Module,
             printPeRvaExpressionStats("PE must-ImageBase inline dispatch",
                 materializePeRvaExpressions(Context, Module, Fields, true, true));
     }
+    ddisasm::peIdaTrace().finish(Module);
 }
 
 void performSanityChecks(AnalysisPassResult &Result, souffle::SouffleProgram &Program,

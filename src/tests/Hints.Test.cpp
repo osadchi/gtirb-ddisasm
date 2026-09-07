@@ -58,7 +58,7 @@ TEST(HintsLoader, LateRvaDeclarationsSurviveProductionAnalyzerInputPurge)
     EXPECT_EQ(souffle::ramBitCast<souffle::RamUnsigned>(T[1]),4);
 }
 
-TEST(HintsLoader, IndexedReadReachesItsOwnRelationWithoutChangingDataXrefs)
+TEST(HintsLoader, IndexedReadDoesNotBroadenDataXrefs)
 {
     TemporaryXrefs File;
     {
@@ -81,15 +81,6 @@ TEST(HintsLoader, IndexedReadReachesItsOwnRelationWithoutChangingDataXrefs)
     Loader.readAnalyzerXrefs(File.Path.string());
     Loader.insert(*Program, "disassembly", true);
 
-    auto* Reads = Program->getRelation("analyzer_indexed_dword_read_xref");
-    ASSERT_NE(Reads, nullptr);
-    std::set<std::pair<uint64_t, uint64_t>> Actual;
-    for(const auto& Tuple : *Reads)
-        Actual.emplace(souffle::ramBitCast<souffle::RamUnsigned>(Tuple[0]),
-                       souffle::ramBitCast<souffle::RamUnsigned>(Tuple[1]));
-    const std::set<std::pair<uint64_t, uint64_t>> Expected = {
-        {0x140001000, 0x140002004}, {0x140001010, 0x140002008}};
-    EXPECT_EQ(Actual, Expected);
     auto* Data = Program->getRelation("analyzer_data_xref");
     ASSERT_NE(Data, nullptr);
     ASSERT_EQ(Data->size(), 1);

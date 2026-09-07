@@ -1,43 +1,10 @@
-// The raw MOV displacement determines the table start. An analyzer can report
-// a data xref to an indexed element instead of that start. Accept it only when
-// it belongs to an uninterrupted DWORD run from the raw start: every element
-// in that prefix must resolve to a decoded executable instruction. In
-// particular, never walk backward into a preceding RVA-like scalar or skip
-// an invalid DWORD to reach an otherwise plausible xref.
-.decl pe_x64_inline_rva_switch_xref_member(Table:address,EA:address,End:address)
-.decl pe_x64_inline_rva_switch_xref_candidate(Table:address,Element:address)
-.decl pe_x64_inline_rva_switch_xref_limit(Table:address,Last:address)
-.decl pe_x64_inline_rva_switch_source_xref(Mov:address,Element:address) inline
-
-pe_x64_inline_rva_switch_source_xref(Mov,Element):-
-    analyzer_data_xref(Mov,Element).
-
-pe_x64_inline_rva_switch_source_xref(Mov,Element):-
-    analyzer_indexed_dword_read_xref(Mov,Element).
-
-pe_x64_inline_rva_switch_xref_candidate(Table,Element):-
-    pe_x64_inline_rva_switch_load(_,Mov,Table,_,_),
-    pe_x64_inline_rva_switch_source_xref(Mov,Element),
-    Element >= Table, (Element - Table) % 4 = 0,
-    loaded_section(Begin,End,_),
-    Begin <= Table, Element + 4 <= End.
-
-pe_x64_inline_rva_switch_xref_limit(Table,Last):-
-    pe_x64_inline_rva_switch_xref_candidate(Table,_),
-    Last = max Element : pe_x64_inline_rva_switch_xref_candidate(Table,Element).
-
-// Validate each prefix once per raw start and only as far as the furthest
-// needed xref. An exact-start xref must not scan the remaining RVA region.
-pe_x64_inline_rva_switch_xref_member(Table,Table,Last+4):-
-    pe_x64_inline_rva_switch_xref_limit(Table,Last),
-    pe_x64_inline_rva_switch_target(Table,_).
-
-pe_x64_inline_rva_switch_xref_member(Table,EA+4,End):-
-    pe_x64_inline_rva_switch_xref_member(Table,EA,End),
-    EA + 8 <= End,
-    pe_x64_inline_rva_switch_target(EA+4,_).
-
+// The encoded displacement identifies a candidate base, but a READ xref to an
+// arbitrary indexed element does not establish the table's logical beginning
+// or the reachable index domain.  Accept only an independently reported DATA
+// xref to the exact encoded base.  Broader READ-element recovery must first
+// prove index lower/upper bounds and source ownership from native control flow;
+// otherwise it absorbs adjacent compiler-emitted DWORDs and repartitions code.
 pe_x64_inline_rva_switch_xref(ImageBaseDef,Mov,Table,LoadedReg,BaseReg):-
     pe_x64_inline_rva_switch_load(ImageBaseDef,Mov,Table,LoadedReg,BaseReg),
-    pe_x64_inline_rva_switch_source_xref(Mov,ReferencedElement),
-    pe_x64_inline_rva_switch_xref_member(Table,ReferencedElement,_).
+    analyzer_data_xref(Mov,Table),
+    pe_x64_inline_rva_switch_target(Table,_).

@@ -20,7 +20,7 @@ endif()
 # ============ Disassembly pass =================
 
 add_library(disassembly_pass STATIC DisassemblyPass.cpp Disassembler.cpp
-                                    PeCodeOperands.cpp PeControlEntryRecovery.cpp PeImageBaseFlow.cpp PeInlineRvaTables.cpp
+                                    PeCodeOperands.cpp PeControlEntryRecovery.cpp PeRel32DataEncoding.cpp PeImageBaseFlow.cpp PeInlineRvaTables.cpp
                                     PeEhMetadata.cpp PeRttiMetadata.cpp
                                     PeThrowMetadata.cpp PeUnwindMetadata.cpp)
 

@@ -389,13 +389,38 @@ int main(int argc, char **argv)
     }
     if(vm.count("analyzer-ida-listing"))
     {
-        // The instruction lattice / extents are IA32-only Datalog inputs.
-        // Choose from the parsed module ISA, never the filename or project.
+        // A PE64 listing is a presentation produced by IDA, not native PE
+        // ownership evidence.  The former eight-digit parser accidentally
+        // truncated 64-bit VAs, so these rows used to miss the image.  Merely
+        // fixing that parser must not silently turn every PROC, instruction,
+        // ALIGN, DB or DD line into a new GTIRB partition.  In particular,
+        // doing so changes source/target owners of otherwise valid relocations.
+        //
+        // Keep the full-width parser (and its tests) for formats where listing
+        // evidence has a validated consumer.  PE/X64 recovery must instead be
+        // driven by raw instructions, PE structures and relocation provenance;
+        // a future listing consumer may be enabled only after it proves those
+        // invariants independently.  This decision is based solely on parsed
+        // file format and ISA, never on a project name or image address.
+        bool HasPeX64 = false;
         bool NeedsProcedureLattice = false;
         for(const auto &Module : Modules)
+        {
+            HasPeX64 |= Module.getFileFormat() == gtirb::FileFormat::PE
+                        && Module.getISA() == gtirb::ISA::X64;
             NeedsProcedureLattice |= Module.getISA() == gtirb::ISA::IA32;
-        Pipeline.loadAnalyzerIdaListing(vm["analyzer-ida-listing"].as<std::string>(),
-                                       NeedsProcedureLattice);
+        }
+        if(HasPeX64)
+        {
+            std::cerr << "Ignoring IDA listing semantics for PE/X64; "
+                         "native PE evidence remains enabled\n";
+        }
+        else
+        {
+            Pipeline.loadAnalyzerIdaListing(
+                vm["analyzer-ida-listing"].as<std::string>(),
+                NeedsProcedureLattice);
+        }
     }
     if(vm.count("analyzer-data-units"))
     {

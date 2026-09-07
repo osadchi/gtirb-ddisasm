@@ -1,4 +1,5 @@
 #include "PeControlEntryRecovery.h"
+#include "PeRel32DataEncoding.h"
 #include "PeNativeControlTargets.h"
 #include "PeEhMetadata.h"
 #include "SymbolicExpressionIntervals.h"
@@ -118,6 +119,62 @@ gtirb::Symbol *anchor(gtirb::Context &C,gtirb::Module &M,Piece &P)
     }
     return P.Anchor;
 }
+
+// An offset alias is needed while a code target has only a data owner. If
+// recovery subsequently supplies an exact CodeBlock, keeping that alias as a
+// function name produces LABEL PROC / ENDP rather than a matched PROC / ENDP.
+// Rebind the SAME symbol, preserving all uses and FunctionNames UUIDs. An
+// equal numeric address alone is not sufficient: the emission offset, symbol
+// value, and unique positive code owner must all identify the same entry.
+uint64_t promoteExactCodeOffsetAliases(gtirb::Context &C,gtirb::Module &M)
+{
+    if(M.getFileFormat()!=gtirb::FileFormat::PE || M.getISA()!=gtirb::ISA::X64)
+        return 0;
+    auto *Offsets=M.getAuxData<gtirb::schema::MasmPCRelativeOffsets>();
+    if(!Offsets) return 0;
+    struct Candidate { gtirb::UUID Id; gtirb::Symbol *Symbol; gtirb::CodeBlock *Block; };
+    std::vector<Candidate> Candidates;
+    for(const auto &[Id,O]:*Offsets)
+    {
+        auto *S=gtirb::dyn_cast_or_null<gtirb::Symbol>(gtirb::Node::getByUUID(C,Id));
+        auto *BI=gtirb::dyn_cast_or_null<gtirb::ByteInterval>(gtirb::Node::getByUUID(C,O.ElementId));
+        if(!S || S->getModule()!=&M || S->hasReferent() || !S->getAddress()
+           || !BI || !BI->getAddress() || !BI->getSection()
+           || BI->getSection()->getModule()!=&M
+           || !BI->getSection()->isFlagSet(gtirb::SectionFlag::Executable)
+           || O.Displacement>=BI->getInitializedSize()) continue;
+        const VA Start=static_cast<VA>(*BI->getAddress());
+        if(Start>UINT64_MAX-O.Displacement) continue;
+        const VA Address=Start+O.Displacement;
+        if(static_cast<VA>(*S->getAddress())!=Address) continue;
+        gtirb::CodeBlock *Code=nullptr;
+        bool Ambiguous=false;
+        // Inspect containing owners as well as exact starts. A second block
+        // starting earlier must not be mistaken for a unique exact target.
+        for(auto &B:M.findCodeBlocksOn(gtirb::Addr(Address)))
+        {
+            if(!B.getSize()) continue;
+            if(Code || B.getByteInterval()!=BI || B.getOffset()!=O.Displacement)
+                { Ambiguous=true; break; }
+            Code=&B;
+        }
+        if(!Code || Ambiguous) continue;
+        for(auto &B:M.findDataBlocksOn(gtirb::Addr(Address)))
+            if(B.getSize()) { Ambiguous=true; break; }
+        if(Ambiguous) continue;
+        Candidates.push_back({Id,S,Code});
+    }
+    for(const auto &V:Candidates)
+    {
+        if(!M.removeSymbol(V.Symbol))
+            throw std::runtime_error("native entry: detach exact code alias");
+        V.Symbol->setReferent(V.Block);
+        V.Symbol->setAtEnd(false);
+        M.addSymbol(V.Symbol);
+        Offsets->erase(V.Id);
+    }
+    return Candidates.size();
+}
 } // namespace
 
 PeControlEntryRecoveryStats recoverPeNativeControlEntries(gtirb::Context &C,gtirb::Module &M)
@@ -130,6 +187,7 @@ PeControlEntryRecoveryStats recoverPeNativeControlEntries(gtirb::Context &C,gtir
     std::set<VA> Work;
     for(const auto &[T,Uses]:Incoming) Work.insert(T);
     std::vector<Group> Groups;
+    SymbolicExpressionIntervals PreservedFields(M);
     while(!Work.empty())
     {
         VA A=*Work.begin(); Work.erase(Work.begin());
@@ -147,6 +205,11 @@ PeControlEntryRecoveryStats recoverPeNativeControlEntries(gtirb::Context &C,gtir
             Size=5; Target=*T;
         }
         else continue;
+        if(canPreservePeRel32DataEncoding(M,PreservedFields,A,Size))
+        {
+            ++Stats.PreservedDataEncodings;
+            continue;
+        }
         auto O=owners(*BI,A,A+Size);
         if(O.size()==1 && O[0].Code && O[0].Begin==A && O[0].End>=A+Size) continue;
         if(O.empty()) continue;
@@ -502,9 +565,12 @@ PeControlEntryRecoveryStats recoverPeNativeControlEntries(gtirb::Context &C,gtir
 PeNativeCodeRecoveryStats repairPeNativeCode(gtirb::Context &C,gtirb::Module &M)
 {
     PeNativeCodeRecoveryStats Result;
+    Result.PromotedCodeAliases+=promoteExactCodeOffsetAliases(C,M);
     Result.Operands=repairPeX64CodeOperands(C,M);
     Result.Entries=recoverPeNativeControlEntries(C,M);
-    if(Result.Entries.Groups) Result.FinalOperands=repairPeX64CodeOperands(C,M);
+    Result.PromotedCodeAliases+=promoteExactCodeOffsetAliases(C,M);
+    if(Result.Entries.Groups || Result.PromotedCodeAliases)
+        Result.FinalOperands=repairPeX64CodeOperands(C,M);
     return Result;
 }
 }

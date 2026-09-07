@@ -90,8 +90,11 @@ next(EA,EA+7):-location(_,EA,_).
 next(EA+7,EA+14):-location(_,EA,_).
 next(EA+14,EA+17):-location(_,EA,_).
 analyzer_code_block(EA,24):-location(_,EA,_).
+// The native arithmetic establishes what kind of consumer this is; the exact
+// DATA xref independently establishes the encoded logical table base.
+analyzer_data_xref(EA+7,T):-location(_,EA,T).
+// A READ xref is present too, but it is deliberately not sufficient by itself.
 analyzer_indexed_dword_read_xref(EA+7,T):-location(_,EA,T).
-analyzer_data_xref(0,0):-false.
 loaded_section(EA,EA+24,cat("code",to_string(C))):-location(C,EA,_).
 section_property(cat("code",to_string(C)),"Executable"):-case(C,_,_,_,_,_,_,_).
 loaded_section(T,T+N,cat("table",to_string(C))):-location(C,_,T),case(C,N,_,_,_,_,_,_).

@@ -70,6 +70,97 @@ TEST_F(PeControlEntryRecovery, RestoresWholeCallTrapAndNativeCfgWithoutChangingB
     EXPECT_EQ(recover().Groups,0);
 }
 
+TEST_F(PeControlEntryRecovery, ExactOffsetFunctionNameFollowsRecoveredCodeEntry)
+{
+    auto Owners=BI->findDataBlocksOn(gtirb::Addr(Start+0x60));
+    ASSERT_EQ(std::distance(Owners.begin(),Owners.end()),1);
+    auto *Old=&*Owners.begin();
+    ASSERT_EQ(BI->removeBlock(Old),gtirb::ChangeStatus::Accepted);
+    BI->addBlock<gtirb::DataBlock>(C,0x5a,6);
+    auto *Trap=code(0x60,1);
+    BI->addBlock<gtirb::DataBlock>(C,0x61,15);
+    auto *Name=M->addSymbol(C,gtirb::Addr(Start+0x60),"trap_code_operand");
+    M->addAuxData<gtirb::schema::MasmPCRelativeOffsets>(
+        {{Name->getUUID(),gtirb::Offset(BI->getUUID(),0x60)}});
+    const auto Function=Trap->getUUID();
+    M->addAuxData<gtirb::schema::FunctionEntries>({{Function,{Trap->getUUID()}}});
+    M->addAuxData<gtirb::schema::FunctionBlocks>({{Function,{Trap->getUUID()}}});
+    M->addAuxData<gtirb::schema::FunctionNames>({{Function,Name->getUUID()}});
+    const auto R=ddisasm::repairPeNativeCode(C,*M);
+    EXPECT_EQ(R.PromotedCodeAliases,2);
+    EXPECT_EQ(Name->getReferent<gtirb::CodeBlock>(),Trap);
+    EXPECT_FALSE(Name->getAtEnd());
+    EXPECT_FALSE(M->getAuxData<gtirb::schema::MasmPCRelativeOffsets>()->count(Name->getUUID()));
+    EXPECT_EQ(M->getAuxData<gtirb::schema::FunctionNames>()->at(Function),Name->getUUID());
+    const auto *Expression=BI->getSymbolicExpression(0x31);
+    ASSERT_NE(Expression,nullptr);
+    const auto &Value=std::get<gtirb::SymAddrConst>(*Expression);
+    EXPECT_EQ(Value.Sym,Name); EXPECT_EQ(Value.Offset,0);
+    ASSERT_EQ(BI->removeBlock(Trap),gtirb::ChangeStatus::Accepted);
+    ASSERT_EQ(BI->addBlock(0x70,Trap),gtirb::ChangeStatus::Accepted);
+    EXPECT_EQ(Name->getAddress(),gtirb::Addr(Start+0x70));
+    auto Indexed=M->findSymbols(gtirb::Addr(Start+0x70));
+    EXPECT_NE(std::find_if(Indexed.begin(),Indexed.end(),
+        [&](const auto &S) { return &S==Name; }),Indexed.end());
+}
+
+TEST_F(PeControlEntryRecovery, OffsetAliasWithDifferentEmissionAddressIsNotPromoted)
+{
+    code(0x70,1);
+    auto *Name=M->addSymbol(C,gtirb::Addr(Start+0x71),"interior_alias");
+    const gtirb::Offset Emission(BI->getUUID(),0x70);
+    M->addAuxData<gtirb::schema::MasmPCRelativeOffsets>({{Name->getUUID(),Emission}});
+    ddisasm::repairPeNativeCode(C,*M);
+    EXPECT_FALSE(Name->hasReferent());
+    EXPECT_EQ(Name->getAddress(),gtirb::Addr(Start+0x71));
+    EXPECT_EQ(M->getAuxData<gtirb::schema::MasmPCRelativeOffsets>()->at(Name->getUUID()),Emission);
+}
+
+TEST_F(PeControlEntryRecovery, OffsetAliasWithOverlappingCodeOwnerIsNotPromoted)
+{
+    code(0x70,4); code(0x71,1);
+    auto *Name=M->addSymbol(C,gtirb::Addr(Start+0x71),"ambiguous_alias");
+    M->addAuxData<gtirb::schema::MasmPCRelativeOffsets>(
+        {{Name->getUUID(),gtirb::Offset(BI->getUUID(),0x71)}});
+    ddisasm::repairPeNativeCode(C,*M);
+    EXPECT_FALSE(Name->hasReferent());
+    EXPECT_TRUE(M->getAuxData<gtirb::schema::MasmPCRelativeOffsets>()->count(Name->getUUID()));
+}
+
+TEST_F(PeControlEntryRecovery, OffsetAliasWithDataOwnerIsNotPromoted)
+{
+    code(0x70,1); BI->addBlock<gtirb::DataBlock>(C,0x70,1);
+    auto *Name=M->addSymbol(C,gtirb::Addr(Start+0x70),"data_code_alias");
+    M->addAuxData<gtirb::schema::MasmPCRelativeOffsets>(
+        {{Name->getUUID(),gtirb::Offset(BI->getUUID(),0x70)}});
+    ddisasm::repairPeNativeCode(C,*M);
+    EXPECT_FALSE(Name->hasReferent());
+    EXPECT_TRUE(M->getAuxData<gtirb::schema::MasmPCRelativeOffsets>()->count(Name->getUUID()));
+}
+
+TEST_F(PeControlEntryRecovery, CompleteRelocatedDataCallIsNotRepartitioned)
+{
+    BI->removeBlock(False);
+    auto Owners=BI->findDataBlocksOn(gtirb::Addr(Start+0x30));
+    ASSERT_EQ(std::distance(Owners.begin(),Owners.end()),1);
+    auto *Source=&*Owners.begin(); Source->setSize(6);
+    BI->addBlock<gtirb::DataBlock>(C,0x35,4);
+    auto TargetOwners=BI->findDataBlocksOn(gtirb::Addr(Start+0x60));
+    auto *Target=&*TargetOwners.begin();
+    auto *From=M->addSymbol(C,Source,"retained_source");
+    auto *To=M->addSymbol(C,Target,"retained_target");
+    BI->addSymbolicExpression<gtirb::SymAddrAddr>(0x31,1,0,To,From,
+        gtirb::SymAttributeSet{gtirb::SymAttribute::PCREL});
+    M->addAuxData<gtirb::schema::SymbolicExpressionSizes>(
+        {{gtirb::Offset(BI->getUUID(),0x31),4}});
+    const auto R=ddisasm::repairPeNativeCode(C,*M);
+    EXPECT_EQ(R.Entries.PreservedDataEncodings,1);
+    EXPECT_EQ(R.Entries.Groups,0);
+    EXPECT_EQ(exact(0x30),nullptr); EXPECT_EQ(exact(0x60),nullptr);
+    EXPECT_EQ(Source->getSize(),6); EXPECT_EQ(From->getReferent<gtirb::DataBlock>(),Source);
+    EXPECT_TRUE(std::holds_alternative<gtirb::SymAddrAddr>(*BI->getSymbolicExpression(0x31)));
+}
+
 TEST_F(PeControlEntryRecovery, ExistingRelativeDifferenceIsReconciledBeforeTargetPartition)
 {
     raw(0x10,{0xe8,0,0,0,0}); dword(0x11,0x60-0x15);

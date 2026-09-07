@@ -26,6 +26,8 @@ add_executable(
   BlockIntervalQuery.Test.cpp
   PeCodeOperands.Test.cpp
   PeControlEntryRecovery.Test.cpp
+  PeRel32DataEncoding.Test.cpp
+  PeIdaTrace.Test.cpp
   PeImageBaseFlow.Test.cpp
   PeInlineRvaTables.Test.cpp
   DatalogIO.Test.cpp

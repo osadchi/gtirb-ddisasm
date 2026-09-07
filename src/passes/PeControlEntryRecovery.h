@@ -11,6 +11,7 @@ struct PeControlEntryRecoveryStats
     uint64_t ReanchoredExpressions=0, RejectedGeometry=0, RejectedEntries=0;
     uint64_t RecoveredFunctionEntries=0;
     uint64_t RejectedSymbols=0, RejectedFields=0;
+    uint64_t PreservedDataEncodings=0;
 };
 
 // Repair selected native entries that previous block ownership cut apart.
@@ -24,6 +25,7 @@ struct PeNativeCodeRecoveryStats
 {
     PeCodeOperandStats Operands, FinalOperands;
     PeControlEntryRecoveryStats Entries;
+    uint64_t PromotedCodeAliases=0;
 };
 
 // Reconcile existing native operand expressions before planning ownership
